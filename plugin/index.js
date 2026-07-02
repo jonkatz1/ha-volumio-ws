@@ -111,6 +111,24 @@ ControllerLitGUI.prototype._startExpress = function () {
   // Serve static assets (index.html, litgui-panel.js, favicon.svg).
   app.use(express.static(uiDir));
 
+  // Parse JSON request bodies for the cloud API routes below. Mounted
+  // before the routes (which read req.body) and before the SPA fallback.
+  app.use(express.json());
+
+  // Cloud routes (T55). Registered ahead of the SPA fallback so GET
+  // routes return JSON instead of index.html. Bodies are deferred to
+  // the pinned Model-B contract; these 501 stubs lock the mount order
+  // and are testable now.
+  app.post('/api/pair', function (req, res) {
+    res.status(501).json({ error: 'Not implemented (pending contract)' });
+  });
+  app.get('/api/cloud', function (req, res) {
+    res.status(501).json({ error: 'Not implemented (pending contract)' });
+  });
+  app.post('/api/unpair', function (req, res) {
+    res.status(501).json({ error: 'Not implemented (pending contract)' });
+  });
+
   // SPA fallback: any GET that didn't match a static file returns
   // index.html so client-side routes (e.g. /playback) resolve. Using a
   // middleware (not app.get('*')) avoids path-pattern parsing quirks.
@@ -161,3 +179,30 @@ ControllerLitGUI.prototype.onStop = function () {
 ControllerLitGUI.prototype.getConfigurationFiles = function () {
   return ['config.json'];
 };
+
+// -------------------------------------------------------------
+// Cloud-state persistence (opaque). Read/write/delete a JSON blob with
+// no field assumptions -- the Model-B pairing reshape changes the stored
+// shape, not these helpers. CLOUD_STATE_PATH is a constant: plugin-dir
+// means state resets on plugin reinstall; moving it outside /data would
+// persist it across reinstall -- a one-line change, deferred to when the
+// route bodies land. Defined ahead of use (routes are stubs for now).
+var CLOUD_STATE_PATH = path.join(__dirname, 'cloud-state.json');
+
+function readCloudState() {
+  try {
+    return JSON.parse(fs.readFileSync(CLOUD_STATE_PATH, 'utf8'));
+  } catch (e) {
+    return null;
+  }
+}
+
+function writeCloudState(state) {
+  fs.writeFileSync(CLOUD_STATE_PATH, JSON.stringify(state, null, 2));
+}
+
+function deleteCloudState() {
+  try {
+    fs.unlinkSync(CLOUD_STATE_PATH);
+  } catch (e) {}
+}

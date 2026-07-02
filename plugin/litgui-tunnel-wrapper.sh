@@ -1,0 +1,216 @@
+#!/bin/bash
+# LitGUI tunnel launcher -- runs as litgui-tunnel, NEVER root.
+# Root-owned at /usr/local/sbin: pinned version+sha256 tamper-proof.
+#
+# Lifecycle (ratified): binary-ensure -> register (idempotent) ->
+# CLAIM GATE (idle-poll for pairing code; broker collapsed into this
+# wrapper -- claim is signed HERE, in service context; volumio only
+# drops the code file) -> token loop -> exec cloudflared.
+#
+# Revoke semantics (ratified): 401 is the kill-switch ONLY after the
+# first successful token fetch (has-fetched flag). Pre-first-fetch
+# 401 = log + slow retry, never exit. 503 = backoff retry always.
+set -euo pipefail
+
+STATE_DIR="/var/lib/litgui-tunnel"
+PAIR_DIR="/var/lib/litgui-pair"
+RUN_DIR="/run/litgui-tunnel"
+BIN_DIR="$STATE_DIR/bin"
+CF_BIN="$BIN_DIR/cloudflared"
+CF_VERSION="2026.6.1"
+CF_SHA256="59816ce9b16db71f5bc2a86d59b3632a96c8c3ee934bde2bc8641ee83a6070eb"
+CF_URL="https://github.com/cloudflare/cloudflared/releases/download/${CF_VERSION}/cloudflared-linux-arm64"
+API_BASE_FILE="$STATE_DIR/api-base"
+DEVICE_ID_FILE="$STATE_DIR/device-id"
+KEY_FILE="$STATE_DIR/device.key"
+CLAIMED_FLAG="$STATE_DIR/claimed"
+FETCHED_FLAG="$STATE_DIR/has-fetched"
+DEVICE_ID=""
+
+log() { echo "[litgui-tunnel] $*"; }
+
+# Status for volumio's /api/cloud (world-readable tmpfs; reset on
+# service stop -- correct runtime semantics). Never fatal.
+status_write() {
+  printf '{"state":"%s","detail":"%s","deviceId":"%s"}\n' \
+    "$1" "$(printf '%s' "${2:-}" | tr -d '"')" "${DEVICE_ID}" \
+    > "$RUN_DIR/status.json" 2>/dev/null || true
+}
+
+verify() { echo "${CF_SHA256}  ${1}" | sha256sum -c --status; }
+
+b64url_decode() {
+  local s="$1"
+  case $(( ${#s} % 4 )) in
+    2) s="${s}==" ;;
+    3) s="${s}=" ;;
+  esac
+  printf '%s' "$s" | basenc -d --base64url
+}
+
+json_field() { tr -d ' \n' | sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p"; }
+
+# Direct-call POST helper (NOT via $() -- subshell strands globals).
+# Sets HTTP_CODE + HTTP_BODY; 000 = network failure.
+api_post() {
+  local resp
+  resp="$(curl -sS -w $'\n%{http_code}' -X POST "$API_BASE$1" \
+    -H 'Content-Type: application/json' -d "$2")" \
+    || { HTTP_CODE=000; HTTP_BODY=""; return 0; }
+  HTTP_CODE="${resp##*$'\n'}"
+  HTTP_BODY="${resp%$'\n'*}"
+}
+
+# Fresh single-use challenge (120s TTL) -> Ed25519 raw sig over the
+# DECODED bytes -> b64url no-pad. Sets CHALLENGE + SIGNATURE.
+get_signed_challenge() {
+  api_post /api/devices/challenge "{\"deviceId\":\"$DEVICE_ID\"}"
+  [ "$HTTP_CODE" = "200" ] || return 1
+  CHALLENGE="$(printf '%s' "$HTTP_BODY" | json_field challenge)"
+  [ -n "$CHALLENGE" ] || return 1
+  local chbin sigbin
+  chbin="$(mktemp)"; sigbin="$(mktemp)"
+  b64url_decode "$CHALLENGE" > "$chbin"
+  openssl pkeyutl -sign -inkey "$KEY_FILE" -rawin -in "$chbin" -out "$sigbin"
+  SIGNATURE="$(basenc --base64url < "$sigbin" | tr -d '=' | tr -d '\n')"
+  rm -f "$chbin" "$sigbin"
+}
+
+# -- 1. Ensure pinned cloudflared --------------------------------
+mkdir -p "$BIN_DIR"
+if [ -x "$CF_BIN" ] && verify "$CF_BIN"; then
+  :
+else
+  if [ -e "$CF_BIN" ]; then
+    log "cloudflared present but FAILS pin verification -- replacing"
+    rm -f "$CF_BIN"
+  fi
+  log "Downloading cloudflared ${CF_VERSION}..."
+  TMP="$BIN_DIR/.cf-download.$$"
+  curl -fsSL "$CF_URL" -o "$TMP"
+  if ! verify "$TMP"; then
+    rm -f "$TMP"
+    log "ERROR: downloaded binary fails sha256 pin -- refusing to run"
+    exit 1
+  fi
+  chmod 0755 "$TMP"
+  mv -f "$TMP" "$CF_BIN"
+  log "cloudflared ${CF_VERSION} installed (pin verified)"
+fi
+
+# -- 2. Register device identity (idempotent) --------------------
+[ -f "$API_BASE_FILE" ] || { log "ERROR: api-base missing -- reinstall plugin"; exit 1; }
+API_BASE="$(head -n1 "$API_BASE_FILE" | tr -d '[:space:]')"
+
+if [ -s "$DEVICE_ID_FILE" ]; then
+  DEVICE_ID="$(head -n1 "$DEVICE_ID_FILE" | tr -d '[:space:]')"
+  log "Device identity: $DEVICE_ID"
+else
+  log "Registering device with $API_BASE ..."
+  PUB_B64URL="$(openssl pkey -in "$KEY_FILE" -pubout -outform DER | tail -c 32 | basenc --base64url | tr -d '=')"
+  api_post /api/devices/register "{\"publicKey\":\"$PUB_B64URL\"}"
+  if [ "$HTTP_CODE" != "200" ]; then
+    log "ERROR: register failed (HTTP $HTTP_CODE): $HTTP_BODY"
+    exit 1
+  fi
+  DEVICE_ID="$(printf '%s' "$HTTP_BODY" | json_field deviceId)"
+  if [ -z "$DEVICE_ID" ]; then
+    log "ERROR: register returned no deviceId: $HTTP_BODY"
+    exit 1
+  fi
+  printf '%s\n' "$DEVICE_ID" > "$DEVICE_ID_FILE"
+  chmod 0644 "$DEVICE_ID_FILE"
+  log "Device registered: $DEVICE_ID"
+fi
+
+# -- 3. Claim gate (pre-pair idle; no token polling) --------------
+# Unclaimed devices get uniform 401 from token (anti-enumeration, by
+# design) -- so we NEVER poll token pre-claim. Idle on the code file
+# volumio drops (local stat only, zero network). Claim failures back
+# off (doubling, 60s cap) so a code-spamming volumio can't make this
+# wrapper hammer the API.
+if [ ! -f "$CLAIMED_FLAG" ]; then
+  log "Not claimed -- waiting for pairing code at $PAIR_DIR/code"
+  status_write idle "waiting for pairing code"
+  CLAIM_BACKOFF=5
+  while [ ! -f "$CLAIMED_FLAG" ]; do
+    if [ -f "$PAIR_DIR/code" ]; then
+      CODE="$(head -c 32 "$PAIR_DIR/code" | tr -cd 'A-Za-z0-9' | tr 'a-z' 'A-Z')"
+      rm -f "$PAIR_DIR/code"
+      status_write claiming "code received"
+      if [ -n "$CODE" ] && get_signed_challenge; then
+        api_post /api/devices/claim \
+          "{\"code\":\"$CODE\",\"deviceId\":\"$DEVICE_ID\",\"challenge\":\"$CHALLENGE\",\"signature\":\"$SIGNATURE\"}"
+        if [ "$HTTP_CODE" = "200" ]; then
+          touch "$CLAIMED_FLAG"
+          log "Claim succeeded -- device paired"
+          break
+        fi
+        log "Claim failed (HTTP $HTTP_CODE): $HTTP_BODY"
+        status_write error "claim failed HTTP $HTTP_CODE"
+      else
+        log "Claim prep failed (bad code or challenge unavailable)"
+        status_write error "claim prep failed"
+      fi
+      sleep "$CLAIM_BACKOFF"
+      CLAIM_BACKOFF=$(( CLAIM_BACKOFF * 2 )); [ "$CLAIM_BACKOFF" -gt 60 ] && CLAIM_BACKOFF=60
+    else
+      sleep 5
+    fi
+  done
+fi
+
+# -- 4. Token fetch (challenge-response) --------------------------
+#   401 + has-fetched   -> kill-switch: exit 0 (no systemd restart)
+#   401 + never-fetched -> log + slow retry (should not occur under
+#                          the claim gate; never exit on it)
+#   503                 -> authed, tunnel not provisioned: backoff
+#   other non-200       -> exit 1 (systemd restarts)
+status_write waiting-tunnel "claimed; fetching token"
+BACKOFF=5
+while :; do
+  if ! get_signed_challenge; then
+    log "challenge unavailable (HTTP $HTTP_CODE), retrying in ${BACKOFF}s"
+    sleep "$BACKOFF"
+    BACKOFF=$(( BACKOFF * 2 )); [ "$BACKOFF" -gt 60 ] && BACKOFF=60
+    continue
+  fi
+  api_post /api/devices/token \
+    "{\"deviceId\":\"$DEVICE_ID\",\"challenge\":\"$CHALLENGE\",\"signature\":\"$SIGNATURE\"}"
+  case "$HTTP_CODE" in
+    200)
+      TUNNEL_TOKEN="$(printf '%s' "$HTTP_BODY" | json_field tunnelToken)"
+      if [ -z "$TUNNEL_TOKEN" ]; then
+        log "ERROR: token response malformed: $HTTP_BODY"
+        exit 1
+      fi
+      touch "$FETCHED_FLAG"
+      break
+      ;;
+    401)
+      if [ -f "$FETCHED_FLAG" ]; then
+        log "Device REVOKED by server (401) -- stopping. Re-pair to restore."
+        status_write revoked "server kill-switch"
+        exit 0
+      fi
+      log "401 before first fetch (unexpected under claim gate) -- slow retry"
+      status_write error "401 pre-first-fetch"
+      sleep 60
+      ;;
+    503)
+      log "Authenticated; tunnel not provisioned yet. Retrying in ${BACKOFF}s"
+      status_write waiting-tunnel "tunnel not provisioned"
+      sleep "$BACKOFF"
+      BACKOFF=$(( BACKOFF * 2 )); [ "$BACKOFF" -gt 60 ] && BACKOFF=60
+      ;;
+    *)
+      log "ERROR: token fetch failed (HTTP $HTTP_CODE): $HTTP_BODY"
+      exit 1
+      ;;
+  esac
+done
+
+# -- 5. Run the tunnel --------------------------------------------
+log "Token acquired -- starting cloudflared"
+status_write running "tunnel starting"
+exec "$CF_BIN" tunnel run --token "$TUNNEL_TOKEN"
