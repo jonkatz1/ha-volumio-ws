@@ -32,6 +32,10 @@ var fs = require('fs');
 
 var DEFAULT_PORT = 7777;
 
+var PAIR_DIR = '/var/lib/litgui-pair';
+var PAIR_CODE_FILE = path.join(PAIR_DIR, 'code');
+var STATUS_FILE = '/run/litgui-tunnel/status.json';
+
 module.exports = ControllerLitGUI;
 
 function ControllerLitGUI(context) {
@@ -106,6 +110,22 @@ ControllerLitGUI.prototype._startExpress = function () {
   var port = self.port || DEFAULT_PORT;
 
   var uiDir = path.join(__dirname, 'ui');
+
+  // Discovery file: written at every start so a reconfigured port is
+  // always current. Served statically by BOTH origins — this Express
+  // server and Volumio's :3000 serve the same ui dir — so a page on
+  // either can learn the Express port.
+  try {
+    fs.writeFileSync(
+      path.join(uiDir, 'cloud-config.json'),
+      JSON.stringify({ port: port }) + '\n'
+    );
+  } catch (e) {
+    self.logger.warn(
+      '[LitGUI] Could not write cloud-config.json: ' + (e && e.message ? e.message : e)
+    );
+  }
+
   var app = express();
 
   // Serve static assets (index.html, litgui-panel.js, favicon.svg).
@@ -115,18 +135,104 @@ ControllerLitGUI.prototype._startExpress = function () {
   // before the routes (which read req.body) and before the SPA fallback.
   app.use(express.json());
 
-  // Cloud routes (T55). Registered ahead of the SPA fallback so GET
-  // routes return JSON instead of index.html. Bodies are deferred to
-  // the pinned Model-B contract; these 501 stubs lock the mount order
-  // and are testable now.
+  // CORS for the /api routes. The same ui dir is also served by
+  // Volumio's :3000, so a page from that origin must be able to call
+  // these routes cross-origin — whether the machine was reached by IP
+  // or mDNS name. Security scope: /api/pair is a write endpoint, so
+  // Allow-Origin is deliberately reflected-with-validation — the
+  // origin's hostname must equal the hostname this request was
+  // addressed to (same machine, any port) — and never '*'. Disallowed
+  // or unparseable origins fall through with no CORS headers: the
+  // browser blocks the response; same-origin and non-browser callers
+  // (no Origin header) are unaffected, which is why this never 403s.
+  app.use('/api', function (req, res, next) {
+    var origin = req.headers.origin;
+    if (!origin) return next();
+
+    var allowed = false;
+    try {
+      var originHost = new URL(origin).hostname;
+      var requestHost = String(req.headers.host || '').split(':')[0];
+      allowed = !!originHost && originHost === requestHost;
+    } catch (e) {
+      allowed = false;
+    }
+    if (!allowed) return next();
+
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    if (req.method === 'OPTIONS') return res.status(204).end();
+    next();
+  });
+
+  // Cloud routes (T55 S3). Registered ahead of the SPA fallback so GET
+  // routes return JSON instead of index.html. pair and cloud are
+  // implemented against the litgui-tunnel service (pairing code goes
+  // into its drop-box file, status comes from its status file); unpair
+  // is deliberately cloud-side — see its comment below.
+
+  // Accept a pairing code and hand it to the tunnel service by writing
+  // the drop-box file. Gated on the service's advertised state: only
+  // "idle" and "error" mean it is waiting for a code. Anything else —
+  // mid-claim, running, revoked, or "unavailable" (status file missing
+  // or unreadable, i.e. the service isn't running to consume a code) —
+  // is a 409.
   app.post('/api/pair', function (req, res) {
-    res.status(501).json({ error: 'Not implemented (pending contract)' });
+    var raw = req.body && req.body.code;
+    if (typeof raw !== 'string') {
+      return res.status(400).json({ error: 'invalid code' });
+    }
+    var code = String(raw).replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+    if (!code || code.length > 32) {
+      return res.status(400).json({ error: 'invalid code' });
+    }
+
+    var state = 'unavailable';
+    try {
+      var status = JSON.parse(fs.readFileSync(STATUS_FILE, 'utf8'));
+      if (status && status.state) state = status.state;
+    } catch (e) {}
+    if (state !== 'idle' && state !== 'error') {
+      return res.status(409).json({ error: 'pairing unavailable', state: state });
+    }
+
+    try {
+      fs.writeFileSync(PAIR_CODE_FILE, code + '\n');
+    } catch (e) {
+      self.logger.warn(
+        '[LitGUI] Could not write pairing code: ' + (e && e.message ? e.message : e)
+      );
+      return res.status(500).json({ error: 'could not write pairing code' });
+    }
+    res.status(200).json({ accepted: true });
   });
+
+  // Report cloud/tunnel status: the service's status file returned
+  // as-is. Absent or unreadable is itself a state ("unavailable"), not
+  // an error — this route never 404s or 500s, so the UI can always
+  // render something.
   app.get('/api/cloud', function (req, res) {
-    res.status(501).json({ error: 'Not implemented (pending contract)' });
+    var status;
+    try {
+      status = JSON.parse(fs.readFileSync(STATUS_FILE, 'utf8'));
+    } catch (e) {
+      status = {
+        state: 'unavailable',
+        detail: 'cloud service not running',
+        deviceId: ''
+      };
+    }
+    res.status(200).json(status);
   });
+
+  // Unpair is a cloud-side revoke, not a device endpoint — this 501 is
+  // deliberate, not unfinished.
   app.post('/api/unpair', function (req, res) {
-    res.status(501).json({ error: 'Not implemented (pending contract)' });
+    res.status(501).json({
+      error: 'unpair is a cloud-side revoke, not a device endpoint'
+    });
   });
 
   // SPA fallback: any GET that didn't match a static file returns

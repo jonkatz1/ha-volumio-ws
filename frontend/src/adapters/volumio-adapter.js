@@ -644,6 +644,100 @@ export class VolumioAdapter {
     return data.value;
   }
 
+  // ── Cloud pairing (plugin Express, discovered port) ───────
+  //
+  // The /api/cloud and /api/pair routes live on the plugin's Express
+  // server, whose port is discovered at runtime from cloud-config.json
+  // — written by the plugin on every start and served by BOTH origins
+  // from the shared ui dir. That keeps these methods working when the
+  // page is served by Volumio's :3000; CORS on the Express side
+  // permits same-host cross-port calls.
+
+  /**
+   * Resolve and cache the Express server's base URL from
+   * cloud-config.json. Fetched RELATIVE to the page so it resolves
+   * under both origins and any path prefix. A failed discovery is not
+   * cached — the next call retries. Never throws; resolves to null
+   * when the config is unreachable, non-JSON (SPA fallback), or holds
+   * an invalid port.
+   */
+  async _cloudApiBase() {
+    if (this._cloudApiBaseUrl) return this._cloudApiBaseUrl;
+    try {
+      const resp = await fetch("cloud-config.json");
+      if (!resp.ok) return null;
+      const contentType = resp.headers.get("content-type") || "";
+      if (!contentType.includes("application/json")) return null;
+      const cfg = await resp.json();
+      const port = cfg && cfg.port;
+      if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+      const { protocol, hostname } = window.location;
+      this._cloudApiBaseUrl = `${protocol}//${hostname}:${port}`;
+      return this._cloudApiBaseUrl;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Read cloud/tunnel status from the plugin's Express server. Never
+   * throws: failed port discovery, network failure, non-OK, or a
+   * non-JSON body all collapse to the same "unavailable" shape the
+   * route itself reports when the cloud service is down.
+   */
+  async fetchCloudStatus() {
+    const unavailable = {
+      state: "unavailable",
+      detail: "cloud service not running",
+      deviceId: "",
+    };
+    const base = await this._cloudApiBase();
+    if (!base) return unavailable;
+    try {
+      const resp = await fetch(`${base}/api/cloud`);
+      if (!resp.ok) return unavailable;
+      // A 200 alone doesn't prove the route exists — a plugin without
+      // the cloud routes answers any GET with index.html via the SPA
+      // fallback. Require a JSON content-type before parsing.
+      const contentType = resp.headers.get("content-type") || "";
+      if (!contentType.includes("application/json")) return unavailable;
+      return await resp.json();
+    } catch {
+      return unavailable;
+    }
+  }
+
+  /**
+   * Submit a pairing code to the plugin's Express server. Resolves to
+   * { ok, status, body } where body is the parsed JSON response, or
+   * null when the response has no JSON body. Never throws — failed
+   * port discovery or a network failure resolves to
+   * { ok: false, status: 0, body: null }.
+   */
+  async submitPairCode(code) {
+    const base = await this._cloudApiBase();
+    if (!base) return { ok: false, status: 0, body: null };
+    try {
+      const resp = await fetch(`${base}/api/pair`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code }),
+      });
+      let body = null;
+      const contentType = resp.headers.get("content-type") || "";
+      if (contentType.includes("application/json")) {
+        try {
+          body = await resp.json();
+        } catch {
+          // JSON content-type but unparseable body — leave body null.
+        }
+      }
+      return { ok: resp.ok, status: resp.status, body };
+    } catch {
+      return { ok: false, status: 0, body: null };
+    }
+  }
+
   // ── EIO3 transport — open / handshake ─────────────────────
 
   /**

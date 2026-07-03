@@ -122,6 +122,10 @@ class VolumioPanel extends LitElement {
       _settingClickAction: { type: String, state: true },
       _settingQueueThumbnails: { type: Boolean, state: true },
       _settingBrowseViewMode: { type: String, state: true },
+      // Cloud pairing state (standalone)
+      _cloudStatus: { type: Object, state: true },
+      _cloudPairPending: { type: Boolean, state: true },
+      _cloudPairError: { type: String, state: true },
     };
   }
 
@@ -713,6 +717,11 @@ class VolumioPanel extends LitElement {
     this._settingClickAction = safeGet("volumio-default-click", "play_now");
     this._settingQueueThumbnails = safeGet("volumio-queue-thumbnails") !== "false";
     this._settingBrowseViewMode = safeGet("volumio-browse-view-mode", "grid");
+    // Cloud pairing state (standalone; polled while settings view is active)
+    this._cloudStatus = null;
+    this._cloudPairPending = false;
+    this._cloudPairError = "";
+    this._cloudPollTimer = null;
   }
 
   connectedCallback() {
@@ -770,6 +779,10 @@ class VolumioPanel extends LitElement {
   disconnectedCallback() {
     super.disconnectedCallback();
     this._adapter.disconnect();
+    if (this._cloudPollTimer !== null) {
+      clearInterval(this._cloudPollTimer);
+      this._cloudPollTimer = null;
+    }
     window.removeEventListener("resize", this._onResize);
     window.removeEventListener("keydown", this._keyHandler);
     window.removeEventListener("popstate", this._onPopState);
@@ -852,6 +865,14 @@ class VolumioPanel extends LitElement {
   }
 
   updated(/* changedProps */) {
+    // Cloud status polling tracks the active view — idempotent start/stop
+    // on every render (same philosophy as the checks below), which catches
+    // every mutation path of _activeView (nav, back button, popstate)
+    // without changedProps bookkeeping. Deliberately ahead of the ready
+    // gate: the poll is a plain same-origin fetch and must not depend on
+    // the WebSocket adapter being connected.
+    this._syncCloudPolling();
+
     // Side effects gate on adapter readiness rather than hass/panel
     // changes. Works for both modes:
     //   - HA:          hass change → updateHass → ready → render → updated
@@ -924,6 +945,7 @@ class VolumioPanel extends LitElement {
         @volumio-history-clear=${this._onHistoryClear}
         @volumio-setting-change=${this._onSettingChange}
         @volumio-set-ui=${this._onSetUi}
+        @volumio-cloud-pair=${this._onCloudPair}
       >
         <volumio-top-bar
           active-view="${this._activeView}"
@@ -1068,6 +1090,7 @@ class VolumioPanel extends LitElement {
         @volumio-history-clear=${this._onHistoryClear}
         @volumio-setting-change=${this._onSettingChange}
         @volumio-set-ui=${this._onSetUi}
+        @volumio-cloud-pair=${this._onCloudPair}
       >
         <volumio-top-bar
           ?mobile=${true}
@@ -1500,6 +1523,9 @@ class VolumioPanel extends LitElement {
         ?queue-thumbnails=${this._settingQueueThumbnails}
         browse-view-mode="${this._settingBrowseViewMode}"
         .standalone=${this._mode === "volumio"}
+        .cloudStatus=${this._cloudStatus}
+        .cloudPairPending=${this._cloudPairPending}
+        .cloudPairError=${this._cloudPairError}
         ui-port="${typeof window !== "undefined" && window.location ? window.location.port : ""}"
         .aboutInfo=${{
           volumioUrl: this._adapter.getVolumioUrl(),
@@ -2465,6 +2491,55 @@ class VolumioPanel extends LitElement {
         window.location.href = `http://${window.location.hostname}/playback`;
       }
     }, 1500);
+  }
+
+  // ── Cloud pairing (standalone settings) ────────────────────
+
+  /**
+   * Start/stop the cloud status poll so it runs exactly while the
+   * standalone settings view is on screen. Called from updated() on
+   * every render — both branches are idempotent.
+   */
+  _syncCloudPolling() {
+    const shouldPoll = this._mode === "volumio" && this._activeView === "settings";
+    if (shouldPoll && this._cloudPollTimer === null) {
+      // Immediate fetch on view-enter; the interval takes over from there.
+      this._fetchCloudStatus();
+      this._cloudPollTimer = setInterval(() => this._fetchCloudStatus(), 5000);
+    } else if (!shouldPoll && this._cloudPollTimer !== null) {
+      clearInterval(this._cloudPollTimer);
+      this._cloudPollTimer = null;
+    }
+  }
+
+  async _fetchCloudStatus() {
+    // Adapter contract: never throws; the HA adapter returns null.
+    this._cloudStatus = await this._adapter.fetchCloudStatus();
+  }
+
+  /**
+   * Pair-code submit from the settings panel's Cloud section (standalone
+   * only — the section that fires this is gated to standalone). The
+   * adapter owns the fetch. Success writes nothing here: the status poll
+   * moves the wrapper state off "idle", which hides the pairing input —
+   * the immediate refresh just skips the 5s poll wait.
+   */
+  async _onCloudPair(e) {
+    const { code } = e.detail || {};
+    this._cloudPairPending = true;
+    this._cloudPairError = "";
+    const result = await this._adapter.submitPairCode(code);
+    if (result && result.ok) {
+      this._fetchCloudStatus();
+    } else {
+      const status = result ? result.status : 0;
+      const bodyError = result && result.body ? result.body.error : "";
+      let fallback = "Pairing failed";
+      if (status === 409) fallback = "Pairing not available right now";
+      else if (status === 400) fallback = "Invalid code";
+      this._cloudPairError = bodyError || fallback;
+    }
+    this._cloudPairPending = false;
   }
 
   _onSourceSelect(e) {

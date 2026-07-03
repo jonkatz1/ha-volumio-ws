@@ -23,6 +23,9 @@ class VolumioSettingsPanel extends LitElement {
       aboutInfo: { type: Object },
       standalone: { type: Boolean },
       uiPort: { type: String, attribute: "ui-port" },
+      cloudStatus: { type: Object },
+      cloudPairPending: { type: Boolean },
+      cloudPairError: { type: String },
     };
   }
 
@@ -309,6 +312,44 @@ class VolumioSettingsPanel extends LitElement {
         outline: none;
         border-color: var(--primary-color, #03a9f4);
       }
+
+      /* ── Cloud pairing ─────────────── */
+      .pair-input {
+        flex: 1;
+        min-width: 0;
+        padding: 8px 12px;
+        border-radius: 8px;
+        border: 1px solid var(--divider-color, rgba(255, 255, 255, 0.12));
+        background: var(--card-background-color, #1e1e1e);
+        color: var(--primary-text-color);
+        font-size: 14px;
+      }
+      .pair-input:focus {
+        outline: none;
+        border-color: var(--primary-color, #03a9f4);
+      }
+      .btn {
+        padding: 6px 16px;
+        border: none;
+        border-radius: 8px;
+        background: var(--primary-color, #03a9f4);
+        color: #fff;
+        font-size: 13px;
+        font-weight: 500;
+        cursor: pointer;
+        flex-shrink: 0;
+        transition: background 0.15s, color 0.15s, opacity 0.15s;
+      }
+      .btn:disabled {
+        opacity: 0.4;
+        cursor: default;
+      }
+      .pair-error {
+        font-size: 12px;
+        color: var(--error-color, #f44336);
+        margin-top: 4px;
+        line-height: 1.4;
+      }
     `;
   }
 
@@ -320,6 +361,10 @@ class VolumioSettingsPanel extends LitElement {
     this.aboutInfo = {};
     this.standalone = false;
     this.uiPort = "";
+    this.cloudStatus = null;
+    this._pairCode = "";
+    this.cloudPairPending = false;
+    this.cloudPairError = "";
   }
 
   render() {
@@ -404,6 +449,37 @@ class VolumioSettingsPanel extends LitElement {
         </div>
       ` : ""}
 
+      ${this.standalone ? html`
+        <div class="section">
+          <div class="section-title">Cloud</div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label">Remote access</div>
+              <div class="setting-desc">${this._cloudStateLabel()}</div>
+            </div>
+          </div>
+          ${this._cloudState() === "idle" || this._cloudState() === "error" ? html`
+            <div class="setting-row">
+              <input
+                class="pair-input"
+                type="text"
+                placeholder="Pairing code"
+                .value=${this._pairCode}
+                @input=${this._onPairInput}
+              />
+              <button
+                class="btn"
+                ?disabled=${!this._pairCode.trim() || this.cloudPairPending}
+                @click=${this._onPairClick}
+              >Pair</button>
+            </div>
+            ${this.cloudPairError ? html`
+              <div class="pair-error">${this.cloudPairError}</div>
+            ` : ""}
+          ` : ""}
+        </div>
+      ` : ""}
+
       ${this.aboutInfo.volumioUrl && this.standalone && this.uiPort === "7777" ? html`
         <div class="section">
           <div class="section-title">Volumio System</div>
@@ -480,6 +556,48 @@ class VolumioSettingsPanel extends LitElement {
     // Reset the select back to the prompt so re-selecting the same UI
     // still fires a change event next time.
     e.target.value = "";
+  }
+
+  // Wrapper state, with null / missing state collapsed to "unavailable"
+  // so the mapping below never sees a blank.
+  _cloudState() {
+    return this.cloudStatus && this.cloudStatus.state
+      ? this.cloudStatus.state
+      : "unavailable";
+  }
+
+  _cloudStateLabel() {
+    const state = this._cloudState();
+    if (state === "error") {
+      return "Error: " + ((this.cloudStatus && this.cloudStatus.detail) || "unknown");
+    }
+    const LABELS = {
+      unavailable: "Cloud service not running",
+      idle: "Not paired",
+      claiming: "Pairing…",
+      "waiting-tunnel": "Paired — connecting…",
+      running: "Connected",
+      revoked: "Access revoked — re-pair to restore",
+    };
+    // Unknown states fall through as-is — future wrapper states show
+    // their raw name rather than a blank row.
+    return LABELS[state] || state;
+  }
+
+  _onPairInput(e) {
+    // _pairCode is deliberately not reactive — the click handler reads it
+    // directly. Only the empty/non-empty flip needs a render, because it
+    // gates the Pair button's disabled state.
+    const wasEmpty = !this._pairCode.trim();
+    this._pairCode = e.target.value;
+    if (wasEmpty !== !this._pairCode.trim()) this.requestUpdate();
+  }
+
+  _onPairClick() {
+    this.dispatchEvent(new CustomEvent("volumio-cloud-pair", {
+      detail: { code: this._pairCode },
+      bubbles: true, composed: true,
+    }));
   }
 }
 
