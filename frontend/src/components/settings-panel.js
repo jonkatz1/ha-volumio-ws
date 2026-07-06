@@ -350,6 +350,34 @@ class VolumioSettingsPanel extends LitElement {
         margin-top: 4px;
         line-height: 1.4;
       }
+      .status-dot {
+        display: inline-block;
+        width: 10px;
+        height: 10px;
+        border-radius: 50%;
+        margin-right: 8px;
+        flex-shrink: 0;
+        vertical-align: middle;
+      }
+      .dot-grey {
+        background: var(--secondary-text-color, #999);
+      }
+      .dot-green {
+        background: #4caf50;
+      }
+      .dot-amber {
+        background: var(--primary-color, #EF9F27);
+      }
+      .dot-red {
+        background: var(--error-color, #f44336);
+      }
+      .cloud-link {
+        color: var(--primary-color, #EF9F27);
+        text-decoration: none;
+      }
+      .cloud-link:hover {
+        text-decoration: underline;
+      }
     `;
   }
 
@@ -454,8 +482,11 @@ class VolumioSettingsPanel extends LitElement {
           <div class="section-title">Cloud</div>
           <div class="setting-row">
             <div class="setting-info">
-              <div class="setting-label">Remote access</div>
+              <div class="setting-label"><span class="status-dot ${this._cloudDotClass()}"></span>Remote access</div>
               <div class="setting-desc">${this._cloudStateLabel()}</div>
+              ${this._cloudState() === "revoked" ? html`
+                <div class="setting-desc">Manage devices at <a class="cloud-link" href="https://litgui.com" target="_blank" rel="noopener noreferrer">litgui.com</a></div>
+              ` : ""}
             </div>
           </div>
           ${this._cloudState() === "idle" || this._cloudState() === "error" ? html`
@@ -582,6 +613,18 @@ class VolumioSettingsPanel extends LitElement {
     // Unknown states fall through as-is — future wrapper states show
     // their raw name rather than a blank row.
     return LABELS[state] || state;
+  }
+
+  _cloudDotClass() {
+    const DOTS = {
+      running: "dot-green",
+      claiming: "dot-amber",
+      "waiting-tunnel": "dot-amber",
+      revoked: "dot-red",
+      error: "dot-red",
+    };
+    // idle, unavailable, and unknown states all read as inactive grey.
+    return DOTS[this._cloudState()] || "dot-grey";
   }
 
   _onPairInput(e) {
