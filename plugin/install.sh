@@ -131,6 +131,7 @@ ProtectHome=yes
 ReadWritePaths=/var/lib/litgui-tunnel /var/lib/litgui-pair
 RuntimeDirectory=litgui-tunnel
 RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
 CapabilityBoundingSet=
 SystemCallArchitectures=native
 ProtectKernelModules=yes
