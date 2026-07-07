@@ -221,10 +221,20 @@ export class VolumioAdapter {
   async connect({ host, port } = {}) {
     this._host = host || window.location.hostname;
     this._port = port || 3000;
-    this._baseUrl = `http://${this._host}:${this._port}`;
+    this._baseUrl = this._httpBase();
     this._shuttingDown = false;
     this._reconnectAttempts = 0;
     return this._open();
+  }
+
+  /** HTTP origin for REST, albumart, cloud-config. Subclass override point. */
+  _httpBase() {
+    return `http://${this._host}:${this._port}`;
+  }
+
+  /** Socket.io EIO3 WebSocket URL. Subclass override point. */
+  _wsUrl() {
+    return `ws://${this._host}:${this._port}/socket.io/?EIO=3&transport=websocket`;
   }
 
   /** Clean shutdown — closes WS, stops timers, clears listeners. */
@@ -746,7 +756,7 @@ export class VolumioAdapter {
    */
   _open() {
     return new Promise((resolve, reject) => {
-      const url = `ws://${this._host}:${this._port}/socket.io/?EIO=3&transport=websocket`;
+      const url = this._wsUrl();
       let ws;
       try {
         ws = new WebSocket(url);

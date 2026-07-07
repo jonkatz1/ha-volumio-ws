@@ -18,19 +18,23 @@
  *   import { createAdapter } from "./adapters";
  *   const adapter = createAdapter("ha");        // HA mode (default)
  *   const adapter = createAdapter("volumio");   // standalone mode
+ *   const adapter = createAdapter("cloud");     // remote via Cloudflare tunnel
  */
 
 import { HAAdapter } from "./ha-adapter.js";
 import { VolumioAdapter } from "./volumio-adapter.js";
+import { CloudAdapter } from "./cloud-adapter.js";
 
 /**
- * @param {"ha" | "volumio"} [mode="ha"]
- * @returns {HAAdapter | VolumioAdapter}
+ * @param {"ha" | "volumio" | "cloud"} [mode="ha"]
+ * @returns {HAAdapter | VolumioAdapter | CloudAdapter}
  */
 export function createAdapter(mode = "ha") {
   switch (mode) {
     case "volumio":
       return new VolumioAdapter();
+    case "cloud":
+      return new CloudAdapter();
     case "ha":
       return new HAAdapter();
     default:
@@ -43,4 +47,4 @@ export function createAdapter(mode = "ha") {
 
 // Re-export the classes for any caller that needs to type-check or
 // instantiate directly (tests, advanced wiring). The panel uses createAdapter.
-export { HAAdapter, VolumioAdapter };
+export { HAAdapter, VolumioAdapter, CloudAdapter };
