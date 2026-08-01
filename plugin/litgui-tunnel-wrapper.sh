@@ -26,14 +26,16 @@ KEY_FILE="$STATE_DIR/device.key"
 CLAIMED_FLAG="$STATE_DIR/claimed"
 FETCHED_FLAG="$STATE_DIR/has-fetched"
 DEVICE_ID=""
+DEVICE_NAME=""
 
 log() { echo "[litgui-tunnel] $*"; }
 
 # Status for volumio's /api/cloud (world-readable tmpfs; reset on
 # service stop -- correct runtime semantics). Never fatal.
 status_write() {
-  printf '{"state":"%s","detail":"%s","deviceId":"%s"}\n' \
+  printf '{"state":"%s","detail":"%s","deviceId":"%s","name":"%s"}\n' \
     "$1" "$(printf '%s' "${2:-}" | tr -d '"')" "${DEVICE_ID}" \
+    "$(printf '%s' "${DEVICE_NAME:-}" | tr -d '"')" \
     > "$RUN_DIR/status.json" 2>/dev/null || true
 }
 
@@ -49,6 +51,10 @@ b64url_decode() {
 }
 
 json_field() { tr -d ' \n' | sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p"; }
+
+# Like json_field but preserves spaces inside the value (device names).
+# Only strips newlines; the regex is the same first-match extraction.
+json_field_text() { tr -d '\n' | sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p"; }
 
 # Direct-call POST helper (NOT via $() -- subshell strands globals).
 # Sets HTTP_CODE + HTTP_BODY; 000 = network failure.
@@ -210,7 +216,56 @@ while :; do
   esac
 done
 
-# -- 5. Run the tunnel --------------------------------------------
-log "Token acquired -- starting cloudflared"
+# -- 5. Run the tunnel (supervised) -------------------------------
+# T57: cloudflared runs as a CHILD, not exec'd -- the wrapper stays
+# alive to re-verify with the cloud every RECHECK_INTERVAL:
+#   200            -> still authorized; refresh name in status.json
+#                     (renames propagate at this cadence)
+#   401 (fetched)  -> REVOKED: kill cloudflared, status revoked, exit 0
+#   503 / network  -> cloud-side trouble; NEVER sever a healthy tunnel
+# If cloudflared exits on its own (e.g. tunnel deleted server-side),
+# the wrapper exits 1 -> systemd restarts -> full re-auth loop, which
+# lands in revoked/exit-0 if the device is gone (self-healing, no
+# death-loop).
+RECHECK_INTERVAL=900
+DEVICE_NAME="$(printf '%s' "$HTTP_BODY" | json_field_text name)"
+log "Token acquired -- starting cloudflared (supervised)"
 status_write running "tunnel starting"
-exec "$CF_BIN" tunnel run --token "$TUNNEL_TOKEN"
+"$CF_BIN" tunnel run --token "$TUNNEL_TOKEN" &
+CF_PID=$!
+# || true guards: under set -e a kill/wait on an already-exited child
+# (wait reaps the kill signal as e.g. 143) would abort the script
+# BEFORE status_write/exit -- exactly the paths these lines implement.
+trap 'kill "$CF_PID" 2>/dev/null || true; wait "$CF_PID" 2>/dev/null || true; exit 0' TERM INT
+while :; do
+  for (( i=0; i<RECHECK_INTERVAL; i+=5 )); do
+    sleep 5
+    if ! kill -0 "$CF_PID" 2>/dev/null; then
+      log "cloudflared exited -- restarting service for full re-auth"
+      status_write error "tunnel process exited"
+      exit 1
+    fi
+  done
+  if get_signed_challenge; then
+    api_post /api/devices/token \
+      "{\"deviceId\":\"$DEVICE_ID\",\"challenge\":\"$CHALLENGE\",\"signature\":\"$SIGNATURE\"}"
+    case "$HTTP_CODE" in
+      200)
+        DEVICE_NAME="$(printf '%s' "$HTTP_BODY" | json_field_text name)"
+        status_write running "tunnel healthy"
+        ;;
+      401)
+        log "Device REVOKED by server (401) -- stopping tunnel. Re-pair to restore."
+        kill "$CF_PID" 2>/dev/null || true
+        wait "$CF_PID" 2>/dev/null || true
+        status_write revoked "server kill-switch"
+        exit 0
+        ;;
+      *)
+        log "recheck inconclusive (HTTP $HTTP_CODE) -- tunnel stays up"
+        ;;
+    esac
+  else
+    log "recheck challenge unavailable -- tunnel stays up"
+  fi
+done

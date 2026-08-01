@@ -602,6 +602,12 @@ class VolumioSettingsPanel extends LitElement {
     if (state === "error") {
       return "Error: " + ((this.cloudStatus && this.cloudStatus.detail) || "unknown");
     }
+    // T57: a running status carries the dashboard-assigned device name.
+    // Rendered via Lit text interpolation (auto-escaped); no-name
+    // running falls through to the plain "Connected" label.
+    if (state === "running" && this.cloudStatus && this.cloudStatus.name) {
+      return 'Connected as "' + this.cloudStatus.name + '"';
+    }
     const LABELS = {
       unavailable: "Cloud service not running",
       idle: "Not paired",

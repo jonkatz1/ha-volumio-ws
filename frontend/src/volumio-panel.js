@@ -735,6 +735,7 @@ class VolumioPanel extends LitElement {
     this._settingBrowseViewMode = safeGet("volumio-browse-view-mode", "grid");
     // Cloud pairing state (standalone; polled while settings view is active)
     this._cloudStatus = null;
+    this._pairSubmittedAt = 0;
     this._cloudPairPending = false;
     this._cloudPairError = "";
     this._cloudPollTimer = null;
@@ -2540,15 +2541,24 @@ class VolumioPanel extends LitElement {
 
   async _fetchCloudStatus() {
     // Adapter contract: never throws; the HA adapter returns null.
-    this._cloudStatus = await this._adapter.fetchCloudStatus();
+    const fetched = await this._adapter.fetchCloudStatus();
+    // Suppress idle for 60s after a submit: the wrapper's 5s file poll
+    // hasn't consumed the code yet — an idle overwrite would flash
+    // "Not paired" mid-pair. Any real progression (claiming, running,
+    // error, revoked) always wins and ends the window.
+    const inWindow = this._pairSubmittedAt && Date.now() - this._pairSubmittedAt < 60000;
+    if (fetched && fetched.state === "idle" && inWindow) return;
+    this._pairSubmittedAt = 0;
+    this._cloudStatus = fetched;
   }
 
   /**
    * Pair-code submit from the settings panel's Cloud section (standalone
    * only — the section that fires this is gated to standalone). The
-   * adapter owns the fetch. Success writes nothing here: the status poll
-   * moves the wrapper state off "idle", which hides the pairing input —
-   * the immediate refresh just skips the 5s poll wait.
+   * adapter owns the fetch. Success writes an optimistic "claiming"
+   * status (T57 — the wrapper hasn't consumed the code file yet); the
+   * real status poll takes over from there, with _fetchCloudStatus
+   * suppressing idle overwrites for the submit window.
    */
   async _onCloudPair(e) {
     const { code } = e.detail || {};
@@ -2556,6 +2566,14 @@ class VolumioPanel extends LitElement {
     this._cloudPairError = "";
     const result = await this._adapter.submitPairCode(code);
     if (result && result.ok) {
+      this._pairSubmittedAt = Date.now();
+      // Optimistic: the wrapper hasn't seen the code file yet — render
+      // "Pairing…" now; the real status poll takes over from here.
+      this._cloudStatus = {
+        state: "claiming",
+        detail: "code submitted",
+        deviceId: (this._cloudStatus && this._cloudStatus.deviceId) || "",
+      };
       this._fetchCloudStatus();
     } else {
       const status = result ? result.status : 0;
