@@ -11,6 +11,8 @@
     "build": "rollup -c",
     "prebuild:standalone": "npm run sync-version",
     "build:standalone": "rollup -c rollup.standalone.js",
+    "prebuild:cloud": "npm run sync-version",
+    "build:cloud": "rollup -c rollup.cloud.js",
     "build:all": "npm run build && npm run build:standalone",
     "watch": "rollup -c --watch"
   },

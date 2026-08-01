@@ -640,7 +640,23 @@ class VolumioPanel extends LitElement {
     super();
     // Mode detection: standalone host page sets the `standalone` attribute
     // on <volumio-panel>. HA panel registration sets no such attribute.
-    this._mode = this.hasAttribute("standalone") ? "volumio" : "ha";
+    // T57: cloud mode — the cloud-host attribute carries the tunnel
+    // hostname ({uuid}.litgui.com). Validated HERE, not just by the host
+    // page: a malformed or crafted attribute must not point the adapter
+    // anywhere (regex mirrors the tunnel-auth Worker's anchored UUIDv4).
+    const cloudHost = this.getAttribute("cloud-host") || "";
+    this._cloudHost =
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.litgui\.com$/i.test(cloudHost)
+        ? cloudHost.toLowerCase()
+        : null;
+    if (cloudHost && !this._cloudHost) {
+      console.error("[volumio-panel] Invalid cloud-host attribute — panel inert:", cloudHost);
+    }
+    this._mode = this._cloudHost
+      ? "cloud"
+      : this.hasAttribute("standalone")
+        ? "volumio"
+        : "ha";
     this._adapter = createAdapter(this._mode);
     this._adapterConnected = false;
     this._queue = [];
@@ -766,7 +782,17 @@ class VolumioPanel extends LitElement {
     });
     // Standalone: connect immediately. HA mode connects in willUpdate
     // when hass arrives.
-    if (this._mode === "volumio") {
+    // T57: cloud connects to the validated tunnel host — https/wss on
+    // 443, no port suffix. else-if: the hostname:3000 standalone path
+    // below must be unreachable in cloud mode (S2).
+    if (this._mode === "cloud") {
+      this._adapter
+        .connect({ host: this._cloudHost })
+        .catch((err) => {
+          console.error("[volumio-panel] Cloud adapter connect failed:", err);
+        });
+      this._adapterConnected = true;
+    } else if (this._mode === "volumio") {
       this._adapter
         .connect({ host: window.location.hostname, port: 3000 })
         .catch((err) => {
