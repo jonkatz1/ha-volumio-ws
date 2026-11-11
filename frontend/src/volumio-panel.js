@@ -791,6 +791,15 @@ class VolumioPanel extends LitElement {
         .connect({ host: this._cloudHost })
         .catch((err) => {
           console.error("[volumio-panel] Cloud adapter connect failed:", err);
+          // T57: surface the failure to the host page (player/index.html
+          // renders an error card). Composed so it crosses the shadow root.
+          this.dispatchEvent(
+            new CustomEvent("cloud-connect-failed", {
+              bubbles: true,
+              composed: true,
+              detail: { message: String(err && err.message ? err.message : err) },
+            })
+          );
         });
       this._adapterConnected = true;
     } else if (this._mode === "volumio") {
