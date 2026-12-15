@@ -231,7 +231,9 @@ RECHECK_INTERVAL=900
 DEVICE_NAME="$(printf '%s' "$HTTP_BODY" | json_field_text name)"
 log "Token acquired -- starting cloudflared (supervised)"
 status_write running "tunnel starting"
-"$CF_BIN" tunnel run --token "$TUNNEL_TOKEN" &
+# T58b M-1: token via env (TUNNEL_TOKEN), never argv -- /proc/<pid>/cmdline
+# is world-readable; /proc/<pid>/environ is owner-only.
+TUNNEL_TOKEN="$TUNNEL_TOKEN" "$CF_BIN" tunnel run &
 CF_PID=$!
 # || true guards: under set -e a kill/wait on an already-exited child
 # (wait reaps the kill signal as e.g. 143) would abort the script
