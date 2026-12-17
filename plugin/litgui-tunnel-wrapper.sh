@@ -504,13 +504,33 @@ bound_retry_wait() {
   fi
 }
 
+# Hostname part of an origin for logs ("?" if it isn't a plain host).
+url_host() {
+  local h="${1#*://}"
+  h="${h%%[/:]*}"
+  if [[ "$h" =~ ^[A-Za-z0-9.-]+$ ]] && [ "${#h}" -le 253 ]; then printf '%s' "$h"; else printf '?'; fi
+}
+
 # Fresh single-use challenge (120s TTL) for DEVICE_ID, signed for
 # <purpose> (sign_transcript). Sets CHALLENGE + SIGNATURE.
+# T72 origin handshake (T72-DESIGN.md §15): the challenge 200 carries the
+# server's configured signing origin ("origin"); nothing is signed or
+# sent unless it equals API_BASE byte for byte. Absent (a pre-round-4
+# server), not a string or different (a wrong DEVICE_AUTH_ORIGIN) ->
+# ORIGIN_MISMATCH=1 (SERVER_ORIGIN_HOST for the log) and 1: callers
+# treat it as "server mismatch", never as a 401, never clear anything.
+ORIGIN_MISMATCH=""
+SERVER_ORIGIN_HOST=""
 get_signed_challenge() {
-  CHALLENGE=""; SIGNATURE=""
+  CHALLENGE=""; SIGNATURE=""; ORIGIN_MISMATCH=""
   api_post /api/devices/challenge "{\"deviceId\":\"$DEVICE_ID\"}"
   [ "$HTTP_CODE" = "200" ] || return 1
-  json_parse "$HTTP_BODY" challenge || return 1
+  json_parse "$HTTP_BODY" challenge origin || return 1
+  if ! json_str_is origin "$API_BASE"; then
+    ORIGIN_MISMATCH=1
+    if [ "${JT[origin]:-}" = string ]; then SERVER_ORIGIN_HOST="$(url_host "${JD[origin]}")"; else SERVER_ORIGIN_HOST="(none)"; fi
+    return 1
+  fi
   CHALLENGE="$(json_str_raw challenge)"
   # (no {16,256}: interval counts above RE_DUP_MAX=255 make the ERE invalid)
   [[ "$CHALLENGE" =~ ^[A-Za-z0-9_-]+$ ]] && [ "${#CHALLENGE}" -ge 16 ] && [ "${#CHALLENGE}" -le 256 ] || return 1
@@ -544,6 +564,12 @@ sign_transcript() {
   rm -rf -- "$tdir"
   if [ "$rc" != 0 ] || [ "${#SIGNATURE}" != 86 ]; then SIGNATURE=""; return 1; fi
   return 0
+}
+
+# Log + publish a server origin mismatch (non-pairable server_mismatch).
+report_mismatch() {
+  log "Server signing origin ($SERVER_ORIGIN_HOST) does not match this device's API base ($(url_host "$API_BASE")) -- nothing signed or sent; retrying in ${1}s"
+  status_write server_mismatch "server origin does not match this device's API base"
 }
 
 # -- 1. Ensure pinned cloudflared --------------------------------
@@ -901,7 +927,8 @@ claim_attempt() {
   DEVICE_ID="$CL_ID"
   CLAIM_STAGE=challenge
   if ! get_signed_challenge claim; then
-    CLAIM_OUTCOME=retry
+    # Nothing was sent: a known non-commit (ambiguity unchanged).
+    if [ "$ORIGIN_MISMATCH" = 1 ]; then CLAIM_OUTCOME=mismatch; else CLAIM_OUTCOME=retry; fi
     return 0
   fi
   CL_INFLIGHT=1
@@ -1093,6 +1120,7 @@ claim_gate() {
           log "Could not persist the claim before sending it -- not sent, retrying in ${backoff}s"
           status_write claiming "local storage error -- retrying"
           ;;
+        mismatch) report_mismatch "$backoff" ;;
         retry)
           log "Claim not confirmed ($CLAIM_STAGE HTTP $HTTP_CODE${HTTP_FAULT:+, $HTTP_FAULT response}) -- retrying for $CL_ID in ${backoff}s"
           ;;
@@ -1162,6 +1190,8 @@ claim_gate() {
 #   retry       503: authed but tunnel not provisioned (TOKEN_BOUND=1),
 #               or the API's fail-closed limiter -- always retry
 #   nochallenge challenge request failed (network/limiter/5xx)
+#   mismatch    the challenge 200 named no / another signing origin:
+#               nothing was signed or sent (never a 401, never clears)
 #   other       anything else (network 000, other 4xx/5xx)
 # T71 HOOK (B-1): the distinct lapsed/over-cap token status becomes ONE
 # new arm in handle_token_response (TOKEN_RESULT=lapsed) plus its action
@@ -1209,7 +1239,7 @@ handle_token_response() {
 # Fresh challenge -> signed token request -> handle_token_response.
 fetch_token() {
   if ! get_signed_challenge token; then
-    TOKEN_RESULT=nochallenge
+    if [ "$ORIGIN_MISMATCH" = 1 ]; then TOKEN_RESULT=mismatch; else TOKEN_RESULT=nochallenge; fi
     return 0
   fi
   api_post /api/devices/token \
@@ -1278,6 +1308,7 @@ confirm_revoke() {
         CONFIRM_RESULT=token
         return 0
         ;;
+      mismatch) report_mismatch "$REVOKE_CONFIRM_DELAY" ;;
       *)
         log "Revoke confirmation inconclusive ($TOKEN_RESULT, HTTP $HTTP_CODE) -- identity kept, retrying"
         ;;
@@ -1291,6 +1322,7 @@ confirm_revoke() {
 #                      ok -> token held; token(503) -> keep looping
 #   unauth          -> log + slow retry (has-fetched vanished after
 #                      load_identity armed it; never clears anything)
+#   mismatch        -> server_mismatch (non-pairable), backoff
 #   retry/nochallenge -> backoff (a bound 503's Retry-After, capped, wins)
 # has-fetched is already armed here: by claim_succeeded, or by
 # load_identity for any valid claimed marker (round 7), so the round-6
@@ -1336,6 +1368,11 @@ acquire_token() {
         ;;
       nochallenge)
         log "challenge unavailable (HTTP $HTTP_CODE), retrying in ${backoff}s"
+        sleep "$backoff"
+        backoff=$(( backoff * 2 )); if [ "$backoff" -gt 60 ]; then backoff=60; fi
+        ;;
+      mismatch)
+        report_mismatch "$backoff"
         sleep "$backoff"
         backoff=$(( backoff * 2 )); if [ "$backoff" -gt 60 ]; then backoff=60; fi
         ;;
@@ -1480,7 +1517,11 @@ supervise() {
       *)
         bound_retry_wait "$RECHECK_RETRY"
         if [ "$RA_WAIT" -lt "$RECHECK_RETRY" ]; then RA_WAIT="$RECHECK_RETRY"; fi
-        log "recheck inconclusive ($TOKEN_RESULT, HTTP $HTTP_CODE) -- tunnel stays up, retry in ${RA_WAIT}s"
+        if [ "$TOKEN_RESULT" = mismatch ]; then
+          report_mismatch "$RA_WAIT"
+        else
+          log "recheck inconclusive ($TOKEN_RESULT, HTTP $HTTP_CODE) -- tunnel stays up, retry in ${RA_WAIT}s"
+        fi
         next=$(( poll_start + RA_WAIT ))
         ;;
     esac

@@ -1023,7 +1023,16 @@ stub_session() {  # stub_session <script> ; runs in a sourced subshell, prints l
       api_post /api/devices/token "{\"deviceId\":\"$1\",\"challenge\":\"$CHALLENGE\",\"signature\":\"$SIGNATURE\"${2-,\"sig\":\"v1\"}}"
       printf '%s' "$HTTP_CODE"
     }
-    challenge_for() { DEVICE_ID="$1"; get_signed_challenge "${2:-claim}"; }  # <deviceId> [purpose]
+    # challenge_for <deviceId> [purpose]: fetch + sign WITHOUT the
+    # wrapper's origin handshake (server-side contract checks);
+    # wchallenge: the wrapper's own get_signed_challenge.
+    challenge_for() {
+      DEVICE_ID="$1"; CHALLENGE=""
+      api_post /api/devices/challenge "{\"deviceId\":\"$1\"}"
+      json_parse "$HTTP_BODY" challenge && CHALLENGE="$(json_str_raw challenge)"
+      sign_transcript "${2:-claim}"
+    }
+    wchallenge() { DEVICE_ID="$1"; get_signed_challenge "${2:-claim}"; }
     claim() {  # claim <deviceId> <code> [keyfile]
       local kf="${3:-$KEY_FILE}" k0="$KEY_FILE"
       KEY_FILE="$kf"; challenge_for "$1" claim; KEY_FILE="$k0"
@@ -1362,10 +1371,16 @@ case_r6_v1_rejections() {
   id1="$(stub_session 'register')"; id2="$(stub_session 'register')"
   ctl code '{"code":"VONE0001","name":"Den"}' > /dev/null
   # Wrong origin: the server's configured origin differs from the device's base.
-  for o in "$BASE/" "https://litgui.com" "${BASE^^}"; do
+  for o in "https://litgui.com" "http://LOCALHOST:1"; do
     ctl auth "{\"origin\":\"$o\"}" > /dev/null
     out="$(stub_session "claim $id1 VONE0001")"
     check "server origin '$o' != device base: 400 auth_failed" test "$out" = "400 $AF"
+  done
+  # Malformed configured origin (T69 round 4): configuration failure, 503.
+  for o in "$BASE/" "${BASE^^}" ""; do
+    ctl auth "{\"origin\":\"$o\"}" > /dev/null
+    out="$(stub_session "claim $id1 VONE0001")"
+    check "malformed server origin '$o': generic 503, never auth_failed" test "$out" = '503 {"error":"Service temporarily unavailable"}'
   done
   ctl auth "{\"origin\":\"$BASE\"}" > /dev/null
   # Wrong purpose: a token-purpose proof on claim.
@@ -1413,24 +1428,24 @@ case_r6_v1_relay_preview_to_prod() {
   pctl auth '{"v0":true}' > /dev/null
   pctl code '{"code":"PROD0001","name":"Den"}' > /dev/null
   id="$(SESSION_BASE="$prod" stub_session 'register')"
-  relay() {  # relay <purpose>: preview hands the device a fresh prod challenge
+  relay() {  # relay <purpose>: preview hands the device a fresh prod challenge, advertising its own origin
     pch="$(curl -s -X POST "$prod/api/devices/challenge" -H 'Content-Type: application/json' -d "{\"deviceId\":\"$id\"}" | sed -n 's/.*"challenge":"\([^"]*\)".*/\1/p')"
-    ctl script "{\"endpoint\":\"challenge\",\"responses\":[{\"status\":200,\"body\":{\"challenge\":\"$pch\"}}]}" > /dev/null
+    ctl script "{\"endpoint\":\"challenge\",\"responses\":[{\"status\":200,\"body\":{\"challenge\":\"$pch\",\"origin\":\"$BASE\"}}]}" > /dev/null
   }
   relay claim
-  out="$(stub_session "challenge_for $id claim; API_BASE=$prod; send_claim $id PROD0001")"
+  out="$(stub_session "wchallenge $id claim; API_BASE=$prod; send_claim $id PROD0001")"
   check "preview-signed v1 claim proof replayed to prod: 400 auth_failed" test "$out" = "400 $AF"
   relay claim
-  out="$(stub_session "challenge_for $id claim; API_BASE=$prod; send_claim $id PROD0001 ''")"
+  out="$(stub_session "wchallenge $id claim; API_BASE=$prod; send_claim $id PROD0001 ''")"
   check "same proof relabelled v0 (prod accepts v0): 400 auth_failed" test "$out" = "400 $AF"
   check "prod never committed" eval '! grep -q "\"ep\":\"commit\"" "$T/stub2/requests.jsonl"'
   out="$(SESSION_BASE="$prod" stub_session "claim $id PROD0001")"
   check "control: the device's own prod-origin proof pairs" test "${out%% *}" = 200
   relay token
-  out="$(stub_session "challenge_for $id token; API_BASE=$prod; send_token $id")"
+  out="$(stub_session "wchallenge $id token; API_BASE=$prod; send_token $id")"
   check "preview-signed v1 token proof replayed to prod: 401" test "$out" = 401
   relay token
-  out="$(stub_session "challenge_for $id token; API_BASE=$prod; send_token $id ''")"
+  out="$(stub_session "wchallenge $id token; API_BASE=$prod; send_token $id ''")"
   check "relabelled v0 token proof: 401" test "$out" = 401
   out="$(SESSION_BASE="$prod" stub_session "challenge_for $id token; send_token $id")"
   check "control: prod-origin token proof: 200" test "$out" = 200
@@ -1584,6 +1599,63 @@ case_r7_publisher_rename_after_origin_reset() {
   check "late old-origin drop discarded" wait_for 20 eval 'log_has "queued for another API origin" && [ ! -e "$T/pair/code" ]'
   command sleep 1
   check "nothing sent" test "$(total_reqs)" = 0
+}
+
+# -- Round 7: origin handshake (challenge 200 "origin") ----------------------
+case_r7_origin_mismatch_on_claim() {
+  WRAPPER_EXTRA="$D1_TRACE"
+  ctl code '{"code":"MISM1234","name":"Den"}' > /dev/null
+  ctl auth '{"origin":"https://litgui.com"}' > /dev/null
+  start_wrapper
+  drop_code MISM1234
+  check "server_mismatch (non-pairable), claim never sent" wait_for 30 eval 'traced "server_mismatch|server origin does not match this device'"'"'s API base" && [ "$(reqs challenge)" -ge 2 ] && [ "$(reqs claim)" = 0 ]'
+  check "logs both hostnames only" eval 'log_has "Server signing origin (litgui.com) does not match this device'"'"'s API base (127.0.0.1)" && ! grep -q "https://litgui.com" "$T/wrapper.log"'
+  check "the pending record kept, not ambiguous" eval '[ "$(claim_field 2)" = pending ] && [ "$(claim_field 9)" = 0 ]'
+  ctl auth "{\"origin\":\"$BASE\"}" > /dev/null
+  check "origin matches again: pairs with the same deviceId" wait_for 40 eval 'cf_starts_at_least 1 && state_is running && [ "$(reqs register)" = 1 ]'
+}
+
+case_r7_origin_mismatch_on_token_never_clears() {
+  WRAPPER_EXTRA="$D1_TRACE"
+  pair_running || { bad "setup pair"; return; }
+  local t0 c0
+  t0="$(reqs token)"; c0="$(reqs challenge)"
+  ctl auth '{"origin":"https://litgui.com"}' > /dev/null
+  check "rechecks: many mismatches, no token request" wait_for 60 eval '[ "$(reqs challenge)" -ge $(( c0 + 6 )) ] && [ "$(reqs token)" = "$t0" ]'
+  check "tunnel stays up, identity intact, status server_mismatch" eval 'cf_running && [ "$(cf_starts)" = 1 ] && identity_intact && state_is server_mismatch && ! log_has "REVOKED"'
+  stop_wrapper
+  c0="$(reqs challenge)"
+  start_wrapper
+  check "restart under mismatch: no token request after many polls" wait_for 60 eval '[ "$(reqs challenge)" -ge $(( c0 + 6 )) ] && [ "$(reqs token)" = "$t0" ]'
+  check "identity intact, no tunnel, server_mismatch" eval 'identity_intact && [ "$(cf_starts)" = 1 ] && state_is server_mismatch && ! log_has "Revoke"'
+  ctl auth "{\"origin\":\"$BASE/\"}" > /dev/null
+  c0="$(reqs challenge 503)"
+  check "malformed server origin (503 everywhere): identity intact" wait_for 30 eval '[ "$(reqs challenge 503)" -ge $(( c0 + 3 )) ] && identity_intact && [ "$(reqs token)" = "$t0" ]'
+  ctl auth "{\"origin\":\"$BASE\"}" > /dev/null
+  check "origin fixed: running again with the same identity" wait_for 40 eval 'cf_starts_at_least 2 && state_is running && identity_intact'
+}
+
+case_r7_origin_absent_pre_round4_server() {
+  # A server without the handshake (v0-only, or rolled back below round
+  # 4): no origin in the challenge 200 -> nothing signed, nothing sent,
+  # for a claim and for an armed identity.
+  WRAPPER_EXTRA="$D1_TRACE"
+  pair_running || { bad "setup pair"; return; }
+  local t0; t0="$(reqs token)"
+  stop_wrapper
+  ctl auth '{"advertise":false}' > /dev/null
+  start_wrapper
+  check "armed identity: no token request, server_mismatch" wait_for 40 eval '[ "$(reqs challenge)" -ge 6 ] && [ "$(reqs token)" = "$t0" ] && state_is server_mismatch'
+  check "logged as no server origin" log_has "Server signing origin ((none))"
+  check "identity intact, no revoke" eval 'identity_intact && ! log_has "Revoke"'
+}
+
+case_r7_origin_match_signs() {
+  check "pairs: the challenge 200 names this API base" pair_running
+  check "every challenge 200 carried origin = the API base" \
+    eval '[ "$(grep -c "\"ep\":\"challenge\",\"status\":200" "$T/stub/requests.jsonl")" -ge 2 ]'
+  local got; got="$(curl -s -X POST "$BASE/api/devices/challenge" -H 'Content-Type: application/json' -d '{"deviceId":"x"}' | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).origin))')"
+  check "stub advertises its configured origin" test "$got" = "$BASE"
 }
 
 # -- Round 2: clock, argv, epoch, TERM ----------------------------------------
@@ -2119,6 +2191,10 @@ ALL_CASES=(
   r7_drop_tag_checked
   r7_first_start_untagged_queued_code
   r7_publisher_rename_after_origin_reset
+  r7_origin_mismatch_on_claim
+  r7_origin_mismatch_on_token_never_clears
+  r7_origin_absent_pre_round4_server
+  r7_origin_match_signs
   backward_clock_step_ignored
   argv_has_no_secrets
   confirm_200_without_epoch_keeps_baseline

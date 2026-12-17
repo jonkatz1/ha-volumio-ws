@@ -335,7 +335,7 @@ test("pair: a failed publish (rename blocked) -> 500 and no temp file left", asy
   }
 });
 
-for (const state of ["unsupported", "starting", "claiming", "running", "revoked", "waiting-tunnel"]) {
+for (const state of ["unsupported", "starting", "claiming", "running", "revoked", "waiting-tunnel", "server_mismatch"]) {
   test(`pair: service state "${state}" -> 409, nothing written`, async () => {
     setStatus(state);
     try {

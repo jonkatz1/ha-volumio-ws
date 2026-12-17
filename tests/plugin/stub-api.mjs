@@ -4,7 +4,10 @@
 // C1-C4 (default on; /__ctl/contract turns parts off to emulate today's
 // server):
 //   register  {publicKey}  -> 200 {deviceId} (server-minted UUID; staged key)
-//   challenge {deviceId}   -> 200 {challenge} (32 B b64url, single use, TTL)
+//   challenge {deviceId}   -> 200 {challenge, origin} (32 B b64url, single use, TTL;
+//                             origin = the configured signing origin, T72 round 7 /
+//                             T69 round 4 handshake; /__ctl/auth advertise: false
+//                             omits it as a pre-round-4 server does)
 //   Signatures (decision 10, T72-DESIGN.md §14): "sig":"v1" -> Ed25519 over
 //     "litgui-device-auth-v1" 0x00 origin 0x00 purpose 0x00 deviceId 0x00
 //     challenge-bytes, origin = this server's CONFIGURED origin (default
@@ -45,7 +48,8 @@
 //   /__ctl/verify  {code}                     mark the code's owner verified
 //   /__ctl/sweep-codes                        delete every consumed code row (the
 //                                              tombstone stays)
-//   /__ctl/auth    {origin?, v0?}             configured device-auth origin; v0 accepted
+//   /__ctl/auth    {origin?, v0?, advertise?} configured device-auth origin; v0 accepted;
+//                                              advertise false = challenge 200 without origin
 //   /__ctl/script  {endpoint, responses:[...], replace?} queue overrides (replace: drop the
 //                                              queued ones first); entries:
 //                    {status, body, headers?}  canned reply (body object or raw string)
@@ -109,6 +113,14 @@ let contractBound = true;
 let contractClaim = true;
 let authOrigin = ""; // set once listening: http://127.0.0.1:<port>
 let acceptV0 = process.env.STUB_ACCEPT_V0 === "1";
+let advertiseOrigin = true;
+// T69 round 4: an unset or malformed configured origin is a configuration
+// failure -> generic 503 on challenge, claim and token, never 401 (http
+// allowed here only because the stub listens on plain http).
+const ORIGIN_RE = /^https?:\/\/[A-Za-z0-9.-]+(:[0-9]{1,5})?$/;
+const requireOrigin = () => {
+  if (!ORIGIN_RE.test(authOrigin)) throw new Fault("DEVICE_AUTH_ORIGIN invalid");
+};
 
 const LEGACY_400 = { error: "Invalid or expired pairing code" };
 const CODE_INVALID = { error: "code_invalid" };
@@ -185,17 +197,19 @@ function real(endpoint, body, entry) {
       return [200, { deviceId: id }];
     }
     case "challenge": {
+      requireOrigin();
       if (!body.deviceId) return [400, { error: "deviceId is required" }];
       const c = b64u(crypto.randomBytes(32));
       if (!challenges.has(body.deviceId)) challenges.set(body.deviceId, new Map());
       challenges.get(body.deviceId).set(c, Date.now() + challengeTtlMs);
-      return [200, { challenge: c }];
+      return [200, advertiseOrigin ? { challenge: c, origin: authOrigin } : { challenge: c }];
     }
     case "claim": {
       const r = claimCheck(body);
       return r.reply || claimCommit(r.held, entry);
     }
     case "token": {
+      requireOrigin();
       const dev = bound.get(body.deviceId);
       if (!dev) return [401, { error: "Unauthorized" }];
       if (!verifySig(dev.pub, body, "token")) return [401, { error: "Unauthorized" }];
@@ -235,6 +249,7 @@ const usable = (c) => !c.claimed && !c.unverified && !(c.expiresAt && Date.now()
 // Claim, request-start half: auth, replay, code classification. Returns
 // {reply} (final) or {held} = the issuance this request may burn.
 function claimCheck(body) {
+  requireOrigin();
   const code = normCode(body.code);
   const id = body.deviceId;
   if (!contractClaim) {
@@ -401,6 +416,7 @@ const server = http.createServer((req, res) => {
       else if (op === "auth") {
         if ("origin" in body) authOrigin = String(body.origin);
         if ("v0" in body) acceptV0 = body.v0 === true;
+        if ("advertise" in body) advertiseOrigin = body.advertise !== false;
       }
       else if (op === "fault") {
         consumeFaults = Number(body.consume) || 0;
