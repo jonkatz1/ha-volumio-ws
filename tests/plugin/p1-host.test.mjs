@@ -299,7 +299,20 @@ test("pair: idle service -> 200, code written ONLY to the fixture dir, atomicall
   }
 });
 
-for (const state of ["unsupported", "claiming", "running", "revoked", "waiting-tunnel"]) {
+test("pair: a failed publish (rename blocked) -> 500 and no temp file left", async () => {
+  setStatus("idle");
+  fs.mkdirSync(path.join(pairDir, "code", "blocker"), { recursive: true });
+  try {
+    const r = await pair("localhost");
+    assert.equal(r.status, 500, r.body);
+    assert.deepEqual(pairDirEntries(), ["code"], "temp .code.* file must be removed");
+  } finally {
+    fs.rmSync(path.join(pairDir, "code"), { recursive: true, force: true });
+    setStatus(null);
+  }
+});
+
+for (const state of ["unsupported", "starting", "claiming", "running", "revoked", "waiting-tunnel"]) {
   test(`pair: service state "${state}" -> 409, nothing written`, async () => {
     setStatus(state);
     try {

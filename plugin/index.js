@@ -82,16 +82,18 @@ function hostAllowed(hostHeader) {
 // fresh O_EXCL temp file (never follows or reuses an existing path),
 // mode forced to 0640 regardless of umask, then rename over "code" so
 // the service never reads a partial write.
+// Any failure after the temp file exists (write, fchmod, close, rename)
+// removes it, so a full volume can't accumulate .code.* files.
 function writePairCode(dir, code) {
   var tmp = path.join(dir, '.code.' + process.pid + '.' + crypto.randomBytes(6).toString('hex'));
   var fd = fs.openSync(tmp, 'wx', PAIR_CODE_MODE);
   try {
-    fs.writeSync(fd, code + '\n');
-    fs.fchmodSync(fd, PAIR_CODE_MODE);
-  } finally {
-    fs.closeSync(fd);
-  }
-  try {
+    try {
+      fs.writeSync(fd, code + '\n');
+      fs.fchmodSync(fd, PAIR_CODE_MODE);
+    } finally {
+      fs.closeSync(fd);
+    }
     fs.renameSync(tmp, path.join(dir, 'code'));
   } catch (e) {
     try { fs.unlinkSync(tmp); } catch (e2) {}
