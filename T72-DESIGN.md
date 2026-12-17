@@ -363,28 +363,46 @@ Token-probe reconciliation was removed. A probe's 401 only describes the moment 
 - **Smaller fixes.** Stale `.cf-download.*` files are removed before a download. `index.js` removes its temp file on any write, chmod, close or rename failure. The confirm_revoke log for a non-`bound` 503 now says "not authenticated -- inconclusive".
 - **cloudflared re-verify.** The re-verify before launch narrows the swap window but doesn't close it. Closing it needs a root-published immutable copy; the `ExecStartPre=+` publisher remains a proposal.
 
-## 13. Round 4: durable claim state, strict JSON, origin binding (2026-12-17)
+## 13. Rounds 4-5: durable claim state, strict JSON, origin binding (2026-12-17)
 §12's contract is superseded by the text below; its wrapper bullets stand except where changed here.
 
 **Server contract, as built against the stub (T69 to implement; release gate N-9)**
+- **Code normalisation.** One function, `N`, is used for the code lookup, the stored replay MAC and the presented replay MAC:
+  - delete every character outside ASCII `[A-Za-z0-9]`, then uppercase ASCII `a-z`;
+  - the result is valid iff it has 1-32 characters; an invalid result gets 400 `code_invalid` (after auth).
+  - The plugin's `/api/pair` and the wrapper apply the same `N` before sending, so the server sees normalised text (`N` is idempotent). This replaces `claim.js`'s trim + uppercase.
+- **Issuance (CHOSEN DIRECTION, pending Jon).** The server never reissues a code text: every issued code is tombstoned (its row, or a hash of `N(code)`, is kept after use or expiry and checked when issuing). So (deviceId, code) identifies exactly one issuance, and finality below is scoped to that issuance.
+  - *Alternative, if code texts must be reusable:* give each issuance an immutable random id, store it on the binding next to the MAC, return it in every claim response (200 and `code_invalid`), and have the wrapper replay a re-entered code only with the issuance id it already holds. The cost: a device whose first response was lost holds no issuance id, so it cannot recover by re-entering the code and must rely on retries within the deadline. Tombstoning keeps recovery by re-entry and needs no wire change.
 - **Response bodies.** Claim 200: `{"deviceId":"<uuid>","name":"<name>","hostname":"<uuid>.<zone>"|null}`. `hostname` is null while no tunnel exists. Token 200: unchanged (`tunnelToken`, `name`, `connEpoch`).
+- **429** is emitted only before the handler runs (the middleware limiter), never after code-dependent work or a commit. 429 and 503 keep their bodies and stay retryable.
 - **Auth first (C2).**
   - The signature must verify over a fresh, unexpired (TTL 120 s), unconsumed challenge for the deviceId. The key is the bound `devices.public_key` if the device is bound, otherwise the staged key.
   - Any auth failure gives 400 `{"error":"auth_failed"}`, which is retryable. Nothing about the code is examined or revealed before auth passes.
 - **Replay (C1).**
-  - A bound device whose binding stores HMAC(server secret, normalised code) equal to the presented code gets the same 200. The replay is read-only.
-  - The replay doesn't depend on the `pairing_codes` row, so it still works after the code row is swept or the code text is reissued to another owner.
+  - The binding stores `MAC = HMAC-SHA256(K_replay, "litgui-claim-replay-v1" || 0x00 || N(code))`.
+  - `K_replay` is a dedicated secret (e.g. `CLAIM_REPLAY_SECRET`), not `JWT_SECRET`, which rotates at T59. The label domain-separates it from any other use.
+  - The MAC is written in the SAME D1 batch as the bind, never in a separate statement.
+  - A bound device presenting a code whose MAC matches gets the same 200. The replay is read-only and independent of the code row.
   - A bound device presenting any other code gets 400 `{"error":"code_invalid"}`.
-- **Staged device.** The code is unknown, expired, consumed by another device, or its owner is unverified: 400 `{"error":"code_invalid"}`. The body is byte-identical in every case and the code is not burned. The unverified-owner check runs after auth and inside the burn's condition.
-- **Burn and bind.** Otherwise the burn and bind run as one atomic conditional step, which is the only serialised part. If the same device loses the burn race, it re-reads and gets the same 200.
-- **Retryable responses.** 429 and 503 keep their bodies and stay retryable.
-- **Invariant.**
-  - A non-429 4xx other than 400 `auth_failed` means the claim is not committed. It can never commit for that (deviceId, code), and no in-flight request for it can still commit.
-  - Exception: an owner verifying their account between attempts can turn a later attempt into a commit. That is safe for the device, which retries on its own.
+- **Staged device, request start.** If the code is unknown, expired, consumed or tombstoned, its owner is unverified, or `N` is invalid: 400 `{"error":"code_invalid"}`, byte-identical in every case, no burn. Otherwise the request holds the issuance it read (row id).
+- **Burn and bind (one batch, the only serialised step).**
+  - `UPDATE pairing_codes SET claimed = 1, claimed_by = :deviceId WHERE id = :issuance AND claimed = 0 AND expires_at > :now AND <owner verified>`
+    - `:issuance` is the row read at request start;
+    - `:now` is bound at batch time;
+    - the owner-verified predicate is evaluated in the statement.
+  - The device bind (public key, user, name, replay MAC) is conditioned on that burn in the same batch, e.g. `INSERT … SELECT … FROM pairing_codes WHERE id = :issuance AND claimed_by = :deviceId`.
+  - 0 rows burned: re-read. 200 only if `devices.id = :deviceId` is bound with `public_key` NOT NULL and its MAC equals `MAC(N(code))`; otherwise `code_invalid`.
+- **Invariant (per issuance).**
+  - When the claim handler answers a non-429 4xx other than 400 `auth_failed` for (deviceId, code):
+    - no claim for that issuance by that deviceId has committed;
+    - no request for it received up to that moment can still commit, because each request burns only the issuance it read at its start, under conditions evaluated at commit time. An issuance that was unknown, expired, consumed or tombstoned at the reject stays unclaimable.
+  - Later requests, and a first issuance of a text that was unknown at the reject, are new attempts the wrapper never makes: it drops the deviceId.
+  - Edge 4xx responses (WAF, 404, 413) carry no handler result. Before any unknown outcome the wrapper treats them as terminal (that request never reached the handler and nothing earlier is outstanding); after an unknown outcome it retries.
+  - *Residual:* if owner verification can be lost and regained (an email change), a request held while verified can commit after a reject for "unverified". T69 either keeps verification monotonic for open issuances, or removes a never-fetched orphan binding (N-13) or documents that the owner deletes it.
 - **Token, bound device without a tunnel (C3).**
-  - A provisioning attempt happens only when the device's rate limit allows it. This needs a fenced lease, a conditional `UPDATE … WHERE tunnel_id IS NULL`, and a fleet budget.
-  - The response is 503 `{"error":"Tunnel not provisioned","bound":true}` plus `Retry-After: <seconds>`. `bound` is a top-level JSON boolean and appears in no other response.
-- **C4.** Any D1 error in claim or token, including consumeChallenge after signature verification and the claim batch, throws. The middleware answers 503 `{"error":"Service temporarily unavailable"}` with `Retry-After: 5` and no `bound`. It never answers 400 or 401.
+  - A provisioning attempt happens only when the device's rate limit allows it. This needs a fenced lease shared by claim and token, a conditional `UPDATE … WHERE tunnel_id IS NULL`, and a fleet budget.
+  - The response is 503 `{"error":"Tunnel not provisioned","bound":true}` + `Retry-After: <seconds>`. `bound` is a top-level JSON boolean and appears in no other response.
+- **C4.** Any D1 error in claim or token, including consumeChallenge after signature verification and the claim batch, throws. The middleware answers 503 `{"error":"Service temporarily unavailable"}` with `Retry-After: 5` and no `bound`, never 400 or 401.
 
 **Wrapper behaviour (changes from §12)**
 - **One claim record** (`claim`), replaced atomically:
@@ -412,8 +430,46 @@ Token-probe reconciliation was removed. A probe's 401 only describes the moment 
     - depth over 32;
     - duplicate keys at any depth, counted after decoding escapes (so `"\u0065rror"` duplicates `"error"`).
   - It returns typed top-level values, and every extractor uses it, including the 200 paths. A body it rejects never counts as `code_invalid`.
-- **Retry-After.** It is honoured on the `bound:true` 503 only, capped at 600 s.
+- **Retry-After.** It is honoured on the `bound:true` 503 only, capped at 600 s, in every path that can receive it:
+  - acquire: replaces the backoff;
+  - revoke confirmation: waits before returning to the token loop;
+  - supervise recheck: the next poll comes after `max(RECHECK_RETRY, Retry-After)`.
+  Tunnel and identity decisions are unchanged. Long waits sleep in 5 s steps, so a stop is never delayed.
 - **Origin binding.**
-  - `api-origin` records the API base the identity and claim belong to. If the base changes, the wrapper logs "API base changed" and clears identity and claim, starting fresh and unpaired.
-  - A missing origin file on an existing identity adopts the current base (upgrade).
-- **N-6 (HOLD, Jon).** has-fetched is still armed only by a token 200. The ready patch: in `claim_succeeded`, after `durable_touch "$CLAIMED_FLAG"`, add `durable_touch "$FETCHED_FLAG" || return 1`. The minimum alternative is to arm it in `acquire_token`'s retry arm when `TOKEN_BOUND=1`. Either way, `case_bound_wait_then_resolves` would need updating and a case added for bound 503 → revoke → confirm → idle.
+  - `api-origin` records the API base the identity, claim and queued code belong to.
+  - If the base changes, the wrapper logs "API base changed" and clears identity and claim. It also deletes `/var/lib/litgui-pair/code`, durably, before the new origin is published; a code queued for the old base is never sent.
+  - Upgrade (identity present, no `api-origin`): the identity is kept only if the pre-T72 state-dir `api-base` names the current base. Absent, a symlink, or different means the device starts unpaired, with a log line. The wrapper removes the legacy file afterwards; root (`install.sh`) no longer touches it.
+- **N-6 (HOLD, Jon).** has-fetched is still armed only by a token 200. The ready patch: in `claim_succeeded`, after the claimed marker is written, add `durable_touch "$FETCHED_FLAG" || return 1`. The minimum alternative is to arm it in `acquire_token`'s retry arm when `TOKEN_BOUND=1`. Either way, `case_bound_wait_then_resolves` would need updating and a case added for bound 503 → revoke → confirm → idle.
+
+**Wrapper behaviour (round 5)**
+- **Claim 200.** Accepted only as the strict contracted object: `deviceId` equal to the pending id, `name` a string, `hostname` a string or null (other keys ignored). Any other 200 counts as an unknown outcome: the record is kept and the claim retried until the deadline, then a pairable error.
+- **Bounded, byte-preserving capture.**
+  - `api_post` receives the body into a private (0700) temp dir in the runtime dir.
+  - The body is capped at 64 KiB while receiving: `--max-filesize` covers a declared length, and `head -c` covers a length-less stream.
+  - The status code comes on stderr (`-w '%{stderr}%{http_code}'`, curl >= 7.63) and the headers from `-D` (Retry-After parsed from the last block, so no `%header{}`, which needs curl 7.84).
+  - An oversized body, or one with any raw control byte other than TAB, LF or CR (NUL included), is never parsed or put in a variable. The response becomes 000, inconclusive (after a claim, that means an unknown outcome).
+- **Numbers.** The decoder scans the whole number lexeme up to its delimiter, at any length within the body limit. Numeric bounds apply only where a field has one (connEpoch, 18 digits).
+- **Finalisation.**
+  - `claimed` contains the device-id it was published for. claim_succeeded writes device-id, then the marker, each durably, and only then retires the record.
+  - If that fails, the record becomes `final`: no network, no expiry, no new code, just local retries until durable.
+  - On load:
+    - a marker naming the record's id finishes the interrupted finalisation;
+    - any other marker next to a record is stale and is removed with has-fetched, and the record resumes;
+    - without a record, the marker must name the loaded device-id (an empty pre-T72 marker is rebound), otherwise the device resets to unclaimed.
+  - Record removals are fsynced.
+- **Code drop.** The drop file is normalised with `N` as a whole (a file over 256 bytes is invalid, never truncated).
+
+**Proposal (HOLD, Jon): signed transcript instead of per-environment keys.** The device would sign `"litgui-device-auth-v1" 0x00 origin 0x00 purpose 0x00 deviceId 0x00 challenge-bytes`:
+- `origin` is the exact API base the wrapper uses;
+- `purpose` is `claim` or `token`.
+
+*Wrapper changes:* build the transcript into the temp file that get_signed_challenge already signs (same install-time key), and send `"sig":"v1"`.
+
+*Server changes:*
+- `device-auth.js` verifies over the transcript, using the endpoint's purpose and its own configured origin (an env value per environment that equals the device's api-base string exactly);
+- claim and token pass `purpose`;
+- v0 (a raw challenge) is accepted during rollout, then refused (globally, or per device once it has used v1).
+
+A relay is blocked as soon as the wrapper is upgraded, even while the server still accepts v0. The device then signs only transcripts that name its own origin, so production rejects a signature collected by preview: the origin in the message is wrong for v1, and the signed bytes differ for v0.
+
+*T60 lock impact:* none on identity. The same install-time key and mint-only registration stay; only the signed message changes. Per-environment keys would instead need one key per origin, which changes T60's "same install-time key".

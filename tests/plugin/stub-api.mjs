@@ -15,8 +15,12 @@
 //       Bound device, other code -> 400 {"error":"code_invalid"}.
 //     staged device: code unknown / expired / consumed / owner unverified
 //       -> 400 {"error":"code_invalid"} (byte-identical; no burn)  (C2)
-//     else burn + bind, atomically (the only serialised step) -> 200
-//       {deviceId, name, hostname: "<id>.litgui.test" | null (no tunnel)}
+//     else the request holds THAT ISSUANCE of the code (row identity) and
+//       burns + binds atomically; the burn condition is evaluated at
+//       commit time: same issuance, unclaimed, unexpired, owner verified,
+//       device still staged. A 0-row burn re-reads: 200 only if the
+//       device is bound with a key and its MAC matches, else code_invalid.
+//       -> 200 {deviceId, name, hostname: "<id>.litgui.test" | null}
 //   token     {deviceId,challenge,signature}
 //     -> 200 {tunnelToken,name,connEpoch} | 401 uniform
 //     C3: bound, no tunnel -> a provisioning attempt only when the device's
@@ -35,8 +39,10 @@
 //                    {status, body, headers?}  canned reply (body object or raw string)
 //                    {real:true, epoch, name, token}  real handling, then override 200 fields
 //                    {real:true, delayMs}      real handling (a claim COMMITS), then delay the reply
-//                    {real:true, commitDelayMs} delay BEFORE the real handling: the claim
-//                                              commits after the client may have timed out
+//                    {real:true, commitDelayMs} claim: checks at arrival, then the burn
+//                                              runs commitDelayMs later (event
+//                                              {ep:"claim-held"} once held); other
+//                                              endpoints: delay before handling
 //                    {real:true, provision:false}  claim: bind without a tunnel
 //                    {hangMs}                  wait then reply 503
 //   /__ctl/contract {bound, claim}            false = today's server (no "bound" field /
@@ -45,7 +51,8 @@
 //                                              on the Nth ELIGIBLE attempt; attempts are
 //                                              eligible at most once per intervalMs
 //   /__ctl/challenge-ttl {ms}                 challenge lifetime (default 120000)
-//   /__ctl/fault   {consume: n}               the next n challenge consumptions throw (C4)
+//   /__ctl/fault   {consume: n, batch: m}     the next n challenge consumptions / m claim
+//                                              burn+bind batches throw (C4)
 //   /__ctl/forget-staged, /__ctl/revoke {deviceId}, /__ctl/set {deviceId, epoch?, name?, token?},
 //   /__ctl/throttle {ms}, /__ctl/state
 // Every device-API request is appended to <dir>/requests.jsonl, plus events
@@ -63,13 +70,23 @@ const dir = process.argv[2];
 if (!dir) throw new Error("usage: node stub-api.mjs <dir>");
 const logFile = path.join(dir, "requests.jsonl");
 
+// The contract's ONE code normalisation (lookup, stored MAC, replay MAC):
+// delete every character outside ASCII [A-Za-z0-9], then ASCII-uppercase;
+// valid iff 1-32 characters ("" = invalid).
+const normCode = (s) => {
+  const n = String(s ?? "").replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+  return n.length >= 1 && n.length <= 32 ? n : "";
+};
+// Dedicated replay-MAC secret with a domain-separation label.
 const SECRET = crypto.randomBytes(32);
-const codeMac = (code) => crypto.createHmac("sha256", SECRET).update(String(code).toUpperCase()).digest("hex");
+const codeMac = (code) => crypto.createHmac("sha256", SECRET).update("litgui-claim-replay-v1\0" + code).digest("hex");
 
 const staged = new Map(); // deviceId -> pubkey b64url
 const bound = new Map(); // deviceId -> {pub, token, name, epoch, codeMac}
 const challenges = new Map(); // deviceId -> Map(challenge -> expiresAt)
-const codes = new Map(); // code -> {name, claimed, claimedBy, expiresAt, unverified}
+const codes = new Map(); // code -> {iid, name, claimed, claimedBy, expiresAt, unverified}
+let issuance = 0;
+let batchFaults = 0;
 const scripts = new Map(); // endpoint -> [entries]
 const provisioning = new Map(); // deviceId -> {left, intervalMs, last}
 let throttleMs = 0;
@@ -147,25 +164,8 @@ function real(endpoint, body, entry) {
       return [200, { challenge: c }];
     }
     case "claim": {
-      const code = String(body.code || "").toUpperCase();
-      const id = body.deviceId;
-      if (!contractClaim) {
-        // Today's server: staged key only, uniform 400, no replay.
-        const pub = staged.get(id);
-        const ok = !!pub && verifySig(pub, body.challenge, body.signature) && consume(id, body.challenge);
-        const c = codes.get(code);
-        if (!ok || !c || c.claimed || c.unverified || (c.expiresAt && Date.now() > c.expiresAt)) return [400, LEGACY_400];
-        return commit(code, id, pub, c, entry);
-      }
-      const how = authenticate(id, body);
-      if (!how) return [400, AUTH_FAILED];
-      if (how === "bound") {
-        // C1: read-only replay, independent of the code row.
-        return bound.get(id).codeMac === codeMac(code) ? [200, claimBody(id)] : [400, CODE_INVALID];
-      }
-      const c = codes.get(code);
-      if (!c || c.claimed || c.unverified || (c.expiresAt && Date.now() > c.expiresAt)) return [400, CODE_INVALID];
-      return commit(code, id, staged.get(id), c, entry);
+      const r = claimCheck(body);
+      return r.reply || claimCommit(r.held, entry);
     }
     case "token": {
       const dev = bound.get(body.deviceId);
@@ -201,15 +201,56 @@ function real(endpoint, body, entry) {
   return [404, { error: "not found" }];
 }
 
-// The burn + bind: synchronous, so atomic with the checks just made.
-function commit(code, id, pub, c, entry) {
-  c.claimed = true;
-  c.claimedBy = id;
-  staged.delete(id);
-  const provisioned = !(entry && entry.provision === false);
-  bound.set(id, { pub, token: provisioned ? `tok-${id}` : null, name: c.name, epoch: 0, codeMac: codeMac(code) });
-  logEvent({ ep: "commit", deviceId: id });
-  return [200, claimBody(id)];
+const usable = (c) => !c.claimed && !c.unverified && !(c.expiresAt && Date.now() > c.expiresAt);
+
+// Claim, request-start half: auth, replay, code classification. Returns
+// {reply} (final) or {held} = the issuance this request may burn.
+function claimCheck(body) {
+  const code = normCode(body.code);
+  const id = body.deviceId;
+  if (!contractClaim) {
+    // Today's server: staged key only, uniform 400, no replay.
+    const pub = staged.get(id);
+    const ok = !!pub && verifySig(pub, body.challenge, body.signature) && consume(id, body.challenge);
+    const c = codes.get(code);
+    if (!ok || !c || !usable(c)) return { reply: [400, LEGACY_400] };
+    return { held: { code, id, pub, row: c, legacy: true } };
+  }
+  const how = authenticate(id, body);
+  if (!how) return { reply: [400, AUTH_FAILED] };
+  if (how === "bound") {
+    // C1: read-only replay, independent of the code row.
+    return { reply: bound.get(id).codeMac === codeMac(code) ? [200, claimBody(id)] : [400, CODE_INVALID] };
+  }
+  const c = code ? codes.get(code) : undefined;
+  if (!c || !usable(c)) return { reply: [400, CODE_INVALID] };
+  return { held: { code, id, pub: staged.get(id), row: c } };
+}
+
+// Claim, commit half: ONE atomic step (synchronous). The burn condition
+// is evaluated NOW, against the issuance held since request start:
+//   UPDATE codes SET claimed=1 WHERE iid=:held AND claimed=0
+//     AND expires_at > :now AND owner verified  (+ device still staged)
+// 0 rows -> re-read: 200 only if this device is bound with a key and the
+// presented code's MAC, else code_invalid. May throw (C4 batch fault).
+function claimCommit(h, entry) {
+  if (batchFaults > 0) {
+    batchFaults--;
+    throw new Fault("claim batch failed");
+  }
+  const c = h.row;
+  if (codes.get(h.code) === c && usable(c) && h.pub && staged.get(h.id) === h.pub) {
+    c.claimed = true;
+    c.claimedBy = h.id;
+    staged.delete(h.id);
+    const provisioned = !(entry && entry.provision === false);
+    bound.set(h.id, { pub: h.pub, token: provisioned ? `tok-${h.id}` : null, name: c.name, epoch: 0, codeMac: codeMac(h.code) });
+    logEvent({ ep: "commit", deviceId: h.id, iid: c.iid });
+    return [200, claimBody(h.id)];
+  }
+  const dev = bound.get(h.id);
+  if (!h.legacy && dev && dev.pub && dev.codeMac === codeMac(h.code)) return [200, claimBody(h.id)];
+  return [400, h.legacy ? LEGACY_400 : CODE_INVALID];
 }
 
 function realSafe(endpoint, body, entry) {
@@ -233,8 +274,33 @@ async function respond(endpoint, body) {
     return [503, { error: "hung" }];
   }
   if (entry.real) {
-    if (entry.commitDelayMs) await sleep(entry.commitDelayMs);
-    const [status, out, headers] = realSafe(endpoint, body, entry);
+    let result;
+    if (entry.commitDelayMs && endpoint === "claim") {
+      // Checks at arrival, burn later: the held issuance, not the code
+      // text, is what the delayed burn may take.
+      let r;
+      try {
+        r = claimCheck(body);
+      } catch (e) {
+        if (!(e instanceof Fault)) throw e;
+        r = { reply: [503, MIDDLEWARE_503, { "Retry-After": "5" }] };
+      }
+      if (r.reply) result = r.reply;
+      else {
+        logEvent({ ep: "claim-held", deviceId: r.held.id, iid: r.held.row.iid });
+        await sleep(entry.commitDelayMs);
+        try {
+          result = claimCommit(r.held, entry);
+        } catch (e) {
+          if (!(e instanceof Fault)) throw e;
+          result = [503, MIDDLEWARE_503, { "Retry-After": "5" }];
+        }
+      }
+    } else {
+      if (entry.commitDelayMs) await sleep(entry.commitDelayMs);
+      result = realSafe(endpoint, body, entry);
+    }
+    const [status, out, headers] = result;
     if (entry.delayMs) await sleep(entry.delayMs);
     if (status !== 200) return [status, out, headers];
     if ("epoch" in entry) {
@@ -245,12 +311,20 @@ async function respond(endpoint, body) {
     if ("token" in entry) out.tunnelToken = entry.token;
     return [200, out, headers];
   }
-  return [entry.status, entry.body ?? {}, entry.headers];
+  return [entry.status, entry.body ?? {}, entry.headers, { chunked: !!entry.chunked }];
 }
 
-function send(res, status, body, headers) {
+// chunked: no Content-Length (a length-less body, sent in two writes).
+function send(res, status, body, headers, opts) {
   const text = typeof body === "string" ? body : JSON.stringify(body);
-  res.writeHead(status, { "Content-Type": "application/json", ...(headers || {}) });
+  if (opts && opts.chunked) {
+    res.writeHead(status, { "Content-Type": "application/json", "Transfer-Encoding": "chunked", ...(headers || {}) });
+    const half = Math.floor(text.length / 2);
+    res.write(text.slice(0, half));
+    res.end(text.slice(half));
+    return;
+  }
+  res.writeHead(status, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(text), ...(headers || {}) });
   res.end(text);
 }
 
@@ -268,12 +342,12 @@ const server = http.createServer((req, res) => {
     if (url.pathname.startsWith("/__ctl/")) {
       const op = url.pathname.slice(7);
       if (op === "code") {
-        codes.set(String(body.code).toUpperCase(), {
-          name: body.name ?? "Test Device", claimed: false, claimedBy: null,
+        codes.set(normCode(body.code), {
+          iid: ++issuance, name: body.name ?? "Test Device", claimed: false, claimedBy: null,
           expiresAt: body.ttlMs ? Date.now() + body.ttlMs : 0, unverified: !!body.unverified,
         });
       } else if (op === "verify") {
-        const c = codes.get(String(body.code).toUpperCase());
+        const c = codes.get(normCode(body.code));
         if (c) c.unverified = false;
       } else if (op === "sweep-codes") {
         for (const [k, v] of codes) if (v.claimed) codes.delete(k);
@@ -292,7 +366,10 @@ const server = http.createServer((req, res) => {
       } else if (op === "provisioning") {
         provisioning.set(body.deviceId, { left: Number(body.afterAttempts) || 1, intervalMs: Number(body.intervalMs) || 0, last: 0 });
       } else if (op === "challenge-ttl") challengeTtlMs = Number(body.ms) || 120000;
-      else if (op === "fault") consumeFaults = Number(body.consume) || 0;
+      else if (op === "fault") {
+        consumeFaults = Number(body.consume) || 0;
+        batchFaults = Number(body.batch) || 0;
+      }
       return send(res, 200, {
         staged: [...staged.keys()],
         stagedKeys: Object.fromEntries(staged),
@@ -306,9 +383,9 @@ const server = http.createServer((req, res) => {
     res.on("close", () => {
       if (!res.writableEnded) logEvent({ ep: "client-gone", of: m[1], deviceId: body.deviceId });
     });
-    const [status, out, headers] = await respond(m[1], body);
+    const [status, out, headers, opts] = await respond(m[1], body);
     fs.appendFileSync(logFile, JSON.stringify({ t: Date.now(), ep: m[1], status, req: body }) + "\n");
-    send(res, status, out, headers);
+    send(res, status, out, headers, opts);
   });
 });
 

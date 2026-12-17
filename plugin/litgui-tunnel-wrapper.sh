@@ -45,6 +45,10 @@ FETCHED_FLAG="$STATE_DIR/has-fetched"
 # against. A different api-base means a different environment: the old
 # identity and any pending code are never used against it.
 ORIGIN_FILE="$STATE_DIR/api-origin"
+# Pre-T72 installs kept the API base here (service-writable; root never
+# reads it). Only the wrapper reads it, once, to decide whether an
+# identity from before api-origin existed belongs to the current base.
+LEGACY_API_BASE_FILE="$STATE_DIR/api-base"
 # T72: ONE claim record, replaced atomically, covering both a pending
 # claim and an expired one (see claim_save). It holds the code ->
 # deviceId mapping from registration until a TERMINAL claim result.
@@ -61,6 +65,9 @@ HTTP_CONNECT_TIMEOUT=10
 HTTP_MAX_TIME=20
 # Upper bound on a server Retry-After (bound:true 503, contract C3).
 RETRY_AFTER_MAX=600
+# Hard cap on a response body, enforced while receiving (api_post); the
+# JSON decoder applies the same limit.
+RESP_MAX=65536
 # cloudflared drains in-flight requests for this long after SIGTERM
 # (its default is 30 s); the wrapper SIGKILLs after CF_STOP_TIMEOUT.
 CF_GRACE_PERIOD="5s"
@@ -111,6 +118,9 @@ HTTP_DEADLINE=0
 HTTP_CODE=""
 HTTP_BODY=""
 HTTP_RETRY_AFTER=""
+# Why api_post turned a received response into 000 ("" = it didn't):
+# oversized | control-bytes.
+HTTP_FAULT=""
 WALL=0
 BOOT=""
 # TERM during a launch is deferred until CF_PID is captured.
@@ -129,6 +139,10 @@ mono_now() {
   read -r up rest < /proc/uptime
   NOW="${up%.*}"
 }
+
+# Sleep $1 s in <= 5 s steps (a TERM trap runs between steps, so a long
+# server-requested wait never delays a stop).
+sleep_for() { mono_now; sleep_until $(( NOW + $1 )); }
 
 # Sleep until monotonic time $1 (re-checked every <= 5 s).
 sleep_until() {
@@ -292,7 +306,7 @@ function pstr(   c, start, h, cp, lo, o, o1, need, j, k) {
     SDEC = SDEC c; p++
   }
 }
-function pval(depth,   c, rest) {
+function pval(depth,   c, rest, q) {
   ws(); if (p > n) bad()
   c = substr(s, p, 1)
   if (c == "{") { pobj(depth + 1); return }
@@ -302,9 +316,13 @@ function pval(depth,   c, rest) {
   if (c == "f") { if (substr(s, p, 5) != "false") bad(); p += 5; VT = "false"; VR = "false"; VD = "false"; return }
   if (c == "n") { if (substr(s, p, 4) != "null") bad(); p += 4; VT = "null"; VR = "null"; VD = "null"; return }
   if (index("-0123456789", c)) {
-    rest = substr(s, p, 64)
-    if (!match(rest, /^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?/)) bad()
-    VR = substr(rest, 1, RLENGTH); p += RLENGTH; VT = "number"; VD = VR; return
+    # The whole lexeme (up to its delimiter, any length within the body
+    # limit) must be one JSON number; no numeric bound applies here.
+    q = p
+    while (q <= n && index("0123456789+-.eE", substr(s, q, 1))) q++
+    rest = substr(s, p, q - p)
+    if (!match(rest, /^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?$/)) bad()
+    VR = rest; p = q; VT = "number"; VD = VR; return
   }
   bad()
 }
@@ -417,30 +435,73 @@ boot_id() { BOOT=""; read -r BOOT < "$BOOT_ID_FILE" 2>/dev/null || BOOT=""; }
 
 # Direct-call POST helper (NOT via $() -- subshell strands globals).
 # Sets HTTP_CODE + HTTP_BODY + HTTP_RETRY_AFTER (a bounded decimal or
-# ""); 000 = network failure or timeout.
+# ""); 000 = network failure, timeout, or an unusable response
+# (HTTP_FAULT says which).
 # T72: the body (pairing code, challenge, signature) goes through stdin,
 # never argv -- /proc/<pid>/cmdline is world-readable. printf is a
 # builtin, so the body never appears in any process's argv.
 # HTTP_DEADLINE (absolute monotonic, 0 = none) caps --max-time, so a
 # call never runs past the pending claim's deadline.
+# T72: the response is received into a private (0700) temp dir, never
+# through $(): the body is capped at RESP_MAX bytes WHILE receiving
+# (--max-filesize for a declared length, head -c for a length-less
+# stream); the status goes to stderr and the headers to their own file.
+# An oversized body or one with a raw control byte (NUL included --
+# bash would silently drop it) is never parsed: the response counts as
+# inconclusive (000), like a network failure.
 api_post() {
-  local resp max="$HTTP_MAX_TIME" rest ra
-  HTTP_RETRY_AFTER=""
+  local max="$HTTP_MAX_TIME" tdir rc=0 size clean code line name val ra=""
+  HTTP_RETRY_AFTER=""; HTTP_FAULT=""; HTTP_BODY=""
   if [ "$HTTP_DEADLINE" -gt 0 ]; then
     mono_now
     if [ $(( HTTP_DEADLINE - NOW )) -lt "$max" ]; then max=$(( HTTP_DEADLINE - NOW )); fi
-    if [ "$max" -lt 1 ]; then HTTP_CODE=000; HTTP_BODY=""; return 0; fi
+    if [ "$max" -lt 1 ]; then HTTP_CODE=000; return 0; fi
   fi
-  resp="$(printf '%s' "$2" | curl -sS --connect-timeout "$HTTP_CONNECT_TIMEOUT" --max-time "$max" \
-    -w $'\n%header{retry-after}\n%{http_code}' -X POST "$API_BASE$1" \
-    -H 'Content-Type: application/json' --data-binary @-)" \
-    || { HTTP_CODE=000; HTTP_BODY=""; return 0; }
-  HTTP_CODE="${resp##*$'\n'}"
-  rest="${resp%$'\n'*}"
-  ra="${rest##*$'\n'}"
-  ra="${ra%$'\r'}"
-  HTTP_BODY="${rest%$'\n'*}"
-  if [[ "$ra" =~ ^(0|[1-9][0-9]{0,5})$ ]]; then HTTP_RETRY_AFTER="$ra"; fi
+  if ! tdir="$(mktemp -d "$RUN_DIR/.http.XXXXXX")"; then HTTP_CODE=000; return 0; fi
+  printf '%s' "$2" | curl -s --connect-timeout "$HTTP_CONNECT_TIMEOUT" --max-time "$max" \
+    --max-filesize "$RESP_MAX" -D "$tdir/h" -w '%{stderr}%{http_code}' -X POST "$API_BASE$1" \
+    -H 'Content-Type: application/json' --data-binary @- 2> "$tdir/c" \
+    | head -c $(( RESP_MAX + 1 )) > "$tdir/b" || rc=$?
+  size="$(wc -c < "$tdir/b")" || size=$(( RESP_MAX + 1 ))
+  code="$(head -c 3 "$tdir/c" 2>/dev/null)" || code=""
+  if [ "$size" -gt "$RESP_MAX" ] || [ "$rc" = 63 ]; then
+    HTTP_CODE=000; HTTP_FAULT=oversized
+  elif [ "$rc" != 0 ] || ! [[ "$code" =~ ^[1-5][0-9][0-9]$ ]]; then
+    HTTP_CODE=000
+  else
+    clean="$(LC_ALL=C tr -d '\000-\010\013\014\016-\037' < "$tdir/b" | wc -c)" || clean=-1
+    if [ "$clean" != "$size" ]; then
+      HTTP_CODE=000; HTTP_FAULT=control-bytes
+    else
+      HTTP_CODE="$code"
+      IFS= read -r -d '' HTTP_BODY < "$tdir/b" || true
+      # Retry-After from the LAST header block (bounded read).
+      while IFS= read -r line; do
+        line="${line%$'\r'}"
+        case "$line" in
+          HTTP/*) ra="" ;;
+          *:*)
+            name="${line%%:*}"; val="${line#*:}"; val="${val# }"; val="${val% }"
+            if [ "${name,,}" = retry-after ]; then ra="$val"; fi ;;
+        esac
+      done < <(head -c 16384 "$tdir/h")
+      if [[ "$ra" =~ ^(0|[1-9][0-9]{0,5})$ ]]; then HTTP_RETRY_AFTER="$ra"; fi
+    fi
+  fi
+  rm -rf -- "$tdir"
+  return 0
+}
+
+# Capped server Retry-After for a bound 503 (contract C3) into RA_WAIT:
+# $1 when the response was not a bound 503 or carried none.
+RA_WAIT=0
+bound_retry_wait() {
+  RA_WAIT="$1"
+  if [ "$TOKEN_BOUND" = 1 ] && [ -n "$HTTP_RETRY_AFTER" ]; then
+    RA_WAIT="$HTTP_RETRY_AFTER"
+    if [ "$RA_WAIT" -gt "$RETRY_AFTER_MAX" ]; then RA_WAIT="$RETRY_AFTER_MAX"; fi
+    if [ "$RA_WAIT" -lt 1 ]; then RA_WAIT=1; fi
+  fi
 }
 
 # Fresh single-use challenge (120s TTL) -> Ed25519 raw sig over the
@@ -502,12 +563,16 @@ load_api_base() {
 }
 
 # -- 2. Local identity ---------------------------------------------
-# Identity = device-id + claimed (+ has-fetched). Order of removal is
-# claimed -> has-fetched -> claim record -> device-id, so a crash
-# part-way always leaves "unclaimed" (which re-registers anyway). Local
-# state only: never called on an ambiguous server signal.
+# Identity = device-id + claimed (+ has-fetched). claimed CONTAINS the
+# device id it was published for (claim_succeeded), so the pair is one
+# verifiable unit (load_identity). Order of removal is claimed ->
+# has-fetched -> claim record -> device-id, so a crash part-way always
+# leaves "unclaimed" (which re-registers anyway). Local state only:
+# never called on an ambiguous server signal.
 clear_identity() {
-  rm -f "$CLAIMED_FLAG" "$FETCHED_FLAG" "$CLAIM_FILE" "$DEVICE_ID_FILE"
+  # (a directory planted at one of these names must not abort the reset)
+  rm -f -- "$CLAIMED_FLAG" "$FETCHED_FLAG" "$CLAIM_FILE" "$DEVICE_ID_FILE" 2>/dev/null ||
+    log "WARNING: could not remove every identity file"
   fsync_path "$STATE_DIR" || log "WARNING: could not fsync $STATE_DIR after clearing identity"
   DEVICE_ID=""
   DEVICE_NAME=""
@@ -516,46 +581,115 @@ clear_identity() {
   claim_vars_clear
 }
 
-# T72: identity and claim record belong to the API origin they were
-# made against. A changed api-base (e.g. preview -> prod) starts
-# unpaired: the old deviceId is never reconciled and an old pending code
-# never replayed against the new origin. An install from before the
-# origin was recorded adopts the current one.
-check_origin() {
-  local prev=""
-  if [ -f "$ORIGIN_FILE" ]; then read -r prev < "$ORIGIN_FILE" || prev=""; fi
-  if [ -n "$prev" ] && [ "$prev" != "$API_BASE" ]; then
-    log "API base changed ($prev -> $API_BASE): local identity and pending claims belong to the old origin -- starting unpaired"
-    clear_identity
-  fi
-  if [ "$prev" != "$API_BASE" ]; then
-    if ! write_file_durable "$ORIGIN_FILE" "$API_BASE"; then
-      log "ERROR: could not persist the API origin"
+# Start unpaired for a new origin: identity, claim record AND any code
+# queued in the drop file (accepted by /api/pair for the old origin) are
+# discarded, durably, BEFORE the new origin is published -- a crash in
+# between redoes the reset on the next start.
+origin_reset() {
+  clear_identity
+  if [ -e "$PAIR_DIR/code" ] || [ -L "$PAIR_DIR/code" ]; then
+    if ! durable_rm "$PAIR_DIR/code"; then
+      log "ERROR: could not discard the queued pairing code for the old API origin"
       exit 1
     fi
+    log "Discarded a queued pairing code from the old API origin"
   fi
 }
 
-# Read identity at the top of every main-loop pass. Inconsistent local
-# state (claimed without a UUID device-id) cannot authenticate and is
-# reset to unclaimed; has-fetched without claimed is a leftover of an
-# interrupted clear and must not arm the kill-switch for the next
-# identity.
+identity_present() {
+  [ -e "$DEVICE_ID_FILE" ] || [ -e "$CLAIMED_FLAG" ] || [ -e "$FETCHED_FLAG" ] || [ -e "$CLAIM_FILE" ]
+}
+
+# T72: identity, claim record and queued code belong to the API origin
+# they were made against. A changed api-base (e.g. preview -> prod)
+# starts unpaired: the old deviceId is never reconciled and no old code
+# is sent to the new origin. Upgrade (no api-origin yet, identity
+# present): the identity is kept only if the pre-T72 state-dir api-base
+# names the current base; otherwise (absent, symlink, different) the
+# device starts unpaired. The legacy file is removed once decided.
+check_origin() {
+  local prev="" legacy=""
+  if [ -f "$ORIGIN_FILE" ]; then read -r prev < "$ORIGIN_FILE" || prev=""; fi
+  if [ "$prev" = "$API_BASE" ]; then return 0; fi
+  if [ -n "$prev" ]; then
+    log "API base changed ($prev -> $API_BASE): local identity, pending claim and queued code belong to the old origin -- starting unpaired"
+    origin_reset
+  elif identity_present; then
+    if [ -f "$LEGACY_API_BASE_FILE" ] && [ ! -L "$LEGACY_API_BASE_FILE" ]; then
+      legacy="$(head -c 512 "$LEGACY_API_BASE_FILE" | head -n1 | tr -d '[:space:]')" || legacy=""
+    fi
+    if [ -n "$legacy" ] && [ "$legacy" = "$API_BASE" ]; then
+      log "No recorded API origin; the legacy record names $API_BASE -- keeping the existing identity"
+    else
+      log "No recorded API origin and no matching legacy record for the existing identity -- starting unpaired"
+      origin_reset
+    fi
+  fi
+  if [ -e "$LEGACY_API_BASE_FILE" ] || [ -L "$LEGACY_API_BASE_FILE" ]; then
+    rm -f -- "$LEGACY_API_BASE_FILE" 2>/dev/null || true
+  fi
+  if ! write_file_durable "$ORIGIN_FILE" "$API_BASE"; then
+    log "ERROR: could not persist the API origin"
+    exit 1
+  fi
+}
+
+# Read identity at the top of every main-loop pass.
+#  * has-fetched without claimed: leftover of an interrupted clear, must
+#    not arm the kill-switch for the next identity -> removed.
+#  * claimed while a claim record exists: if the marker names the
+#    record's id, an interrupted finalisation (claim_succeeded) is
+#    completed; otherwise the marker is stale (e.g. left visible by a
+#    failed directory fsync before a newer code was taken) -> removed
+#    with has-fetched, and the record is resumed by the claim gate.
+#  * claimed without a record: the marker must name the loaded
+#    device-id. An empty marker is a pre-T72 install: it is rewritten
+#    with the device-id. Anything else cannot authenticate the right
+#    identity -> reset to unclaimed.
 load_identity() {
+  local marker=""
   DEVICE_ID=""
   if [ -f "$DEVICE_ID_FILE" ] && [ -s "$DEVICE_ID_FILE" ]; then
     DEVICE_ID="$(head -n1 "$DEVICE_ID_FILE" | tr -d '[:space:]')" || DEVICE_ID=""
   fi
-  if [ -f "$CLAIMED_FLAG" ]; then
-    if [[ "$DEVICE_ID" =~ $UUID_RE ]]; then
-      log "Device identity: $DEVICE_ID"
-    else
-      log "claimed flag without a valid device-id -- resetting to unclaimed"
-      clear_identity
-    fi
-  else
+  if [ ! -f "$CLAIMED_FLAG" ]; then
     rm -f "$FETCHED_FLAG"
+    return 0
   fi
+  marker="$(head -c 64 "$CLAIMED_FLAG" | tr -d '[:space:]')" || marker=""
+  if claim_load; then
+    if [ -n "$marker" ] && [ "$marker" = "$CL_ID" ]; then
+      log "Pairing for $CL_ID was confirmed -- finishing it"
+      DEVICE_ID="$CL_ID"
+      if claim_succeeded; then
+        log "Device identity: $DEVICE_ID"
+        return 0
+      fi
+      log "ERROR: could not finish publishing the pairing -- retrying after restart"
+      exit 1
+    fi
+    log "claimed marker does not belong to the claim for $CL_ID -- resuming that claim"
+    if ! durable_rm "$CLAIMED_FLAG" || ! durable_rm "$FETCHED_FLAG"; then
+      log "ERROR: could not remove the stale claimed marker"
+      exit 1
+    fi
+    DEVICE_ID="$CL_ID"
+    return 0
+  fi
+  if ! [[ "$DEVICE_ID" =~ $UUID_RE ]]; then
+    log "claimed flag without a valid device-id -- resetting to unclaimed"
+    clear_identity
+    return 0
+  fi
+  if [ -z "$marker" ]; then
+    log "Pre-T72 claimed marker -- binding it to $DEVICE_ID"
+    write_file_durable "$CLAIMED_FLAG" "$DEVICE_ID" || log "WARNING: could not rewrite the claimed marker"
+  elif [ "$marker" != "$DEVICE_ID" ]; then
+    log "claimed marker belongs to another device id -- resetting to unclaimed"
+    clear_identity
+    return 0
+  fi
+  log "Device identity: $DEVICE_ID"
 }
 
 # Install-time Ed25519 public key, raw 32 bytes, base64url no pad.
@@ -590,9 +724,11 @@ public_key_b64url() {
 # One line, replaced atomically + fsynced (write_file_durable):
 #   v2 <state> <origin> <deviceId> <code> <bootId> <deadlineUptime>
 #      <deadlineWall> <ambiguous> <inflight>
-# state pending|expired. "inflight" is persisted as 1 BEFORE each claim
-# is dispatched and back to 0 once its response is classified, so a
-# restart mid-request counts as "sent, outcome unknown" while a known
+# state pending|expired|final ("final": the server confirmed the claim,
+# publishing it locally is not finished -- no more network, no expiry,
+# no new code until it is). "inflight" is persisted as 1 BEFORE each
+# claim is dispatched and back to 0 once its response is classified, so
+# a restart mid-request counts as "sent, outcome unknown" while a known
 # non-commit (a 429, a failed challenge) stays unambiguous.
 claim_vars_clear() {
   CL_STATE=""; CL_ID=""; CL_CODE=""; CL_BOOT=""; CL_DLU=0; CL_DLW=0; CL_AMBIG=0; CL_INFLIGHT=0
@@ -622,17 +758,17 @@ claim_load() {
   claim_vars_clear
   [ -e "$CLAIM_FILE" ] || return 1
   read -r v st origin id code boot dlu dlw amb infl rest < "$CLAIM_FILE" || true
-  if [ "${v:-}" != v2 ] || { [ "${st:-}" != pending ] && [ "${st:-}" != expired ]; } ||
+  if [ "${v:-}" != v2 ] || ! [[ "${st:-}" =~ ^(pending|expired|final)$ ]] ||
      ! [[ "${id:-}" =~ $UUID_RE ]] || ! [[ "${code:-}" =~ ^[A-Z0-9]{1,32}$ ]] ||
      ! [[ "${dlu:-}" =~ $DEC_RE ]] || ! [[ "${dlw:-}" =~ $DEC_RE ]] ||
      ! [[ "${amb:-}" =~ ^[01]$ ]] || ! [[ "${infl:-}" =~ ^[01]$ ]] || [ -n "${rest:-}" ]; then
     log "Unreadable claim record -- discarding it"
-    rm -f "$CLAIM_FILE"
+    durable_rm "$CLAIM_FILE" || log "WARNING: could not durably discard the claim record"
     return 1
   fi
   if [ "${origin:-}" != "$API_BASE" ]; then
     log "Claim record belongs to another API origin (${origin:-?}) -- discarding it"
-    rm -f "$CLAIM_FILE"
+    durable_rm "$CLAIM_FILE" || log "WARNING: could not durably discard the claim record"
     return 1
   fi
   CL_STATE="$st"; CL_ID="$id"; CL_CODE="$code"; CL_BOOT="$boot"
@@ -732,13 +868,26 @@ claim_attempt() {
   api_post /api/devices/claim \
     "{\"code\":\"$CL_CODE\",\"deviceId\":\"$CL_ID\",\"challenge\":\"$CHALLENGE\",\"signature\":\"$SIGNATURE\"}"
   local err=""
-  if json_parse "$HTTP_BODY" error; then
+  if [ "$HTTP_CODE" != 200 ] && json_parse "$HTTP_BODY" error; then
     if json_str_is error code_invalid; then err=code_invalid
     elif json_str_is error auth_failed; then err=auth_failed
     fi
   fi
   case "$HTTP_CODE" in
-    200) CLAIM_OUTCOME=paired ;;
+    200)
+      # Only the contracted object for THIS claim counts: strict JSON,
+      # deviceId = the pending id, name a string, hostname a string or
+      # null. Any other 200 (a gateway page, a wrong id) proves nothing:
+      # outcome unknown, the record is kept and the claim retried.
+      if json_parse "$HTTP_BODY" deviceId name hostname && json_str_is deviceId "$CL_ID" &&
+         [ "${JT[name]:-}" = string ] &&
+         { [ "${JT[hostname]:-}" = string ] || [ "${JT[hostname]:-}" = null ]; }; then
+        CLAIM_OUTCOME=paired
+      else
+        CLAIM_STAGE="claim (unexpected 200 body)"
+        CLAIM_OUTCOME=retry; CL_AMBIG=1
+      fi
+      ;;
     429) CLAIM_OUTCOME=retry ;;
     000|5??) CLAIM_OUTCOME=retry; CL_AMBIG=1 ;;
     4??)
@@ -760,15 +909,34 @@ claim_attempt() {
   fi
 }
 
-# Paired: device-id is already durable (pending_begin); the claimed flag
-# is made durable, then the record is removed. 1 = could not persist
-# (the record stays pending; the next attempt replays the claim, C1).
+# Paired: publish the id and the claimed state as one unit -- device-id
+# (normally already this id, pending_begin) then the claimed marker
+# CONTAINING the id, each durable -- and only then retire the record.
+# 1 = not durable yet (the caller keeps the record, see claim_finalise;
+# load_identity resolves a marker left visible by a failed dir fsync).
 claim_succeeded() {
-  durable_touch "$CLAIMED_FLAG" || return 1
+  write_file_durable "$DEVICE_ID_FILE" "$CL_ID" || return 1
+  write_file_durable "$CLAIMED_FLAG" "$CL_ID" || return 1
   if ! claim_remove; then
-    log "WARNING: could not remove the claim record (claimed flag is durable)"
+    log "WARNING: could not remove the claim record (claimed marker is durable)"
   fi
   return 0
+}
+
+# The server confirmed the claim but it is not durable locally: record
+# state "final" (best effort) and retry the LOCAL publish only -- no
+# network, no expiry, no new code -- until it is.
+claim_finalise() {
+  local backoff=5
+  CL_STATE=final; CL_INFLIGHT=0
+  claim_save || log "WARNING: could not persist the final claim record"
+  until claim_succeeded; do
+    log "Pairing confirmed but not yet stored -- retrying in ${backoff}s (no new code accepted)"
+    status_write claiming "local storage error -- finishing pairing"
+    sleep "$backoff"
+    backoff=$(( backoff * 2 )); if [ "$backoff" -gt 60 ]; then backoff=60; fi
+  done
+  log "Claim succeeded -- device paired"
 }
 
 # Sleep up to $1 s, but never past the pending deadline.
@@ -782,14 +950,23 @@ sleep_capped() {
 }
 
 # Read and consume the pairing-code drop file (never through a symlink).
+# Code normalisation (contract, shared with index.js and the server's
+# lookup, stored MAC and replay MAC): delete every character outside
+# ASCII [A-Za-z0-9], then ASCII-uppercase; valid iff 1-32 characters.
+# A drop file over 256 bytes is invalid (CODE_IN="").
 take_code() {
+  local size
   CODE_IN=""
   if [ -L "$PAIR_DIR/code" ]; then
     rm -f "$PAIR_DIR/code"
     return 1
   fi
   [ -f "$PAIR_DIR/code" ] || return 1
-  CODE_IN="$(head -c 32 "$PAIR_DIR/code" | tr -cd 'A-Za-z0-9' | tr 'a-z' 'A-Z')"
+  size="$(wc -c < "$PAIR_DIR/code")" || size=257
+  if [ "$size" -le 256 ]; then
+    CODE_IN="$(LC_ALL=C tr -cd 'A-Za-z0-9' < "$PAIR_DIR/code" | LC_ALL=C tr 'a-z' 'A-Z')" || CODE_IN=""
+    if [ "${#CODE_IN}" -gt 32 ]; then CODE_IN=""; fi
+  fi
   rm -f "$PAIR_DIR/code"
   return 0
 }
@@ -800,7 +977,12 @@ claim_gate() {
   # pairable status is published.
   if claim_load; then
     DEVICE_ID="$CL_ID"
-    if [ "$CL_STATE" = pending ]; then
+    if [ "$CL_STATE" = final ]; then
+      log "Pairing for $CL_ID was confirmed -- finishing it"
+      status_write claiming "finishing pairing"
+      claim_finalise
+      return 0
+    elif [ "$CL_STATE" = pending ]; then
       log "Resuming the pending claim for $CL_ID"
       status_write claiming "confirming pairing with server"
     else
@@ -835,8 +1017,8 @@ claim_gate() {
             log "Claim succeeded -- device paired"
             return 0
           fi
-          log "Claim succeeded but could not be persisted -- retrying (replay)"
-          status_write claiming "local storage error -- retrying"
+          claim_finalise
+          return 0
           ;;
         rejected)
           log "Claim rejected (HTTP $HTTP_CODE)"
@@ -848,7 +1030,7 @@ claim_gate() {
           status_write claiming "local storage error -- retrying"
           ;;
         retry)
-          log "Claim not confirmed ($CLAIM_STAGE HTTP $HTTP_CODE) -- retrying for $CL_ID in ${backoff}s"
+          log "Claim not confirmed ($CLAIM_STAGE HTTP $HTTP_CODE${HTTP_FAULT:+, $HTTP_FAULT response}) -- retrying for $CL_ID in ${backoff}s"
           ;;
       esac
       sleep_capped "$backoff"
@@ -860,7 +1042,7 @@ claim_gate() {
       mono_now
       code_at=$NOW
       if [ -z "$code" ]; then
-        status_write error "claim prep failed (empty code)"
+        status_write error "claim prep failed (invalid code)"
         continue
       fi
     elif [ -z "$code" ]; then
@@ -981,7 +1163,8 @@ conn_epoch_changed() {
 # fetch decides (CONFIRM_RESULT):
 #   cleared  second 401: identity cleared, back to idle
 #   ok       200: spurious 401; token/name/epoch set, resume
-#   token    503: back to the token loop (ruled)
+#   token    503: back to the token loop (ruled) -- after the server's
+#            Retry-After when it is a bound 503 (capped)
 # Anything else is inconclusive: retry at the same pace, never clear.
 confirm_revoke() {
   log "Device REVOKED by server (401) -- tunnel stopped; confirming in ${REVOKE_CONFIRM_DELAY}s"
@@ -1008,7 +1191,12 @@ confirm_revoke() {
         # authenticated; any other 503 (limiter, middleware) proves
         # nothing either way.
         if [ "$TOKEN_BOUND" = 1 ]; then
-          log "Revoke NOT confirmed (503, bound: authenticated, tunnel not provisioned) -- back to token loop"
+          bound_retry_wait 0
+          log "Revoke NOT confirmed (503, bound: authenticated, tunnel not provisioned) -- back to token loop in ${RA_WAIT}s"
+          if [ "$RA_WAIT" -gt 0 ]; then
+            status_write waiting-tunnel "tunnel not provisioned"
+            sleep_for "$RA_WAIT"
+          fi
         else
           log "Revoke NOT confirmed (503, not authenticated -- inconclusive) -- identity kept, back to token loop"
         fi
@@ -1063,20 +1251,16 @@ acquire_token() {
         # Bound, no tunnel yet: the server re-provisions (C3); keep
         # polling, never time out, never clear identity. The server's
         # Retry-After paces a bound 503 (capped at RETRY_AFTER_MAX).
-        wait="$backoff"
+        bound_retry_wait "$backoff"
+        wait="$RA_WAIT"
         if [ "$TOKEN_BOUND" = 1 ]; then
-          if [ -n "$HTTP_RETRY_AFTER" ]; then
-            wait="$HTTP_RETRY_AFTER"
-            if [ "$wait" -gt "$RETRY_AFTER_MAX" ]; then wait="$RETRY_AFTER_MAX"; fi
-            if [ "$wait" -lt 1 ]; then wait=1; fi
-          fi
           log "Bound; tunnel not provisioned yet. Retrying in ${wait}s"
           status_write waiting-tunnel "tunnel not provisioned"
         else
           log "Token fetch unavailable (503). Retrying in ${wait}s"
           status_write waiting-tunnel "server busy -- retrying"
         fi
-        sleep "$wait"
+        sleep_for "$wait"
         backoff=$(( backoff * 2 )); if [ "$backoff" -gt 60 ]; then backoff=60; fi
         ;;
       nochallenge)
@@ -1171,7 +1355,8 @@ restart_tunnel() {
 #                     cleared -> back to idle (LOOP_NEXT=claim); ok ->
 #                     restart with the new token; 503 -> token loop
 #   anything else  -> cloud-side trouble; NEVER sever a healthy tunnel;
-#                     next poll after RECHECK_RETRY
+#                     next poll after RECHECK_RETRY, or after a bound
+#                     503's Retry-After (capped) when that is later
 # If cloudflared exits on its own (e.g. tunnel deleted server-side),
 # the wrapper exits 1 -> systemd restarts -> full re-auth loop, which
 # lands in revoked/exit-0 if the device is gone (self-healing, no
@@ -1222,8 +1407,10 @@ supervise() {
         next=$(( NOW + RECHECK_INTERVAL ))
         ;;
       *)
-        log "recheck inconclusive ($TOKEN_RESULT, HTTP $HTTP_CODE) -- tunnel stays up, retry in ${RECHECK_RETRY}s"
-        next=$(( poll_start + RECHECK_RETRY ))
+        bound_retry_wait "$RECHECK_RETRY"
+        if [ "$RA_WAIT" -lt "$RECHECK_RETRY" ]; then RA_WAIT="$RECHECK_RETRY"; fi
+        log "recheck inconclusive ($TOKEN_RESULT, HTTP $HTTP_CODE) -- tunnel stays up, retry in ${RA_WAIT}s"
+        next=$(( poll_start + RA_WAIT ))
         ;;
     esac
   done
@@ -1234,6 +1421,8 @@ main() {
   # restarts, so a stale idle/error must not let /api/pair accept a code
   # before a pending claim is resumed).
   status_write starting "service starting"
+  # Response temp dirs left by a run that was killed mid-request.
+  rm -rf -- "$RUN_DIR"/.http.* 2>/dev/null || true
   ensure_cloudflared
   load_api_base
   check_origin

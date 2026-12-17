@@ -41,10 +41,6 @@ KEY_FILE="$STATE_DIR/device.key"
 STAGING_PARENT="/var/lib"
 CONF_DIR="/etc/litgui-tunnel"
 API_BASE_FILE="$CONF_DIR/api-base"
-# Pre-T72 location (inside the service-writable state dir). Never read
-# by root -- its content could have been chosen by the service UID --
-# only unlinked, best effort.
-LEGACY_API_BASE_FILE="$STATE_DIR/api-base"
 DEFAULT_API_BASE="https://litgui.com"
 PAIR_DIR="/var/lib/litgui-pair"
 WRAPPER_DST="/usr/local/sbin/litgui-tunnel-wrapper"
@@ -132,7 +128,10 @@ setup_key() {
 # install, read ONCE here as root (install-time trust, same as this
 # script). Absent -> prod default, re-asserted every install. (T72: no
 # migration from the legacy state-dir file -- a device that must keep a
-# non-prod API base keeps its override file in the plugin dir.)
+# non-prod API base keeps its override file in the plugin dir. Root
+# never opens the legacy file; it is left for the SERVICE, whose own
+# identity it describes: the wrapper keeps a pre-T72 identity only if
+# that file names the current base, then removes it.)
 setup_api_base() {
   ensure_dir "$CONF_DIR" 0755 root:root
   value=""
@@ -152,9 +151,6 @@ setup_api_base() {
   printf '%s\n' "$value" > "$tmp"
   chmod 0644 "$tmp"
   mv -f "$tmp" "$API_BASE_FILE"
-  # Best effort: unlink never follows a symlink; a directory planted at
-  # that name is left alone instead of aborting the install.
-  rm -f "$LEGACY_API_BASE_FILE" 2>/dev/null || true
 }
 
 # -- 4. Tunnel wrapper (root-owned launcher) ---------------------

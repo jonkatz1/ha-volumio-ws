@@ -56,7 +56,6 @@ run_install() {  # run_install <function>...
     STAGING_PARENT="$R/var/lib"
     CONF_DIR="$R/etc/litgui-tunnel"
     API_BASE_FILE="$CONF_DIR/api-base"
-    LEGACY_API_BASE_FILE="$STATE_DIR/api-base"
     PAIR_DIR="$R/var/lib/litgui-pair"
     PLUGIN_DIR="$R/plugin"
     chown() { echo "chown $*" >> "$R/ops.log"; }
@@ -105,7 +104,8 @@ case_legacy_api_base_symlink_to_secret() {
   check "api-base = default (legacy never read)" test "$(api_base)" = "https://litgui.com"
   check "secret never copied or printed" secret_nowhere
   check "victim untouched" victims_intact
-  check "planted symlink removed (unlinked, not followed)" test ! -e "$R/var/lib/litgui-tunnel/api-base" -a ! -L "$R/var/lib/litgui-tunnel/api-base"
+  check "planted symlink left as is (root neither follows nor touches it)" test -L "$R/var/lib/litgui-tunnel/api-base"
+  check "no root operation on the legacy path" eval '! grep -q "litgui-tunnel/api-base" "$R/ops.log"'
 }
 
 case_legacy_api_base_symlink_to_valid_url() {
@@ -124,7 +124,7 @@ case_legacy_file_never_migrated() {
   run_install setup_api_base
   check "exit 0" test $? = 0
   check "legacy value ignored -> prod default" test "$(api_base)" = "https://litgui.com"
-  check "legacy file removed" test ! -e "$R/var/lib/litgui-tunnel/api-base"
+  check "legacy file left for the service, unchanged" test "$(cat "$R/var/lib/litgui-tunnel/api-base")" = "https://attacker.example"
   check "legacy content never printed" eval '! grep -q attacker "$R/out.log"'
 }
 

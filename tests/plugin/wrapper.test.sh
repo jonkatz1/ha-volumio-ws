@@ -68,7 +68,8 @@ teardown() {
 ctl() {
   local data="${2:-}"
   [ -n "$data" ] || data='{}'
-  curl -s -X POST "$BASE/__ctl/$1" -H 'Content-Type: application/json' -d "$data"
+  # stdin, not argv: scripted bodies can exceed the command-line limit
+  printf '%s' "$data" | curl -s -X POST "$BASE/__ctl/$1" -H 'Content-Type: application/json' --data-binary @-
 }
 
 # -- wrapper under test -------------------------------------------------
@@ -106,7 +107,8 @@ BIN_DIR="$STATE_DIR/bin"; CF_BIN="$BIN_DIR/cloudflared"; CF_SHA256="$FAKE_SHA"
 API_BASE_FILE="$T/conf/api-base"; DEVICE_ID_FILE="$STATE_DIR/device-id"
 KEY_FILE="$STATE_DIR/device.key"; CLAIMED_FLAG="$STATE_DIR/claimed"
 FETCHED_FLAG="$STATE_DIR/has-fetched"; CLAIM_FILE="$STATE_DIR/claim"
-ORIGIN_FILE="$STATE_DIR/api-origin"; BOOT_ID_FILE="$T/boot_id"'
+ORIGIN_FILE="$STATE_DIR/api-origin"; BOOT_ID_FILE="$T/boot_id"
+LEGACY_API_BASE_FILE="$STATE_DIR/api-base"'
 
 # WRAPPER_EXTRA: shell code evaluated after sourcing (per-case overrides).
 start_wrapper() {
@@ -179,6 +181,8 @@ device_id() { head -n1 "$T/state/device-id" 2>/dev/null | tr -d '[:space:]'; }
 bound_ids() { ctl state | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(Object.keys(JSON.parse(s).bound).join(" ")))'; }
 log_has() { grep -q -- "$1" "$T/wrapper.log"; }
 drop_code() { printf '%s\n' "$1" > "$T/pair/code"; }
+# Hand-seeded identity/record from a T72 install: its origin is recorded.
+seed_origin() { echo "$BASE" > "$T/state/api-origin"; }
 
 # Pair a fresh device end to end; leaves the wrapper supervising.
 pair_running() {
@@ -236,6 +240,7 @@ case_pre_first_fetch_401_never_clears() {
   # kill-switch before the first success).
   echo "00000000-0000-4000-8000-000000000000" > "$T/state/device-id"
   touch "$T/state/claimed"
+  seed_origin
   start_wrapper
   check "token 401s observed" wait_for 30 reqs_at_least token 2 401
   check "wrapper still running" wrapper_alive
@@ -394,6 +399,7 @@ case_stale_staged_key() {
     -d "{\"publicKey\":\"$(openssl pkey -in "$T/state/device.key" -pubout -outform DER | tail -c 32 | basenc --base64url | tr -d '=')\"}" |
     sed -n 's/.*"deviceId":"\([^"]*\)".*/\1/p')"
   echo "$old" > "$T/state/device-id"
+  seed_origin
   ctl forget-staged > /dev/null
   ctl code '{"code":"STALE123","name":"Den"}' > /dev/null
   start_wrapper
@@ -553,6 +559,7 @@ case_startup_pending_before_pairable_status() {
   id="$(curl -s -X POST "$BASE/api/devices/register" -H 'Content-Type: application/json' -d "{\"publicKey\":\"$pub\"}" | sed -n 's/.*"deviceId":"\([^"]*\)".*/\1/p')"
   ctl code '{"code":"BOOTPEND","name":"Den"}' > /dev/null
   echo "$id" > "$T/state/device-id"
+  seed_origin
   printf 'v2 pending %s %s BOOTPEND boot-1 %s %s 1 0\n' "$BASE" "$id" $(( $(mono_harness) + 300 )) $(( $(date +%s) + 300 )) > "$T/state/claim"
   printf '{"state":"idle","detail":"stale from last run","deviceId":"","name":""}\n' > "$T/run/status.json"
   start_wrapper
@@ -615,6 +622,13 @@ case_json_parse_unit() {
   json_case '{"name":"Living \"Room\" caf\u00e9 \ud83c\udfb5"}' name 'string|Living \"Room\" caf\u00e9 \ud83c\udfb5|Living "Room" caf?? ????'
   json_case '{"connEpoch":12,"n":-1.5e3,"z":null,"a":[1,{"b":[]}]}' connEpoch 'number|12|12'
   json_case '{"a":[1,{"b":[]}]}' a 'array|-|'
+  local d65; d65="1$(printf '%064d' 0)"
+  json_case "{\"n\":$d65,\"tunnelToken\":\"t\"}" n "number|$d65|$d65"
+  json_case "{\"big\":-$d65.5e-300,\"tunnelToken\":\"t\"}" tunnelToken 'string|t|t'
+  json_case "{\"n\":$d65" n INVALID
+  json_case '{"n":1.5e+3x}' n INVALID
+  json_case '{"n":1e5.5}' n INVALID
+  json_case '{"n":--1}' n INVALID
   json_case '{}' bound ABSENT
   # Rejected: malformed / ambiguous bodies.
   json_case '{"error":"code_invalid",}' error INVALID
@@ -654,6 +668,7 @@ case_json_parse_matches_node() {
     '{"a":"\u12"}' '{"a":"x"} ' ' {"a":true}' '{"a":tRue}' '{"a":-0}' '{"a":-}' '{"a":1e5}'
     '{"a":1E+5}' '{"a":.5}' '{"a":"\/"}' '{"a":"\q"}' '{"":1}' '{"a":[[[]]]}' '{"a":{}}'
     '{"a":[}' '{"a":]}' '{,}' '{"a":1 "b":2}' '{"a":"\ud83c\udfb5"}' '{"a":[1 2]}'
+    "{\"a\":1$(printf '%080d' 0)}" "{\"a\":-0.$(printf '%070d' 0)1e+0099}" '{"a":1e5.5}' '{"a":1-2}'
   )
   local b ours theirs
   for b in "${bodies[@]}"; do
@@ -811,6 +826,7 @@ case_r4_bounded_decimals() {
   pub="$(openssl pkey -in "$T/state/device.key" -pubout -outform DER | tail -c 32 | basenc --base64url | tr -d '=')"
   id="$(curl -s -X POST "$BASE/api/devices/register" -H 'Content-Type: application/json' -d "{\"publicKey\":\"$pub\"}" | sed -n 's/.*"deviceId":"\([^"]*\)".*/\1/p')"
   local rec
+  seed_origin
   for rec in "v2 pending $BASE $id CODE1 boot-1 0123 456 0 0" \
              "v2 pending $BASE $id CODE1 boot-1 1234567890123 456 0 0" \
              "v2 pending $BASE $id CODE1 boot-1 12 -5 0 0" \
@@ -828,6 +844,7 @@ case_r4_device_id_write_fails() {
   # A directory at the device-id path: the identity cannot be published,
   # so NO claim is sent and the code is kept; once fixed, it pairs.
   WRAPPER_EXTRA="$D1_TRACE"
+  seed_origin
   mkdir -p "$T/state/device-id"
   ctl code '{"code":"FULL1234","name":"Den"}' > /dev/null
   start_wrapper
@@ -875,7 +892,7 @@ case_r4_provisioning_rate_limited() {
   start_wrapper
   drop_code PROV5678
   check "claimed, waiting" wait_for 30 test -f "$T/state/claimed"
-  ctl provisioning "{\"deviceId\":\"$(device_id)\",\"afterAttempts\":2,\"intervalMs\":4000}" > /dev/null
+  ctl provisioning "{\"deviceId\":\"$(device_id)\",\"afterAttempts\":2,\"intervalMs\":8000}" > /dev/null
   check "resolves" wait_for 60 eval 'cf_starts_at_least 1 && state_is running'
   check "exactly 2 provisioning attempts despite more fetches" eval '[ "$(grep -c "\"ep\":\"provision-attempt\"" "$T/stub/requests.jsonl")" = 2 ] && [ "$(reqs token 503)" -gt 2 ]'
 }
@@ -1001,6 +1018,252 @@ case_r4_contract_invariants() {
     test "$out" = '503 {"error":"Service temporarily unavailable"}|5|retry|'
 }
 
+# -- Round 5: claim 200 shape, HTTP boundary, finalisation, origin, stub ----
+html_200='{"status":200,"body":"<html><body>Pages</body></html>"}'
+
+case_r5_claim_200_html_expires_pairable() {
+  WRAPPER_EXTRA="PAIR_CODE_TTL=40"
+  ctl code '{"code":"HTML1234","name":"Den"}' > /dev/null
+  ctl script '{"endpoint":"claim","responses":['"$(printf '%s,' $(for i in $(seq 1 12); do echo "$html_200"; done) | sed 's/,$//')"']}' > /dev/null
+  start_wrapper
+  drop_code HTML1234
+  check "HTML 200s are retried until the deadline, then pairable error" wait_for 40 eval 'state_is error && [ "$(claim_field 2)" = expired ]'
+  check "never marked claimed; outcome kept unknown" eval '[ ! -e "$T/state/claimed" ] && [ "$(claim_field 9)" = 1 ]'
+  check "logged as an unexpected 200 body" log_has "claim (unexpected 200 body) HTTP 200"
+}
+
+case_r5_claim_200_wrong_shape_retried() {
+  ctl code '{"code":"SHAP1234","name":"Den"}' > /dev/null
+  ctl script '{"endpoint":"claim","responses":[{"status":200,"body":{"deviceId":"00000000-0000-4000-8000-000000000000","name":"x","hostname":null}},{"real":true,"name":5}]}' > /dev/null
+  start_wrapper
+  drop_code SHAP1234
+  check "wrong-id 200 and committed-but-malformed 200 retried; the replay pairs" wait_for 40 eval 'cf_starts_at_least 1 && state_is running'
+  check "one register, three claims (last = C1 replay)" test "$(reqs register)$(reqs claim)" = 13
+  check "claimed marker holds the device id" test "$(cat "$T/state/claimed")" = "$(device_id)"
+}
+
+case_r5_nul_body_not_terminal() {
+  ctl code '{"code":"NULB1234","name":"Den"}' > /dev/null
+  ctl script '{"endpoint":"claim","responses":[{"status":503,"body":{}},{"status":400,"body":"{\"\\u0065rror\":\"code_invalid\"}\u0000"},{"status":400,"body":"{\"error\":\"code_invalid\"}\u0001"}]}' > /dev/null
+  start_wrapper
+  drop_code NULB1234
+  check "400 code_invalid bodies with a raw NUL / 0x01 are not terminal; pairs" wait_for 40 eval 'cf_starts_at_least 1 && state_is running'
+  check "both seen as control-byte responses" eval '[ "$(grep -c "control-bytes response" "$T/wrapper.log")" = 2 ]'
+}
+
+case_r5_nul_body_before_ambiguity() {
+  ctl code '{"code":"NULF1234","name":"Den"}' > /dev/null
+  ctl script '{"endpoint":"claim","responses":[{"status":400,"body":"{\"error\":\"code_invalid\"}\u0000"}]}' > /dev/null
+  start_wrapper
+  drop_code NULF1234
+  check "first-attempt NUL-bearing 400 is inconclusive, not terminal; pairs" wait_for 40 eval 'cf_starts_at_least 1 && state_is running'
+}
+
+case_r5_oversized_body_inconclusive() {
+  local pad; pad="$(head -c 70000 /dev/zero | tr '\0' x)"
+  ctl code '{"code":"HUGE1234","name":"Den"}' > /dev/null
+  ctl script '{"endpoint":"claim","responses":[{"status":400,"body":"{\"error\":\"code_invalid\",\"pad\":\"'"$pad"'\"}"},{"status":400,"chunked":true,"body":"{\"error\":\"code_invalid\",\"pad\":\"'"$pad"'\"}"}]}' > /dev/null
+  start_wrapper
+  drop_code HUGE1234
+  check "oversized 400s (declared length and length-less) are inconclusive; pairs" wait_for 40 eval 'cf_starts_at_least 1 && state_is running'
+  check "both seen as oversized" eval '[ "$(grep -c "oversized response" "$T/wrapper.log")" = 2 ]'
+  check "no response temp dir left behind" eval '! ls -A "$T/run" | grep -q "^\.http\."'
+}
+
+case_r5_retry_after_supervise() {
+  WRAPPER_EXTRA="$POLL_TRACE"
+  pair_running || { bad "setup pair"; return; }
+  script_token '[{"status":503,"body":{"error":"Tunnel not provisioned","bound":true},"headers":{"Retry-After":"300"}},{"status":503,"body":{"error":"Tunnel not provisioned","bound":true},"headers":{"Retry-After":"10"}}]'
+  check "four fetches" wait_for 60 polls_at_least 4
+  check "recheck: bound 503 Retry-After 300 honoured (got $(poll_delta 3))" in_range "$(poll_delta 3)" 300 306
+  check "recheck: Retry-After below RECHECK_RETRY waits RECHECK_RETRY (got $(poll_delta 4))" in_range "$(poll_delta 4)" 60 66
+  check "tunnel stayed up" eval '[ "$(cf_starts)" = 1 ] && cf_running && identity_intact'
+}
+
+case_r5_retry_after_revoke_confirmation() {
+  WRAPPER_EXTRA="$POLL_TRACE"
+  pair_running || { bad "setup pair"; return; }
+  script_token '[{"status":401,"body":{}},{"status":503,"body":{"error":"Tunnel not provisioned","bound":true},"headers":{"Retry-After":"200"}}]'
+  check "resumed after confirmation" wait_for 60 eval 'polls_at_least 4 && cf_starts_at_least 2'
+  check "confirmation after the revoke delay (got $(poll_delta 3))" in_range "$(poll_delta 3)" 60 66
+  check "bound 503 at confirmation: Retry-After 200 honoured (got $(poll_delta 4))" in_range "$(poll_delta 4)" 200 206
+  check "identity kept" identity_intact
+}
+
+case_r5_finalise_until_durable() {
+  # The claimed marker is renamed into place but its directory fsync
+  # fails twice: the claim stays in "final" (no network) until durable.
+  WRAPPER_EXTRA='eval "origw_$(declare -f write_file_durable)"; write_file_durable() { local n=0; if [ "$1" = "$CLAIMED_FLAG" ] && [ -s "$T/fault.claimed" ]; then n="$(cat "$T/fault.claimed")"; fi; if [ "$n" -gt 0 ]; then echo $(( n - 1 )) > "$T/fault.claimed"; origw_write_file_durable "$@"; return 1; fi; origw_write_file_durable "$@"; }'"; $D1_TRACE"
+  echo 2 > "$T/fault.claimed"
+  ctl code '{"code":"FINL1234","name":"Den"}' > /dev/null
+  start_wrapper
+  drop_code FINL1234
+  check "pairs once the marker is durable" wait_for 40 eval 'cf_starts_at_least 1 && state_is running'
+  check "finalising was reported, no new code accepted meanwhile" eval 'traced "claiming|local storage error -- finishing pairing" && log_has "no new code accepted"'
+  check "one claim only (finalising is local)" test "$(reqs claim)" = 1
+  check "marker holds the id; record retired" eval '[ "$(cat "$T/state/claimed")" = "$(device_id)" ] && [ ! -e "$T/state/claim" ]'
+}
+
+case_r5_stale_marker_recovers_record() {
+  # A marker left visible for another id while a newer claim is pending.
+  local pub id
+  pub="$(openssl pkey -in "$T/state/device.key" -pubout -outform DER | tail -c 32 | basenc --base64url | tr -d '=')"
+  id="$(curl -s -X POST "$BASE/api/devices/register" -H 'Content-Type: application/json' -d "{\"publicKey\":\"$pub\"}" | sed -n 's/.*"deviceId":"\([^"]*\)".*/\1/p')"
+  ctl code '{"code":"STAL5678","name":"Den"}' > /dev/null
+  seed_origin
+  echo "$id" > "$T/state/device-id"
+  echo "00000000-0000-4000-8000-0000000000aa" > "$T/state/claimed"; touch "$T/state/has-fetched"
+  printf 'v2 pending %s %s STAL5678 boot-1 %s %s 0 0\n' "$BASE" "$id" $(( $(mono_harness) + 300 )) $(( $(date +%s) + 300 )) > "$T/state/claim"
+  start_wrapper
+  check "stale marker dropped, pending claim resumed and paired" wait_for 40 eval 'cf_starts_at_least 1 && state_is running && log_has "claimed marker does not belong"'
+  check "paired with the record's id" eval '[ "$(device_id)" = "$id" ] && [ "$(cat "$T/state/claimed")" = "$id" ]'
+}
+
+case_r5_marker_matching_record_finishes() {
+  pair_running || { bad "setup pair"; return; }
+  stop_wrapper
+  local id n; id="$(device_id)"; n="$(reqs claim)"
+  printf 'v2 pending %s %s PAIR1234 boot-1 %s %s 1 1\n' "$BASE" "$id" $(( $(mono_harness) + 300 )) $(( $(date +%s) + 300 )) > "$T/state/claim"
+  start_wrapper
+  check "interrupted finalisation completed, no claim sent" wait_for 30 eval 'state_is running && log_has "was confirmed -- finishing it" && [ "$(reqs claim)" = "$n" ]'
+  check "record retired" test ! -e "$T/state/claim"
+}
+
+case_r5_final_record_no_network() {
+  pair_running || { bad "setup pair"; return; }
+  stop_wrapper
+  local id n; id="$(device_id)"; n="$(reqs claim)"
+  rm -f "$T/state/claimed" "$T/state/has-fetched" "$T/run/status.json"
+  printf 'v2 final %s %s PAIR1234 boot-1 %s %s 0 0\n' "$BASE" "$id" $(( $(mono_harness) + 300 )) $(( $(date +%s) + 300 )) > "$T/state/claim"
+  start_wrapper
+  check "final record finished locally, then running" wait_for 30 eval 'state_is running && log_has "was confirmed -- finishing it"'
+  check "no claim sent" test "$(reqs claim)" = "$n"
+  check "marker holds the id; record retired" eval '[ "$(cat "$T/state/claimed")" = "$id" ] && [ ! -e "$T/state/claim" ]'
+}
+
+case_r5_legacy_marker_bound() {
+  pair_running || { bad "setup pair"; return; }
+  stop_wrapper
+  : > "$T/state/claimed"
+  start_wrapper
+  check "pre-T72 empty marker rebound to the device id" wait_for 30 eval 'state_is running && log_has "Pre-T72 claimed marker" && [ "$(cat "$T/state/claimed")" = "$(device_id)" ]'
+}
+
+case_r5_marker_for_other_id_resets() {
+  pair_running || { bad "setup pair"; return; }
+  stop_wrapper
+  echo "00000000-0000-4000-8000-0000000000bb" > "$T/state/claimed"
+  start_wrapper
+  check "marker for another id, no record: unclaimed" wait_for 20 eval 'state_is idle && identity_cleared && log_has "belongs to another device id"'
+}
+
+case_r5_origin_flip_discards_queued_code() {
+  mkdir -p "$T/stub2"; : > "$T/stub2/requests.jsonl"
+  node "$HERE/stub-api.mjs" "$T/stub2" &
+  local stub2=$! i
+  for (( i=0; i<100; i++ )); do [ -s "$T/stub2/port" ] && break; command sleep 0.05; done
+  seed_origin
+  drop_code QUEU1234          # accepted by /api/pair just before the restart
+  echo "http://127.0.0.1:$(cat "$T/stub2/port")" > "$T/conf/api-base"
+  start_wrapper
+  check "flip discards the queued code and starts idle" wait_for 10 eval 'state_is idle && log_has "Discarded a queued pairing code" && [ ! -e "$T/pair/code" ]'
+  command sleep 1
+  check "nothing was sent to the new origin" test "$(wc -l < "$T/stub2/requests.jsonl")" = 0
+  kill "$stub2" 2>/dev/null || true; wait "$stub2" 2>/dev/null || true
+}
+
+case_r5_upgrade_legacy_matches() {
+  pair_running || { bad "setup pair"; return; }
+  stop_wrapper
+  rm -f "$T/state/api-origin"; echo "$BASE" > "$T/state/api-base"
+  start_wrapper
+  check "legacy record names the current base: identity kept" wait_for 30 eval 'state_is running && identity_intact && log_has "legacy record names"'
+  check "legacy file consumed; origin recorded" eval '[ ! -e "$T/state/api-base" ] && [ "$(cat "$T/state/api-origin")" = "$BASE" ]'
+}
+
+case_r5_upgrade_legacy_differs_or_missing() {
+  local legacy
+  for legacy in "https://other-origin.invalid" ""; do
+    echo "00000000-0000-4000-8000-0000000000cc" > "$T/state/device-id"
+    echo "00000000-0000-4000-8000-0000000000cc" > "$T/state/claimed"; touch "$T/state/has-fetched"
+    rm -f "$T/state/api-origin" "$T/state/api-base"
+    [ -n "$legacy" ] && echo "$legacy" > "$T/state/api-base"
+    : > "$T/wrapper.log"
+    start_wrapper
+    check "no origin, legacy '${legacy:-absent}': starts unpaired and says so" wait_for 20 eval 'state_is idle && identity_cleared && log_has "no matching legacy record"'
+    check "no network" test "$(total_reqs)" = 0
+    stop_wrapper
+  done
+}
+
+case_r5_take_code_normalisation() {
+  local got
+  got="$(source "$WRAPPER"; eval "$WRAPPER_PATHS"; printf ' ab-cd 12\n' > "$PAIR_DIR/code"; take_code; printf '%s' "$CODE_IN")"
+  check "drop ' ab-cd 12' -> ABCD12" test "$got" = ABCD12
+  got="$(source "$WRAPPER"; eval "$WRAPPER_PATHS"; printf '%033d' 0 > "$PAIR_DIR/code"; take_code; printf '[%s]' "$CODE_IN")"
+  check "33 alphanumerics -> invalid" test "$got" = "[]"
+  got="$(source "$WRAPPER"; eval "$WRAPPER_PATHS"; { printf 'ABCD12'; head -c 300 /dev/zero | tr '\0' -; } > "$PAIR_DIR/code"; take_code; printf '[%s]' "$CODE_IN")"
+  check "drop over 256 bytes -> invalid (no truncation)" test "$got" = "[]"
+  check "same result as index.js / the stub for the same input" \
+    test "$(node -e 'const n=s=>{const v=String(s).replace(/[^A-Za-z0-9]/g,"").toUpperCase();return v.length>=1&&v.length<=32?v:""};process.stdout.write(n(" ab-cd 12\n"))')" = ABCD12
+}
+
+case_r5_stub_delayed_claim_bound_to_issuance() {
+  local CI='{"error":"code_invalid"}' id out
+  id="$(stub_session 'register')"
+  # Held request for issuance 1; the code expires; a retry gets terminal
+  # code_invalid; the text is reissued; the held request must not bind.
+  local t0=$SECONDS
+  ctl code '{"code":"DLAY01","name":"Den","ttlMs":6000}' > /dev/null
+  ctl script '{"endpoint":"claim","responses":[{"real":true,"commitDelayMs":12000}]}' > /dev/null
+  stub_session "claim $id DLAY01" > "$T/held.out" &
+  local held=$!
+  check "request held for issuance 1" wait_for 20 eval 'grep -q "\"ep\":\"claim-held\"" "$T/stub/requests.jsonl"'
+  while [ $(( SECONDS - t0 )) -lt 7 ]; do command sleep 0.2; done   # issuance 1 expired
+  out="$(stub_session "claim $id DLAY01")"
+  check "retry after expiry: terminal 400 code_invalid" test "$out" = "400 $CI"
+  ctl code '{"code":"DLAY01","name":"Other owner"}' > /dev/null
+  wait "$held"
+  check "the held request does NOT bind (issuance 1 is gone)" test "$(cat "$T/held.out")" = "400 $CI"
+  check "no binding, reissued code untouched" eval '[ "$(bound_mac "$id")" = none ] && [ "$(code_claimed DLAY01)" = false ] && [ "$(commits_for "$id")" = 0 ]'
+}
+
+case_r5_stub_expiry_in_burn() {
+  local CI='{"error":"code_invalid"}' id
+  id="$(stub_session 'register')"
+  ctl code '{"code":"EXPB01","name":"Den","ttlMs":4000}' > /dev/null
+  ctl script '{"endpoint":"claim","responses":[{"real":true,"commitDelayMs":8000}]}' > /dev/null
+  check "held request that outlives the code's expiry: code_invalid, no burn" \
+    eval '[ "$(stub_session "claim $id EXPB01")" = "400 $CI" ] && [ "$(code_claimed EXPB01)" = false ] && [ "$(commits_for "$id")" = 0 ]'
+}
+
+case_r5_stub_reread_requires_binding() {
+  local CI='{"error":"code_invalid"}' id1 id2 out
+  id1="$(stub_session 'register')"; id2="$(stub_session 'register')"
+  ctl code '{"code":"RERD01","name":"Den"}' > /dev/null
+  ctl script '{"endpoint":"claim","responses":[{"real":true,"commitDelayMs":6000}]}' > /dev/null
+  stub_session "claim $id1 RERD01" > "$T/held.out" &
+  local held=$!
+  wait_for 20 eval 'grep -q "\"ep\":\"claim-held\"" "$T/stub/requests.jsonl"' || true
+  out="$(stub_session "claim $id2 RERD01")"
+  check "another device burns the code meanwhile" test "${out%% *}" = 200
+  wait "$held"
+  check "held request's 0-row burn re-reads: not bound -> code_invalid" test "$(cat "$T/held.out")" = "400 $CI"
+  check "id1 never bound" test "$(bound_mac "$id1")" = none
+}
+
+case_r5_stub_batch_fault() {
+  local id out
+  id="$(stub_session 'register')"
+  ctl code '{"code":"BTCH01","name":"Den"}' > /dev/null
+  ctl fault '{"batch":1}' > /dev/null
+  out="$(stub_session "claim $id BTCH01; printf '|%s' \"\$HTTP_RETRY_AFTER\"")"
+  check "claim batch fault: middleware 503 + Retry-After 5, nothing committed" \
+    eval '[ "$out" = "503 {\"error\":\"Service temporarily unavailable\"}|5" ] && [ "$(commits_for "$id")" = 0 ]'
+  out="$(stub_session "claim $id BTCH01")"
+  check "retry commits" test "${out%% *}" = 200
+}
+
 # -- Round 2: clock, argv, epoch, TERM ----------------------------------------
 case_backward_clock_step_ignored() {
   # Bash SECONDS follows wall-clock steps on Bookworm. Step it back an
@@ -1026,7 +1289,6 @@ case_argv_has_no_secrets() {
     [ -n "$s" ] && grep -qF -- "$s" "$T/curl-argv.log" && leaked="$leaked $s"
   done <<< "$secrets"
   check "no code/challenge/signature/key in any curl argv" test -z "$leaked"
-  # (-w's value contains a newline, so count calls by their POST line.)
   check "every API call sends its body via --data-binary @-" \
     eval '[ "$(grep -c -- "-X POST" "$T/curl-argv.log")" -ge 5 ] && [ "$(grep -c -- "-X POST" "$T/curl-argv.log")" = "$(grep -c -- "--data-binary @-" "$T/curl-argv.log")" ]'
 }
@@ -1226,12 +1488,14 @@ case_ra_defaults() {
   v="$(source "$WRAPPER"; echo "$RECHECK_INTERVAL $RECHECK_RETRY $HTTP_CONNECT_TIMEOUT $HTTP_MAX_TIME $CF_GRACE_PERIOD $CF_STOP_TIMEOUT")"
   check "defaults: interval 840, retry 60, curl 10/20, grace 5s, stop 10" test "$v" = "840 60 10 20 5s 10"
   local args
-  args="$(source "$WRAPPER"; curl() { printf '%s ' "$@"; }; API_BASE=x; api_post /p '{}'; printf '%s' "$HTTP_BODY")"
+  args="$(source "$WRAPPER"; RUN_DIR="$T/run"; curl() { printf '%s ' "$@" > "$T/curl-args"; }; API_BASE=x; api_post /p '{}'; cat "$T/curl-args")"
   check "api_post passes --connect-timeout 10 --max-time 20" eval '[[ "$args" == *"--connect-timeout 10 --max-time 20 "* ]]'
-  args="$(source "$WRAPPER"; curl() { printf '%s ' "$@"; }; API_BASE=x; mono_now; HTTP_DEADLINE=$(( NOW + 5 )); api_post /p '{}'; printf '%s' "$HTTP_BODY")"
+  check "api_post caps the body while receiving (--max-filesize 65536)" eval '[[ "$args" == *"--max-filesize 65536 "* ]]'
+  args="$(source "$WRAPPER"; RUN_DIR="$T/run"; curl() { printf '%s ' "$@" > "$T/curl-args"; }; API_BASE=x; mono_now; HTTP_DEADLINE=$(( NOW + 5 )); api_post /p '{}'; cat "$T/curl-args")"
   check "--max-time is capped to the pending deadline" eval '[[ "$args" == *"--max-time 5 "* || "$args" == *"--max-time 4 "* ]]'
-  args="$(source "$WRAPPER"; curl() { echo CALLED; }; API_BASE=x; mono_now; HTTP_DEADLINE=$NOW; api_post /p '{}'; printf '%s|%s' "$HTTP_CODE" "$HTTP_BODY")"
+  args="$(source "$WRAPPER"; RUN_DIR="$T/run"; curl() { echo CALLED; }; API_BASE=x; mono_now; HTTP_DEADLINE=$NOW; api_post /p '{}'; printf '%s|%s' "$HTTP_CODE" "$HTTP_BODY")"
   check "no call at all once the deadline has passed" test "$args" = "000|"
+  check "no response temp dir left behind" eval '! ls -A "$T/run" | grep -q "^\.http\."'
 }
 
 case_ra_epoch_change_restarts() {
@@ -1499,6 +1763,27 @@ ALL_CASES=(
   r4_api_base_flip_with_pending_claim
   r4_api_base_flip_paired_device
   r4_contract_invariants
+  r5_claim_200_html_expires_pairable
+  r5_claim_200_wrong_shape_retried
+  r5_nul_body_not_terminal
+  r5_nul_body_before_ambiguity
+  r5_oversized_body_inconclusive
+  r5_retry_after_supervise
+  r5_retry_after_revoke_confirmation
+  r5_finalise_until_durable
+  r5_stale_marker_recovers_record
+  r5_marker_matching_record_finishes
+  r5_final_record_no_network
+  r5_legacy_marker_bound
+  r5_marker_for_other_id_resets
+  r5_origin_flip_discards_queued_code
+  r5_upgrade_legacy_matches
+  r5_upgrade_legacy_differs_or_missing
+  r5_take_code_normalisation
+  r5_stub_delayed_claim_bound_to_issuance
+  r5_stub_expiry_in_burn
+  r5_stub_reread_requires_binding
+  r5_stub_batch_fault
   backward_clock_step_ignored
   argv_has_no_secrets
   confirm_200_without_epoch_keeps_baseline
