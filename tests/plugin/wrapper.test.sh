@@ -40,6 +40,7 @@ setup() {
   for (( i=0; i<100; i++ )); do [ -s "$T/stub/port" ] && break; command sleep 0.05; done
   BASE="http://127.0.0.1:$(cat "$T/stub/port")"
   echo "$BASE" > "$T/conf/api-base"
+  echo "boot-1" > "$T/boot_id"
   openssl genpkey -algorithm ed25519 -out "$T/state/device.key" 2>/dev/null
   cp "$HERE/fake-cloudflared.sh" "$T/state/bin/cloudflared"
   chmod 0755 "$T/state/bin/cloudflared"
@@ -74,16 +75,21 @@ ctl() {
 # Virtual monotonic time: the wrapper's clock is mono_now (/proc/uptime);
 # the harness shadows it as real uptime + VOFF, and `sleep N` sleeps
 # 0.05 s for real while advancing VOFF by N. Real HTTP time still counts.
-VCLOCK='VOFF=0
+# VOFF persists in $T/voff so time stays continuous across wrapper
+# restarts (same "boot"); the wall clock advances with it, plus a
+# test-controlled step in $T/woff; the boot id is $T/boot_id.
+VCLOCK='VOFF=$(cat "$T/voff" 2>/dev/null || echo 0)
 mono_now() { local up rest; read -r up rest < /proc/uptime; NOW=$(( ${up%.*} + VOFF )); }
-sleep() { command sleep 0.05; VOFF=$(( VOFF + ${1%%.*} )); }'
+sleep() { command sleep 0.05; VOFF=$(( VOFF + ${1%%.*} )); echo "$VOFF" > "$T/voff"; }
+wall_now() { WALL=$(( $(date +%s) + VOFF + $(cat "$T/woff" 2>/dev/null || echo 0) )); }'
 
 # Point a sourced wrapper at the scratch dir.
 WRAPPER_PATHS='STATE_DIR="$T/state"; PAIR_DIR="$T/pair"; RUN_DIR="$T/run"
 BIN_DIR="$STATE_DIR/bin"; CF_BIN="$BIN_DIR/cloudflared"; CF_SHA256="$FAKE_SHA"
 API_BASE_FILE="$T/conf/api-base"; DEVICE_ID_FILE="$STATE_DIR/device-id"
 KEY_FILE="$STATE_DIR/device.key"; CLAIMED_FLAG="$STATE_DIR/claimed"
-FETCHED_FLAG="$STATE_DIR/has-fetched"; CLAIM_PENDING_FILE="$STATE_DIR/claim-pending"'
+FETCHED_FLAG="$STATE_DIR/has-fetched"; CLAIM_PENDING_FILE="$STATE_DIR/claim-pending"
+CLAIM_EXPIRED_FILE="$STATE_DIR/claim-expired"; BOOT_ID_FILE="$T/boot_id"'
 
 # WRAPPER_EXTRA: shell code evaluated after sourcing (per-case overrides).
 start_wrapper() {
@@ -385,91 +391,209 @@ case_claim_503_keeps_code() {
   start_wrapper
   drop_code KEEP1234
   check "pairs on the retry without a new code" wait_for 30 eval 'cf_starts_at_least 1 && state_is running'
-  check "two claims, same code" eval '[ "$(reqs claim)" = 2 ] && [ "$(req_field claim 1 code)" = KEEP1234 ] && [ "$(req_field claim 2 code)" = KEEP1234 ]'
+  check "two claims, same code, same deviceId" eval '[ "$(reqs claim)" = 2 ] && [ "$(req_field claim 1 code)$(req_field claim 2 code)" = KEEP1234KEEP1234 ] && [ "$(req_field claim 1 deviceId)" = "$(req_field claim 2 deviceId)" ]'
   check "first 503, second 200" test "$(req_status claim 1)$(req_status claim 2)" = "503200"
   check "fresh challenge for the retry" test "$(req_field claim 1 challenge)" != "$(req_field claim 2 challenge)"
-  check "fresh register for the retry" test "$(reqs register)" = 2
-  check "the 503 was reconciled first (token 401 for the original id)" eval '[ "$(reqs token 401)" = 1 ] && [ "$(req_field token 1 deviceId)" = "$(req_field claim 1 deviceId)" ]'
+  check "one register: the retry keeps the deviceId" test "$(reqs register)" = 1
+  check "no token probe during reconciliation" test "$(reqs token 401)" = 0
   check "status said confirming, never error" eval 'traced "claiming|confirming pairing with server" && ! grep -q "^error|" "$T/status.trace"'
 }
 
-# -- Round 2: ambiguous claim outcome -----------------------------------------
-# claim.js burns the code and binds the key BEFORE provisioning; a
-# client timeout can hide a committed claim.
-case_ambiguous_claim_commit_then_timeout() {
+# -- Round 3: claim reconciliation by idempotent claim retry (C1/C2) -------
+# Times (virtual monotonic) of status writes, and has-fetched at each
+# API request.
+TIMED_TRACE='eval "origt_$(declare -f status_write)"; status_write() { mono_now; echo "$NOW|$1|${2:-}" >> "$T/status.timed"; origt_status_write "$@"; }'
+FETCH_TRACE='eval "origa_$(declare -f api_post)"; api_post() { echo "$1 $([ -f "$FETCHED_FLAG" ] && echo fetched || echo -)" >> "$T/api.trace"; origa_api_post "$@"; }'
+ev_time() { grep "\"ep\":\"$1\"" "$T/stub/requests.jsonl" | head -n1 | sed -n 's/.*"t":\([0-9]*\).*/\1/p'; }
+pending_field() { awk -v f="$1" '{print $f}' "$T/state/claim-pending" 2>/dev/null; }
+timed_first() { grep -F -- "|$1" "$T/status.timed" | head -n1 | cut -d'|' -f1; }
+virt() { cat "$T/voff" 2>/dev/null || echo 0; }
+virt_at_least() { [ "$(virt)" -ge "$1" ]; }
+mono_harness() { local up rest; read -r up rest < /proc/uptime; echo $(( ${up%.*} + $(virt) )); }
+
+case_inflight_commit_after_client_timeout() {
+  # The server commits 4 s after the claim ARRIVES; the client gives up
+  # at 2 s. A token probe at that moment would have said 401. The retry
+  # (same id + code) waits behind the in-flight claim, then gets the C1
+  # replay 200.
   WRAPPER_EXTRA="HTTP_MAX_TIME=2; $D1_TRACE"
-  ctl code '{"code":"SLOWOK12","name":"Den"}' > /dev/null
+  ctl code '{"code":"INFL1234","name":"Den"}' > /dev/null
+  ctl script '{"endpoint":"claim","responses":[{"real":true,"commitDelayMs":4000}]}' > /dev/null
+  start_wrapper
+  drop_code INFL1234
+  check "paired" wait_for 60 eval 'cf_starts_at_least 1 && state_is running'
+  local gone commit
+  gone="$(ev_time client-gone)"; commit="$(ev_time commit)"
+  check "client timed out BEFORE the server committed (gone=$gone commit=$commit)" eval '[ -n "$gone" ] && [ -n "$commit" ] && [ "$gone" -lt "$commit" ]'
+  check "one register; every claim used the same deviceId" eval '[ "$(reqs register)" = 1 ] && [ "$(grep "\"ep\":\"claim\"" "$T/stub/requests.jsonl" | grep -c "\"deviceId\":\"$(device_id)\"")" = "$(reqs claim)" ]'
+  check "the replay was answered 200 (C1)" eval '[ "$(reqs claim 200)" -ge 1 ]'
+  check "exactly one binding, ours" test "$(bound_ids)" = "$(device_id)"
+  check "pending record cleared, claimed durable" test ! -e "$T/state/claim-pending" -a -f "$T/state/claimed"
+}
+
+case_code_invalid_is_terminal_after_ambiguity() {
+  WRAPPER_EXTRA="$D1_TRACE"
+  ctl code '{"code":"TERM1234","name":"Den"}' > /dev/null
+  ctl script '{"endpoint":"claim","responses":[{"status":503,"body":{}},{"status":400,"body":{"error":"auth_failed"}},{"status":400,"body":{"error":"code_invalid"}}]}' > /dev/null
+  start_wrapper
+  drop_code TERM1234
+  check "auth_failed after ambiguity retried, code_invalid ended it" wait_for 30 eval 'state_is error && [ "$(reqs claim)" = 3 ]'
+  check "error names the HTTP status" test "$(status_get detail)" = "claim failed HTTP 400"
+  check "pending record dropped" test ! -e "$T/state/claim-pending"
+  command sleep 1
+  check "no further claims" test "$(reqs claim)" = 3
+  ctl code '{"code":"NEXT1234","name":"Den"}' > /dev/null
+  drop_code NEXT1234
+  check "a new code gets a new deviceId and pairs" wait_for 30 eval 'cf_starts_at_least 1 && [ "$(reqs register)" = 2 ]'
+}
+
+case_nested_or_duplicate_error_is_not_terminal() {
+  ctl code '{"code":"NEST1234","name":"Den"}' > /dev/null
+  ctl script '{"endpoint":"claim","responses":[{"status":503,"body":{}},{"status":400,"body":{"detail":{"error":"code_invalid"}}},{"status":400,"body":"{\"error\":\"code_invalid\",\"error\":\"code_invalid\"}"}]}' > /dev/null
+  start_wrapper
+  drop_code NEST1234
+  check "nested/duplicated code_invalid retried; pairs on the real claim" wait_for 40 eval 'cf_starts_at_least 1 && state_is running'
+  check "one register" test "$(reqs register)" = 1
+}
+
+case_pre_contract_server_then_same_code() {
+  # Today's server (no C1/C2): a committed claim whose reply was lost
+  # answers every retry with the uniform 400 -- after an unknown outcome
+  # that is not terminal, so the id is kept until the deadline. Once the
+  # server has C1, re-entering the SAME code reuses the id and resolves.
+  WRAPPER_EXTRA="HTTP_MAX_TIME=2; PAIR_CODE_TTL=60; $D1_TRACE"
+  ctl contract '{"claim":false}' > /dev/null
+  ctl code '{"code":"SAME1234","name":"Den"}' > /dev/null
   ctl script '{"endpoint":"claim","responses":[{"real":true,"delayMs":4000}]}' > /dev/null
   start_wrapper
-  drop_code SLOWOK12
-  check "paired via reconciliation" wait_for 40 eval 'cf_starts_at_least 1 && state_is running'
-  check "status went through confirming" traced "claiming|confirming pairing with server"
-  check "no second deviceId minted (one register)" test "$(reqs register)" = 1
-  check "one claim only (code not re-sent)" test "$(reqs claim)" = 1
-  check "kept the original id" test "$(device_id)" = "$(req_field claim 1 deviceId)"
-  check "server has exactly that one binding" test "$(bound_ids)" = "$(device_id)"
-  check "claim-pending cleared" test ! -e "$T/state/claim-pending"
+  drop_code SAME1234
+  check "gives up at the deadline with a pairable error that says so" \
+    wait_for 60 eval 'state_is error && [ "$(status_get detail)" = "pairing not confirmed -- enter the code again or a new one" ]'
+  check "never minted a second deviceId" test "$(reqs register)" = 1
+  check "retries got the uniform 400" eval '[ "$(reqs claim 400)" -ge 2 ]'
+  check "expired claim remembered" test -f "$T/state/claim-expired"
+  local id; id="$(device_id)"
+  ctl contract '{"claim":true}' > /dev/null
+  drop_code SAME1234
+  check "same code again -> same deviceId -> C1 replay 200 -> paired" wait_for 40 eval 'cf_starts_at_least 1 && state_is running'
+  check "still one register; same id" test "$(reqs register)" = 1 -a "$(device_id)" = "$id"
 }
 
-case_ambiguous_claim_bound_unprovisioned() {
-  # Contract: token 503 with "bound":true = committed claim, tunnel not
-  # provisioned yet -> paired; the token loop waits for provisioning.
-  WRAPPER_EXTRA="HTTP_MAX_TIME=2"
-  ctl code '{"code":"PROV1234","name":"Den"}' > /dev/null
-  ctl script '{"endpoint":"claim","responses":[{"real":true,"delayMs":4000,"provision":false}]}' > /dev/null
+case_restart_near_deadline() {
+  WRAPPER_EXTRA="PAIR_CODE_TTL=100; $TIMED_TRACE"
+  ctl code '{"code":"NEAR1234","name":"Den"}' > /dev/null
+  ctl script '{"endpoint":"claim","responses":['"$(printf '{"status":503,"body":{}},%.0s' {1..30})"'{"status":503,"body":{}}]}' > /dev/null
   start_wrapper
-  drop_code PROV1234
-  check "bound:true 503 accepted as paired" wait_for 40 test -f "$T/state/claimed"
-  check "waiting for the tunnel" wait_for 10 state_is waiting-tunnel
-  ctl set "{\"deviceId\":\"$(device_id)\",\"token\":\"tok-late\"}" > /dev/null
-  check "runs once provisioned" wait_for 40 eval 'cf_starts_at_least 1 && [ "$(cf_last_token)" = tok-late ]'
-  check "one register, one claim" test "$(reqs register)$(reqs claim)" = 11
-}
-
-case_ambiguous_claim_pre_contract_server() {
-  # Today's server: the 503 has no "bound" field -> unknown; keep
-  # reconciling the SAME id, never mint a new one.
-  WRAPPER_EXTRA="HTTP_MAX_TIME=2"
-  ctl contract '{"bound":false}' > /dev/null
-  ctl code '{"code":"OLDS1234","name":"Den"}' > /dev/null
-  ctl script '{"endpoint":"claim","responses":[{"real":true,"delayMs":4000,"provision":false}]}' > /dev/null
+  drop_code NEAR1234
+  check "retrying for 60+ virtual seconds" wait_for 40 eval 'virt_at_least 60 && [ -f "$T/state/claim-pending" ]'
+  local dl_before t0
+  dl_before="$(pending_field 5)"
+  t0="$(timed_first "claiming|code received")"
+  stop_wrapper
+  rm -f "$T/run/status.json"
   start_wrapper
-  drop_code OLDS1234
-  check "several unknown reconciliations" wait_for 40 eval '[ "$(reqs token 503)" -ge 3 ]'
-  check "still one register (no new id)" test "$(reqs register)" = 1
-  check "not paired yet, still confirming" eval '[ ! -e "$T/state/claimed" ] && state_is claiming'
-  ctl set "{\"deviceId\":\"$(device_id)\",\"token\":\"tok-late\"}" > /dev/null
-  check "pairs once the token fetch returns 200" wait_for 60 eval 'cf_starts_at_least 1 && state_is running'
-  check "still one register" test "$(reqs register)" = 1
+  check "resumed, deadline unchanged by the restart" wait_for 10 eval '[ "$(pending_field 5)" = "$dl_before" ] && log_has "Resuming the pending claim"'
+  check "gives up at the ORIGINAL deadline" wait_for 40 eval 'state_is error && [ "$(status_get detail)" = "pairing not confirmed -- enter the code again or a new one" ]'
+  local t_err; t_err="$(timed_first "error|pairing not confirmed")"
+  check "error ~100 s after the code, not after the restart (got $(( t_err - t0 )))" in_range "$(( t_err - t0 ))" 100 111
+  check "after restart: starting -> claiming, nothing pairable first" \
+    eval '[ "$(grep -A1 "|starting|" "$T/status.timed" | tail -n1 | cut -d"|" -f2)" = claiming ]'
+  check "one register" test "$(reqs register)" = 1
 }
 
-case_ambiguous_claim_survives_restart() {
-  WRAPPER_EXTRA="HTTP_MAX_TIME=2"
-  ctl contract '{"bound":false}' > /dev/null
+case_reboot_uses_wall_clock() {
+  WRAPPER_EXTRA="PAIR_CODE_TTL=300"
   ctl code '{"code":"BOOT1234","name":"Den"}' > /dev/null
-  ctl script '{"endpoint":"claim","responses":[{"real":true,"delayMs":4000,"provision":false}]}' > /dev/null
+  ctl script '{"endpoint":"claim","responses":['"$(printf '{"status":503,"body":{}},%.0s' {1..40})"'{"status":503,"body":{}}]}' > /dev/null
   start_wrapper
   drop_code BOOT1234
-  check "claim outcome unknown" wait_for 40 log_has "Claim outcome unknown"
+  check "pending" wait_for 30 eval 'virt_at_least 40 && [ -f "$T/state/claim-pending" ]'
   stop_wrapper
-  check "claim-pending persisted" test -f "$T/state/claim-pending"
-  ctl set "{\"deviceId\":\"$(device_id)\",\"token\":\"tok-boot\"}" > /dev/null
+  local wdl dl_new expect
+  wdl="$(pending_field 6)"
+  # Reboot: new boot id, wall clock advanced 100 s while down.
+  echo boot-2 > "$T/boot_id"; echo 100 > "$T/woff"
   start_wrapper
-  check "reconciled at boot, paired with the same id" wait_for 40 eval 'cf_starts_at_least 1 && state_is running'
-  check "no second register after restart" test "$(reqs register)" = 1
-  check "boot reconciliation logged" log_has "has an unknown outcome -- reconciling first"
+  check "record rebased onto the new boot" wait_for 10 eval '[ "$(pending_field 4)" = boot-2 ]'
+  dl_new="$(pending_field 5)"
+  expect=$(( $(mono_harness) + wdl - ( $(date +%s) + $(virt) + 100 ) ))
+  check "remaining time taken from the wall clock (dl=$dl_new expect~$expect)" in_range "$dl_new" $(( expect - 4 )) $(( expect + 4 ))
+  stop_wrapper
+  # Reboot with the clock an hour BEHIND (no RTC): clamp to the TTL.
+  echo boot-3 > "$T/boot_id"; echo -3600 > "$T/woff"
+  start_wrapper
+  check "rebased again" wait_for 10 eval '[ "$(pending_field 4)" = boot-3 ]'
+  dl_new="$(pending_field 5)"
+  expect=$(( $(mono_harness) + 300 ))
+  check "a backward wall clock is clamped to PAIR_CODE_TTL (dl=$dl_new expect~$expect)" in_range "$dl_new" $(( expect - 4 )) $(( expect + 4 ))
 }
 
-case_ambiguous_claim_gives_up_after_ttl() {
-  WRAPPER_EXTRA="HTTP_MAX_TIME=2; PAIR_CODE_TTL=100"
-  ctl contract '{"bound":false}' > /dev/null
-  ctl code '{"code":"STUK1234","name":"Den"}' > /dev/null
-  ctl script '{"endpoint":"claim","responses":[{"real":true,"delayMs":4000,"provision":false}]}' > /dev/null
+case_startup_pending_before_pairable_status() {
+  WRAPPER_EXTRA="$TIMED_TRACE"
+  local pub id
+  pub="$(openssl pkey -in "$T/state/device.key" -pubout -outform DER | tail -c 32 | basenc --base64url | tr -d '=')"
+  id="$(curl -s -X POST "$BASE/api/devices/register" -H 'Content-Type: application/json' -d "{\"publicKey\":\"$pub\"}" | sed -n 's/.*"deviceId":"\([^"]*\)".*/\1/p')"
+  ctl code '{"code":"BOOTPEND","name":"Den"}' > /dev/null
+  echo "$id" > "$T/state/device-id"
+  printf 'v1 %s BOOTPEND boot-1 %s %s 1\n' "$id" $(( $(mono_harness) + 300 )) $(( $(date +%s) + 300 )) > "$T/state/claim-pending"
+  printf '{"state":"idle","detail":"stale from last run","deviceId":"","name":""}\n' > "$T/run/status.json"
   start_wrapper
-  drop_code STUK1234
-  check "gives up with a pairable error" wait_for 60 eval 'state_is error && [ "$(status_get detail)" = "pairing outcome unknown -- enter a new pairing code" ]'
-  check "claim-pending cleared" test ! -e "$T/state/claim-pending"
-  check "never minted a second id while pending" test "$(reqs register)" = 1
+  check "resumed and paired" wait_for 30 eval 'cf_starts_at_least 1 && state_is running'
+  check "first status written: starting" test "$(head -n1 "$T/status.timed" | cut -d'|' -f2)" = starting
+  check "no idle/error was ever published" eval '! cut -d"|" -f2 "$T/status.timed" | grep -qx -e idle -e error'
+  check "claimed with the recorded id; no register beyond the harness's own" test "$(device_id)" = "$id" -a "$(reqs register)" = 1
+}
+
+case_reconcile_200_then_delete() {
+  WRAPPER_EXTRA="HTTP_MAX_TIME=2; $D1_TRACE; $FETCH_TRACE"
+  ctl code '{"code":"DELE1234","name":"Den"}' > /dev/null
+  ctl script '{"endpoint":"claim","responses":[{"real":true,"delayMs":4000}]}' > /dev/null
+  start_wrapper
+  drop_code DELE1234
+  check "paired via the claim replay" wait_for 60 eval 'cf_starts_at_least 1 && state_is running'
+  check "has-fetched durable before the request after the first token 200" \
+    wait_for 30 eval '[ "$(grep -A1 "^/api/devices/token " "$T/api.trace" | sed -n 2p | cut -d" " -f2)" = fetched ]'
+  ctl revoke "{\"deviceId\":\"$(device_id)\"}" > /dev/null
+  check "deletion goes through revoke confirmation to idle (not the pre-first-fetch loop)" \
+    wait_for 40 eval 'traced "revoked|verifying with server" && state_is idle && identity_cleared'
+}
+
+case_bound_wait_then_resolves() {
+  WRAPPER_EXTRA="$D1_TRACE"
+  ctl code '{"code":"WAIT1234","name":"Den"}' > /dev/null
+  ctl script '{"endpoint":"claim","responses":[{"real":true,"provision":false}]}' > /dev/null
+  start_wrapper
+  drop_code WAIT1234
+  check "claimed; waiting for the tunnel" wait_for 30 eval '[ -f "$T/state/claimed" ] && traced "waiting-tunnel|tunnel not provisioned"'
+  check "several bound 503s" wait_for 30 eval '[ "$(reqs token 503)" -ge 3 ]'
+  check "a bound 503 never sets has-fetched" test ! -e "$T/state/has-fetched"
+  ctl reprovision "{\"deviceId\":\"$(device_id)\",\"afterFetches\":2}" > /dev/null
+  check "re-provisioned (C3) -> running with the new token" wait_for 40 eval 'cf_starts_at_least 1 && [ "$(cf_last_token)" = "tok-$(device_id)-reprov" ]'
+  check "identity kept throughout; has-fetched now set" \
+    eval '[ -f "$T/state/claimed" ] && [ -f "$T/state/has-fetched" ] && ! sed -n "/^waiting-tunnel|/,\$p" "$T/status.trace" | grep -q -e "^idle|" -e "^revoked|"'
+}
+
+case_json_top_unit() {
+  local b want got
+  while IFS='	' read -r b want; do
+    got="$(source "$WRAPPER"; printf '%s' "$b" | json_top bound)"
+    check "json_top bound <$b> = <$want>" test "$got" = "$want"
+  done <<'EOF'
+{"error":"Tunnel not provisioned","bound":true}	true
+{ "bound" : true }	true
+{"bound":true,"x":1}	true
+{"bound":false}	false
+{"bound":"true"}	"true"
+{"x":{"bound":true}}	
+{"bound":true,"bound":true}	
+{"error":"\"bound\":true"}	
+{"a":"x\\","bound":true}	true
+[{"bound":true}]	
+{"bound":true}x	
+{"bound":true	
+EOF
+  got="$(source "$WRAPPER"; printf '%s' '{"error":"code_invalid"}' | json_top error)"
+  check 'json_top error = "code_invalid"' test "$got" = '"code_invalid"'
 }
 
 # -- Round 2: clock, argv, epoch, TERM ----------------------------------------
@@ -584,6 +708,8 @@ case_claim_not_evaluated_variants_keep_code() {
   drop_code KEEP5678
   check "register 503, challenge 429, claim 429, claim 502 all keep the code" wait_for 60 eval 'cf_starts_at_least 1 && state_is running'
   check "three claims sent, all with the same code" eval '[ "$(reqs claim)" = 3 ] && [ "$(req_field claim 3 code)" = KEEP5678 ]'
+  check "two registers (the first failed), then one deviceId for all claims" \
+    eval '[ "$(reqs register)" = 2 ] && [ "$(req_field claim 1 deviceId)" = "$(req_field claim 3 deviceId)" ]'
 }
 
 case_claim_400_discards_code() {
@@ -603,7 +729,7 @@ case_claim_kept_code_expires() {
   ctl script '{"endpoint":"claim","responses":[{"status":503,"body":{}},{"status":503,"body":{}},{"status":503,"body":{}},{"status":503,"body":{}},{"status":503,"body":{}},{"status":503,"body":{}},{"status":503,"body":{}},{"status":503,"body":{}}]}' > /dev/null
   start_wrapper
   drop_code SLOW1234
-  check "gives up with error after the code TTL" wait_for 60 eval 'state_is error'
+  check "gives up with error after the code TTL" wait_for 60 eval 'state_is error && [ "$(status_get detail)" = "pairing not confirmed -- enter the code again or a new one" ]'
   local n; n="$(reqs claim)"
   command sleep 1.5
   check "no further attempts after giving up ($n claims)" test "$(reqs claim)" = "$n" -a "$n" -ge 3 -a "$n" -lt 8
@@ -694,7 +820,13 @@ case_ra_defaults() {
   local v
   v="$(source "$WRAPPER"; echo "$RECHECK_INTERVAL $RECHECK_RETRY $HTTP_CONNECT_TIMEOUT $HTTP_MAX_TIME $CF_GRACE_PERIOD $CF_STOP_TIMEOUT")"
   check "defaults: interval 840, retry 60, curl 10/20, grace 5s, stop 10" test "$v" = "840 60 10 20 5s 10"
-  check "api_post passes both curl timeouts" grep -q -- '--connect-timeout "$HTTP_CONNECT_TIMEOUT" --max-time "$HTTP_MAX_TIME"' "$WRAPPER"
+  local args
+  args="$(source "$WRAPPER"; curl() { printf '%s ' "$@"; }; API_BASE=x; api_post /p '{}'; printf '%s' "$HTTP_BODY")"
+  check "api_post passes --connect-timeout 10 --max-time 20" eval '[[ "$args" == *"--connect-timeout 10 --max-time 20 "* ]]'
+  args="$(source "$WRAPPER"; curl() { printf '%s ' "$@"; }; API_BASE=x; mono_now; HTTP_DEADLINE=$(( NOW + 5 )); api_post /p '{}'; printf '%s' "$HTTP_BODY")"
+  check "--max-time is capped to the pending deadline" eval '[[ "$args" == *"--max-time 5 "* || "$args" == *"--max-time 4 "* ]]'
+  args="$(source "$WRAPPER"; curl() { echo CALLED; }; API_BASE=x; mono_now; HTTP_DEADLINE=$NOW; api_post /p '{}'; printf '%s|%s' "$HTTP_CODE" "$HTTP_BODY")"
+  check "no call at all once the deadline has passed" test "$args" = "000|"
 }
 
 case_ra_epoch_change_restarts() {
@@ -931,11 +1063,16 @@ ALL_CASES=(
   claim_not_evaluated_variants_keep_code
   claim_400_discards_code
   claim_kept_code_expires
-  ambiguous_claim_commit_then_timeout
-  ambiguous_claim_bound_unprovisioned
-  ambiguous_claim_pre_contract_server
-  ambiguous_claim_survives_restart
-  ambiguous_claim_gives_up_after_ttl
+  inflight_commit_after_client_timeout
+  code_invalid_is_terminal_after_ambiguity
+  nested_or_duplicate_error_is_not_terminal
+  pre_contract_server_then_same_code
+  restart_near_deadline
+  reboot_uses_wall_clock
+  startup_pending_before_pairable_status
+  reconcile_200_then_delete
+  bound_wait_then_resolves
+  json_top_unit
   backward_clock_step_ignored
   argv_has_no_secrets
   confirm_200_without_epoch_keeps_baseline

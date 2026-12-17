@@ -41,9 +41,18 @@ DEVICE_ID_FILE="$STATE_DIR/device-id"
 KEY_FILE="$STATE_DIR/device.key"
 CLAIMED_FLAG="$STATE_DIR/claimed"
 FETCHED_FLAG="$STATE_DIR/has-fetched"
-# T72: present while a claim's outcome is unknown (sent, then timeout/
-# 5xx, or a restart mid-claim). Reconciled before any new deviceId.
+# T72: the claim in progress for the current code: deviceId, code,
+# absolute deadline (boot id + uptime, plus a wall-clock fallback for a
+# reboot) and whether an attempt's outcome was ever unknown. It exists
+# from the code's registration until a TERMINAL claim result; while it
+# exists the deviceId is never abandoned (claims are retried for the
+# same id + code; idempotent server-side, contract C1).
 CLAIM_PENDING_FILE="$STATE_DIR/claim-pending"
+# After a pending claim hit its deadline without a terminal result:
+# deviceId + code. Re-entering THAT code reuses the deviceId, so a claim
+# that did commit still resolves (C1).
+CLAIM_EXPIRED_FILE="$STATE_DIR/claim-expired"
+BOOT_ID_FILE="/proc/sys/kernel/random/boot_id"
 # T72 R-a: recheck every 14 min so "remote sessions end within 15
 # minutes" holds including HTTP + stop time; an inconclusive recheck
 # retries after RECHECK_RETRY instead of a full interval.
@@ -61,8 +70,9 @@ CF_STOP_TIMEOUT=10
 # 401 blip must not wipe identities); inconclusive re-checks retry at
 # the same pace.
 REVOKE_CONFIRM_DELAY=60
-# Pairing codes live 15 min server-side: a code kept for retry (the
-# server never evaluated it) is dropped after this long.
+# Pairing codes live 15 min server-side: a claim is retried at most this
+# long after its code arrived, then the device returns to a pairable
+# error.
 PAIR_CODE_TTL=900
 PUBLIC_KEY=""
 # Set by acquire_token/supervise for main(): "claim" after a confirmed
@@ -82,10 +92,19 @@ CF_PID=""
 CONN_EPOCH=""
 NEW_EPOCH=""
 TOKEN_RESULT=""
-# 1 when a token 503 carries "bound":true (authenticated: key bound,
-# tunnel not provisioned) -- proof of a committed claim.
+# 1 when a token 503 carries a top-level "bound": true (authenticated:
+# key bound, tunnel not provisioned yet -- contract C3).
 TOKEN_BOUND=""
-RECONCILE=""
+# Pending claim (see CLAIM_PENDING_FILE); PENDING_ID empty = none.
+PENDING_ID=""
+PENDING_CODE=""
+PENDING_DEADLINE=0
+PENDING_AMBIG=0
+CLAIM_OUTCOME=""
+# Absolute monotonic deadline that caps every API call (0 = none).
+HTTP_DEADLINE=0
+WALL=0
+BOOT=""
 # TERM during a launch is deferred until CF_PID is captured.
 LAUNCHING=0
 STOP_REQUESTED=0
@@ -207,14 +226,91 @@ json_int_field() {
   tr -d ' \n\r\t' | LC_ALL=C sed -n "s/.*\"$1\":\([0-9]\{1,\}\)[,}].*/\1/p"
 }
 
+# T72: raw value of a UNIQUE top-level key of a JSON object on stdin
+# (strings keep their quotes; nested values are returned whole). Prints
+# nothing if the body isn't a single object, the key is absent, or it
+# occurs more than once at top level. Used where a field's meaning is
+# security-relevant ("bound", "error"), so a nested or duplicated key,
+# or a key inside a string value, can never count.
+json_top() {
+  LC_ALL=C awk -v want="$1" '
+    BEGIN { RS = "\001" }
+    {
+      s = $0; n = length(s); depth = 0; instr = 0; esc = 0
+      expect = "key"; key = ""; vstart = 0; count = 0; val = ""; closed = 0; started = 0
+      for (i = 1; i <= n; i++) {
+        c = substr(s, i, 1)
+        if (instr) {
+          if (esc) esc = 0
+          else if (c == "\\") esc = 1
+          else if (c == "\"") {
+            instr = 0
+            if (depth == 1 && expect == "key") key = substr(s, sstart + 1, i - sstart - 1)
+          }
+          continue
+        }
+        if (!started) {
+          if (c ~ /[ \t\r\n]/) continue
+          if (c != "{") exit
+          started = 1; depth = 1; continue
+        }
+        if (closed) { if (c !~ /[ \t\r\n]/) exit; continue }
+        if (c == "\"") {
+          instr = 1; sstart = i
+          if (depth == 1 && expect == "val" && key == want && !vstart) vstart = i
+          continue
+        }
+        if (c == "{" || c == "[") {
+          if (depth == 1 && expect == "val" && key == want && !vstart) vstart = i
+          depth++; continue
+        }
+        if (c == "}" || c == "]") {
+          depth--
+          if (depth == 0) {
+            if (expect == "val" && key == want && vstart) { count++; val = substr(s, vstart, i - vstart) }
+            closed = 1
+          }
+          continue
+        }
+        if (depth == 1) {
+          if (c == ":") { expect = "val"; vstart = 0; continue }
+          if (c == ",") {
+            if (key == want && vstart) { count++; val = substr(s, vstart, i - vstart) }
+            expect = "key"; key = ""; vstart = 0; continue
+          }
+          if (expect == "val" && key == want && !vstart && c !~ /[ \t\r\n]/) vstart = i
+        }
+      }
+      if (closed && count == 1) { sub(/[ \t\r\n]+$/, "", val); printf "%s", val }
+    }'
+}
+
+# T72: durable flag/record write (survives power loss before the next
+# request): create, then fsync the file and its directory.
+durable_touch() {
+  : > "$1"
+  sync "$1" "$(dirname "$1")" 2>/dev/null || sync
+}
+
+# Wall-clock seconds into WALL; boot id into BOOT ("" if unknown).
+wall_now() { WALL="$(date +%s)"; }
+boot_id() { BOOT=""; read -r BOOT < "$BOOT_ID_FILE" 2>/dev/null || BOOT=""; }
+
 # Direct-call POST helper (NOT via $() -- subshell strands globals).
 # Sets HTTP_CODE + HTTP_BODY; 000 = network failure or timeout.
 # T72: the body (pairing code, challenge, signature) goes through stdin,
 # never argv -- /proc/<pid>/cmdline is world-readable. printf is a
 # builtin, so the body never appears in any process's argv.
+# HTTP_DEADLINE (absolute monotonic, 0 = none) caps --max-time, so a
+# call never runs past the pending claim's deadline.
 api_post() {
-  local resp
-  resp="$(printf '%s' "$2" | curl -sS --connect-timeout "$HTTP_CONNECT_TIMEOUT" --max-time "$HTTP_MAX_TIME" \
+  local resp max="$HTTP_MAX_TIME"
+  if [ "$HTTP_DEADLINE" -gt 0 ]; then
+    mono_now
+    if [ $(( HTTP_DEADLINE - NOW )) -lt "$max" ]; then max=$(( HTTP_DEADLINE - NOW )); fi
+    if [ "$max" -lt 1 ]; then HTTP_CODE=000; HTTP_BODY=""; return 0; fi
+  fi
+  resp="$(printf '%s' "$2" | curl -sS --connect-timeout "$HTTP_CONNECT_TIMEOUT" --max-time "$max" \
     -w $'\n%{http_code}' -X POST "$API_BASE$1" \
     -H 'Content-Type: application/json' --data-binary @-)" \
     || { HTTP_CODE=000; HTTP_BODY=""; return 0; }
@@ -253,6 +349,8 @@ ensure_cloudflared() {
     log "cloudflared present but FAILS pin verification -- replacing"
     rm -f "$CF_BIN"
   fi
+  # Partial files from downloads killed mid-transfer (TERM, power loss).
+  rm -f "$BIN_DIR"/.cf-download.*
   log "Downloading cloudflared ${CF_VERSION} (${CF_ASSET})..."
   local tmp="$BIN_DIR/.cf-download.$$"
   if ! curl -fsSL --connect-timeout "$HTTP_CONNECT_TIMEOUT" --max-time 600 "$CF_URL" -o "$tmp"; then
@@ -281,7 +379,7 @@ load_api_base() {
 # part-way always leaves "unclaimed" (which re-registers anyway). Local
 # state only: never called on an ambiguous server signal.
 clear_identity() {
-  rm -f "$CLAIMED_FLAG" "$FETCHED_FLAG" "$CLAIM_PENDING_FILE" "$DEVICE_ID_FILE"
+  rm -f "$CLAIMED_FLAG" "$FETCHED_FLAG" "$CLAIM_PENDING_FILE" "$CLAIM_EXPIRED_FILE" "$DEVICE_ID_FILE"
   DEVICE_ID=""
   DEVICE_NAME=""
   TUNNEL_TOKEN=""
@@ -321,133 +419,225 @@ public_key_b64url() {
 # -- 3. Claim gate (pre-pair idle; no token polling) --------------
 # Unclaimed devices get uniform 401 from token (anti-enumeration, by
 # design) -- so we NEVER poll token pre-claim. Idle on the code file
-# volumio drops (local stat only, zero network). Claim failures back
-# off (doubling, 60s cap) so a code-spamming volumio can't make this
+# volumio drops (local stat only, zero network). Retries back off
+# (doubling, 60s cap) so a code-spamming volumio can't make this
 # wrapper hammer the API.
 #
-# T72 D-1: each attempt re-registers the SAME install-time public key
+# T72 D-1: a NEW code re-registers the SAME install-time public key
 # (register is mint-only, T60: the server mints a fresh deviceId; the
-# key is the identity) and claims with that id. A staged key the sweep
-# aged out (7 days) can no longer strand a device. Failed attempts leave
-# staged rows the sweep removes.
+# key is the identity). A staged key the sweep aged out (7 days) can no
+# longer strand a device. Abandoned staged rows age out via the sweep.
 #
-# Sets CLAIM_STAGE (register|challenge|claim) + HTTP_CODE of the last
-# call made. claim-pending is written BEFORE the claim request leaves:
-# from then on the outcome may be committed server-side (claim.js burns
-# the code and binds the key before provisioning the tunnel), so this
-# deviceId must never be abandoned without reconciling it.
-claim_attempt() {
-  local code="$1" id
+# T72 claim reconciliation (server contract C1/C2): claim.js commits
+# (burns the code, binds the key) before it provisions the tunnel, so a
+# timeout or 5xx can hide a committed claim. The claim is therefore
+# RETRIED for the same deviceId + code, with a fresh challenge, until a
+# terminal result: 200 (paired -- the server answers a replay of a claim
+# this device already won with the same 200, C1) or 400 "code_invalid"
+# (C2). Only a terminal result releases the deviceId. 429/503/network
+# just retry, inside the pending claim's deadline.
+
+# -- pending-claim record (CLAIM_PENDING_FILE) -----------------------
+# One line: v1 <deviceId> <code> <bootId> <deadlineUptime> <deadlineWall>
+# <ambiguous>. Written atomically and fsynced.
+pending_save() {
+  local tmp="$CLAIM_PENDING_FILE.tmp.$$"
+  mono_now; wall_now; boot_id
+  printf 'v1 %s %s %s %s %s %s\n' "$PENDING_ID" "$PENDING_CODE" "${BOOT:--}" \
+    "$PENDING_DEADLINE" "$(( WALL + PENDING_DEADLINE - NOW ))" "$PENDING_AMBIG" > "$tmp"
+  mv -f "$tmp" "$CLAIM_PENDING_FILE"
+  sync "$CLAIM_PENDING_FILE" "$STATE_DIR" 2>/dev/null || sync
+}
+
+pending_clear() {
+  PENDING_ID=""; PENDING_CODE=""; PENDING_DEADLINE=0; PENDING_AMBIG=0
+  rm -f "$CLAIM_PENDING_FILE"
+}
+
+# Load the record left by an earlier run. Same boot: the uptime
+# deadline stands (a restart never extends it). Different or unknown
+# boot: uptime restarted, so the remaining time comes from the wall
+# clock, clamped to [0, PAIR_CODE_TTL] (a Pi without an RTC can boot
+# with an old clock), and the record is rebased onto this boot. An
+# earlier run may have died mid-claim, so the outcome counts as unknown.
+pending_load() {
+  local v id code boot dl wdl amb rest remaining
+  pending_clear_vars
+  [ -f "$CLAIM_PENDING_FILE" ] || return 1
+  read -r v id code boot dl wdl amb rest < "$CLAIM_PENDING_FILE" || true
+  if [ "${v:-}" != v1 ] || ! [[ "${id:-}" =~ $UUID_RE ]] || ! [[ "${code:-}" =~ ^[A-Z0-9]{1,32}$ ]] ||
+     ! [[ "${dl:-}" =~ ^[0-9]+$ ]] || ! [[ "${wdl:-}" =~ ^[0-9]+$ ]]; then
+    log "Unreadable claim-pending record -- discarding it"
+    rm -f "$CLAIM_PENDING_FILE"
+    return 1
+  fi
+  mono_now; boot_id
+  PENDING_ID="$id"; PENDING_CODE="$code"; PENDING_AMBIG=1
+  if [ -n "$BOOT" ] && [ "$boot" = "$BOOT" ]; then
+    PENDING_DEADLINE="$dl"
+  else
+    wall_now
+    remaining=$(( wdl - WALL ))
+    if [ "$remaining" -lt 0 ]; then remaining=0; fi
+    if [ "$remaining" -gt "$PAIR_CODE_TTL" ]; then remaining="$PAIR_CODE_TTL"; fi
+    PENDING_DEADLINE=$(( NOW + remaining ))
+  fi
+  pending_save
+  return 0
+}
+
+pending_clear_vars() {
+  PENDING_ID=""; PENDING_CODE=""; PENDING_DEADLINE=0; PENDING_AMBIG=0
+}
+
+# Expired claim: remember id + code so re-entering the same code reuses
+# the id (a claim that committed after all then resolves via C1).
+pending_expire() {
+  printf '%s %s\n' "$PENDING_ID" "$PENDING_CODE" > "$CLAIM_EXPIRED_FILE"
+  pending_clear
+}
+
+# Start a pending claim for a newly received code. The same code as an
+# expired claim reuses that deviceId; otherwise a fresh register.
+# Sets CLAIM_STAGE=register + HTTP_CODE on a failed register.
+pending_begin() {
+  local code="$1" code_at="$2" eid ecode id
+  if [ -f "$CLAIM_EXPIRED_FILE" ]; then
+    read -r eid ecode < "$CLAIM_EXPIRED_FILE" || true
+    rm -f "$CLAIM_EXPIRED_FILE"
+    if [ "${ecode:-}" = "$code" ] && [[ "${eid:-}" =~ $UUID_RE ]]; then
+      log "Same code as an unconfirmed claim -- retrying it for $eid"
+      PENDING_ID="$eid"; PENDING_CODE="$code"; PENDING_AMBIG=1
+      PENDING_DEADLINE=$(( code_at + PAIR_CODE_TTL ))
+      DEVICE_ID="$eid"
+      printf '%s\n' "$DEVICE_ID" > "$DEVICE_ID_FILE"
+      pending_save
+      return 0
+    fi
+  fi
   CLAIM_STAGE=register
   api_post /api/devices/register "{\"publicKey\":\"$(public_key_b64url)\"}"
-  [ "$HTTP_CODE" = "200" ] || return 0
+  [ "$HTTP_CODE" = "200" ] || return 1
   id="$(printf '%s' "$HTTP_BODY" | json_field deviceId)"
   if ! [[ "$id" =~ $UUID_RE ]]; then
     log "register returned no usable deviceId"
     HTTP_CODE=000
-    return 0
+    return 1
   fi
   DEVICE_ID="$id"
   printf '%s\n' "$DEVICE_ID" > "$DEVICE_ID_FILE"
   chmod 0644 "$DEVICE_ID_FILE"
-  log "Registered for this claim attempt: $DEVICE_ID"
-  CLAIM_STAGE=challenge
-  get_signed_challenge || return 0
-  CLAIM_STAGE=claim
-  : > "$CLAIM_PENDING_FILE"
-  api_post /api/devices/claim \
-    "{\"code\":\"$code\",\"deviceId\":\"$DEVICE_ID\",\"challenge\":\"$CHALLENGE\",\"signature\":\"$SIGNATURE\"}"
+  log "Registered for this code: $DEVICE_ID"
+  PENDING_ID="$id"; PENDING_CODE="$code"; PENDING_AMBIG=0
+  PENDING_DEADLINE=$(( code_at + PAIR_CODE_TTL ))
+  pending_save
+  return 0
 }
 
-# Classify a finished claim_attempt into CLAIM_OUTCOME:
-#   paired     claim 200
-#   ambiguous  claim sent, then network/timeout or 5xx: it may have
-#              committed -> reconcile this deviceId before anything else
-#   retry      the server never evaluated the code (register/challenge
-#              failed, or a claim 429 from the limiter/WAF): keep the code
-#   rejected   claim 4xx (the uniform 400): the code is consumed
-claim_outcome() {
-  if [ "$CLAIM_STAGE" != "claim" ]; then
+# One claim attempt for the pending (deviceId, code), fresh challenge.
+# Classifies into CLAIM_OUTCOME:
+#   paired    200
+#   rejected  terminal: 400 "code_invalid" (C2); or, before any attempt's
+#             outcome was ever unknown, any 4xx other than 429 (that
+#             request did not commit and no earlier one can have)
+#   retry     everything else -- 429/503/5xx/network, a failed challenge,
+#             or a non-terminal 400 once an outcome was unknown (pre-C1
+#             servers answer a replay of a committed claim with 400)
+# A network failure or 5xx after the claim was sent marks the claim
+# ambiguous (persisted).
+claim_attempt() {
+  DEVICE_ID="$PENDING_ID"
+  CLAIM_STAGE=challenge
+  if ! get_signed_challenge; then
     CLAIM_OUTCOME=retry
     return 0
   fi
+  CLAIM_STAGE=claim
+  api_post /api/devices/claim \
+    "{\"code\":\"$PENDING_CODE\",\"deviceId\":\"$PENDING_ID\",\"challenge\":\"$CHALLENGE\",\"signature\":\"$SIGNATURE\"}"
   case "$HTTP_CODE" in
-    200)     CLAIM_OUTCOME=paired ;;
-    000|5??) CLAIM_OUTCOME=ambiguous ;;
-    429)     CLAIM_OUTCOME=retry ;;
-    *)       CLAIM_OUTCOME=rejected ;;
-  esac
-}
-
-# T72: learn whether the pending claim for DEVICE_ID committed, with an
-# authenticated token fetch for THAT id (fresh challenge, bound key).
-# Sets RECONCILE:
-#   claimed    token 200, or 503 carrying "bound":true (key bound,
-#              tunnel not provisioned yet -- server contract, see T69)
-#   unclaimed  token 401: no binding for this deviceId + key
-#   unknown    anything else (limiter 503 without "bound", 429, 5xx,
-#              network): ask again later; never mint a new id meanwhile
-reconcile_claim() {
-  fetch_token
-  case "$TOKEN_RESULT" in
-    ok) RECONCILE=claimed ;;
-    unauth) RECONCILE=unclaimed ;;
-    retry)
-      if [ "$TOKEN_BOUND" = 1 ]; then RECONCILE=claimed; else RECONCILE=unknown; fi ;;
-    *) RECONCILE=unknown ;;
+    200) CLAIM_OUTCOME=paired ;;
+    429) CLAIM_OUTCOME=retry ;;
+    000|5??)
+      CLAIM_OUTCOME=retry
+      if [ "$PENDING_AMBIG" != 1 ]; then
+        PENDING_AMBIG=1
+        pending_save
+      fi
+      ;;
+    4??)
+      if [ "$(printf '%s' "$HTTP_BODY" | json_top error)" = '"code_invalid"' ] || [ "$PENDING_AMBIG" != 1 ]; then
+        CLAIM_OUTCOME=rejected
+      else
+        CLAIM_OUTCOME=retry
+      fi
+      ;;
+    *) CLAIM_OUTCOME=retry ;;
   esac
 }
 
 claim_succeeded() {
-  touch "$CLAIMED_FLAG"
-  rm -f "$CLAIM_PENDING_FILE"
+  durable_touch "$CLAIMED_FLAG"
+  pending_clear
+  rm -f "$CLAIM_EXPIRED_FILE"
+}
+
+# Sleep up to $1 s, but never past the pending deadline.
+sleep_capped() {
+  local s="$1"
+  mono_now
+  if [ "$PENDING_DEADLINE" -gt 0 ] && [ $(( PENDING_DEADLINE - NOW )) -lt "$s" ]; then
+    s=$(( PENDING_DEADLINE - NOW ))
+  fi
+  if [ "$s" -gt 0 ]; then sleep "$s"; fi
 }
 
 claim_gate() {
-  log "Not claimed -- waiting for pairing code at $PAIR_DIR/code"
-  status_write idle "${1:-waiting for pairing code}"
-  local backoff=5 code="" code_at=0 pending=0
-  mono_now
-  if [ -f "$CLAIM_PENDING_FILE" ]; then
-    if [[ "$DEVICE_ID" =~ $UUID_RE ]]; then
-      log "A claim for $DEVICE_ID has an unknown outcome -- reconciling first"
-      pending=1
-      code_at=$NOW
-    else
-      rm -f "$CLAIM_PENDING_FILE"
-    fi
+  local backoff=5 code="" code_at=0
+  # A claim left pending by an earlier run is resumed BEFORE any
+  # pairable status is published.
+  if pending_load; then
+    DEVICE_ID="$PENDING_ID"
+    log "Resuming the pending claim for $PENDING_ID"
+    status_write claiming "confirming pairing with server"
+  else
+    log "Not claimed -- waiting for pairing code at $PAIR_DIR/code"
+    status_write idle "${1:-waiting for pairing code}"
   fi
   while :; do
-    if [ "$pending" = 1 ]; then
-      status_write claiming "confirming pairing with server"
-      reconcile_claim
-      case "$RECONCILE" in
-        claimed)
+    if [ -n "$PENDING_ID" ]; then
+      mono_now
+      if [ "$NOW" -ge "$PENDING_DEADLINE" ]; then
+        log "Claim for $PENDING_ID not confirmed before its deadline -- giving up for now"
+        pending_expire
+        status_write error "pairing not confirmed -- enter the code again or a new one"
+        backoff=5
+        continue
+      fi
+      if [ "$PENDING_AMBIG" = 1 ]; then
+        status_write claiming "confirming pairing with server"
+      else
+        status_write claiming "code received"
+      fi
+      HTTP_DEADLINE="$PENDING_DEADLINE"
+      claim_attempt
+      HTTP_DEADLINE=0
+      case "$CLAIM_OUTCOME" in
+        paired)
           claim_succeeded
-          log "Pending claim had committed -- device paired"
+          log "Claim succeeded -- device paired"
           return 0
           ;;
-        unclaimed)
-          log "Pending claim did not commit"
-          rm -f "$CLAIM_PENDING_FILE"
-          pending=0
-          if [ -z "$code" ]; then
-            status_write idle "waiting for pairing code"
-          fi
-          continue
+        rejected)
+          log "Claim rejected (HTTP $HTTP_CODE)"
+          pending_clear
+          status_write error "claim failed HTTP $HTTP_CODE"
+          ;;
+        retry)
+          log "Claim not confirmed ($CLAIM_STAGE HTTP $HTTP_CODE) -- retrying for $PENDING_ID in ${backoff}s"
           ;;
       esac
-      mono_now
-      if [ $(( NOW - code_at )) -ge "$PAIR_CODE_TTL" ]; then
-        log "Pending claim still unresolved after ${PAIR_CODE_TTL}s -- giving up"
-        rm -f "$CLAIM_PENDING_FILE"
-        pending=0
-        code=""
-        status_write error "pairing outcome unknown -- enter a new pairing code"
-      else
-        log "Pending claim unresolved ($TOKEN_RESULT, HTTP $HTTP_CODE) -- retry in ${backoff}s"
-      fi
-      sleep "$backoff"
+      sleep_capped "$backoff"
       backoff=$(( backoff * 2 )); if [ "$backoff" -gt 60 ]; then backoff=60; fi
       continue
     fi
@@ -466,37 +656,19 @@ claim_gate() {
     fi
     mono_now
     if [ $(( NOW - code_at )) -ge "$PAIR_CODE_TTL" ]; then
-      log "Kept pairing code expired -- dropping it"
+      log "Pairing code expired before it could be registered -- dropping it"
       status_write error "pairing code expired -- enter a new one"
       code=""
       continue
     fi
     status_write claiming "code received"
-    claim_attempt "$code"
-    claim_outcome
-    case "$CLAIM_OUTCOME" in
-      paired)
-        claim_succeeded
-        log "Claim succeeded -- device paired"
-        return 0
-        ;;
-      ambiguous)
-        log "Claim outcome unknown (HTTP $HTTP_CODE) -- keeping $DEVICE_ID, reconciling in ${backoff}s"
-        status_write claiming "confirming pairing with server"
-        pending=1
-        ;;
-      retry)
-        log "Claim not evaluated ($CLAIM_STAGE HTTP $HTTP_CODE) -- keeping code, retry in ${backoff}s"
-        rm -f "$CLAIM_PENDING_FILE"
-        status_write claiming "server busy -- retrying"
-        ;;
-      rejected)
-        log "Claim rejected (HTTP $HTTP_CODE)"
-        rm -f "$CLAIM_PENDING_FILE"
-        status_write error "claim failed HTTP $HTTP_CODE"
-        code=""
-        ;;
-    esac
+    if pending_begin "$code" "$code_at"; then
+      code=""
+      backoff=5
+      continue
+    fi
+    log "Register failed (HTTP $HTTP_CODE) -- keeping the code, retry in ${backoff}s"
+    status_write claiming "server busy -- retrying"
     sleep "$backoff"
     backoff=$(( backoff * 2 )); if [ "$backoff" -gt 60 ]; then backoff=60; fi
   done
@@ -542,11 +714,11 @@ handle_token_response() {
       ;;
     503)
       TOKEN_RESULT=retry
-      # Server contract (T69): token.js's authed-but-unprovisioned 503
-      # carries "bound":true; the limiter/middleware 503 never does. A
-      # quote inside a JSON string is always escaped, so this structural
-      # match can't come from a value.
-      if printf '%s' "$HTTP_BODY" | tr -d ' \n\r\t' | grep -q '[{,]"bound":true[,}]'; then
+      # Server contract C3: token.js's authenticated "bound, tunnel not
+      # provisioned yet" 503 carries a top-level boolean "bound": true;
+      # the limiter/middleware 503s never do. Only a unique top-level
+      # JSON true counts.
+      if [ "$(printf '%s' "$HTTP_BODY" | json_top bound)" = true ]; then
         TOKEN_BOUND=1
       fi
       ;;
@@ -609,7 +781,14 @@ confirm_revoke() {
         return 0
         ;;
       retry)
-        log "Revoke NOT confirmed (503, authenticated) -- back to token loop"
+        # Ruled: a 503 resumes. Only a "bound": true 503 is
+        # authenticated; any other 503 (limiter, middleware) proves
+        # nothing either way.
+        if [ "$TOKEN_BOUND" = 1 ]; then
+          log "Revoke NOT confirmed (503, bound: authenticated, tunnel not provisioned) -- back to token loop"
+        else
+          log "Revoke NOT confirmed (503, not authenticated -- inconclusive) -- identity kept, back to token loop"
+        fi
         CONFIRM_RESULT=token
         return 0
         ;;
@@ -642,7 +821,9 @@ acquire_token() {
     fi
     case "$TOKEN_RESULT" in
       ok)
-        touch "$FETCHED_FLAG"
+        # Durable BEFORE any further request: from here a 401 is the
+        # revoke kill-switch (with confirmation), never "pre-first-fetch".
+        durable_touch "$FETCHED_FLAG"
         conn_epoch_changed "$NEW_EPOCH" || true
         return 0
         ;;
@@ -652,8 +833,15 @@ acquire_token() {
         sleep 60
         ;;
       retry)
-        log "Authenticated; tunnel not provisioned yet. Retrying in ${backoff}s"
-        status_write waiting-tunnel "tunnel not provisioned"
+        # Bound, no tunnel yet: the server re-provisions (C3); keep
+        # polling with backoff, never time out, never clear identity.
+        if [ "$TOKEN_BOUND" = 1 ]; then
+          log "Bound; tunnel not provisioned yet. Retrying in ${backoff}s"
+          status_write waiting-tunnel "tunnel not provisioned"
+        else
+          log "Token fetch unavailable (503). Retrying in ${backoff}s"
+          status_write waiting-tunnel "server busy -- retrying"
+        fi
         sleep "$backoff"
         backoff=$(( backoff * 2 )); if [ "$backoff" -gt 60 ]; then backoff=60; fi
         ;;
@@ -676,9 +864,12 @@ acquire_token() {
 # T72: the binary lives in a service-writable dir, so its sha256 is
 # re-verified immediately before EVERY launch (boot, spurious-401
 # resume, epoch restart); a mismatch exits 1 and the next start
-# re-downloads it. A TERM arriving while the child is being spawned is
-# recorded (on_term) and honoured once CF_PID is known, so the new
-# connector is never orphaned.
+# re-downloads it. This NARROWS the swap window, it does not close it:
+# the service UID can still replace the file between this check and
+# the exec (closing it needs a root-published immutable copy -- see the
+# proposed ExecStartPre=+ publisher in T72-DESIGN.md). A TERM arriving
+# while the child is being spawned is recorded (on_term) and honoured
+# once CF_PID is known, so the new connector is never orphaned.
 start_tunnel() {
   if ! verify "$CF_BIN"; then
     log "ERROR: cloudflared fails its sha256 pin before launch -- refusing to run it"
@@ -805,6 +996,10 @@ supervise() {
 }
 
 main() {
+  # Non-pairable until this run has decided (status.json survives
+  # restarts, so a stale idle/error must not let /api/pair accept a code
+  # before a pending claim is resumed).
+  status_write starting "service starting"
   ensure_cloudflared
   load_api_base
   trap on_term TERM INT
