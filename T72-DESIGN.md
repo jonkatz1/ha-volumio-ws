@@ -610,3 +610,61 @@ Base `d674a99`. Only the wrapper-owned findings are covered here; the server fin
   - `r7_origin_mismatch_on_claim`: 2;
   - `r7_origin_mismatch_on_token_never_clears`: 6. Round 6 signs for the wrong server origin, gets 401s, and the confirmed revoke clears the identity.
   - `r7_origin_absent_pre_round4_server`: 2.
+
+## 16. Round 8: combined-review-2 fixes (2026-12-17; CombReview2, CombSecCodex2, CombSecGLM2; decision 13)
+Base `974aae8`. Jon's `.26` test uses a frozen round-7 copy (`C:\dev\t26-drop-r7\`). Only the wrapper-owned findings are covered here.
+
+**Store identity (FINAL format; sent to the orchestrator and relayed to T69r5 on 2026-12-17)**
+- **Request.** `POST /api/devices/challenge` is unchanged.
+- **Response.** The 200 body is `{"challenge":"<b64url>","origin":"<DEVICE_AUTH_ORIGIN>","store":"<store id>"}`. `store` is one added top-level JSON string:
+  - read from a one-row D1 table (e.g. `meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)`, key `store_id`);
+  - generated exactly once by the migration (`INSERT OR IGNORE`) as base64url without padding of 32 random bytes: 43 characters, `^[A-Za-z0-9_-]{43}$`. The wrapper accepts `^[A-Za-z0-9_-]{16,128}$`.
+- **Meaning.** It identifies the database, not the deployment, the origin or the environment. It is never regenerated or rotated, and is kept across deploys, rollbacks and a restore of the same database. Preview and prod differ.
+- **Always present.** It is emitted on every challenge 200 and is never null. A missing or unreadable row gives the generic 503 + `Retry-After: 5` on challenge, claim and token, never a 200 without `store` and never 401. Claim and token requests and the v1 transcript are unchanged: `store` is not signed.
+- **Wrapper rule.**
+  - Every proof needs a well-formed `store` in the challenge 200; if it is absent or malformed, nothing is sent and the device shows `server_mismatch`.
+  - A claim accepts any well-formed store, and `claim_succeeded` records it.
+  - An identity with a recorded store signs a token proof only for the same store, byte for byte. Otherwise: `server_mismatch`, nothing sent, never a 401, identity kept.
+  - An identity without a recorded store signs with any well-formed store and adopts it on its first token 200.
+- **Effect.** A valid but wrong D1 binding behind the right origin (CombSecCodex2 Medium) can no longer answer the two 401s that clear a healthy identity. The exception is an identity that has not yet adopted a store.
+- **Rollout.** T69 round 5 must be live on an origin before any round-8 wrapper talks to it. A round-8 wrapper against round 4 sits in `server_mismatch` (safe, but no tunnel).
+
+**Wrapper and plugin (built)**
+- **Pairing bound to the active origin (CombReview2 P2, CombSecCodex2 Low).**
+  - `status.json` gains `"origin"`: the origin this run has published (`ACTIVE_ORIGIN`, set at the end of `check_origin`; `""` before that, while the state is the non-pairable `starting`).
+  - `/api/pair` reads ONE status snapshot. It requires state `idle`/`error`, and requires the snapshot's `origin` to equal root's api-base; otherwise 409 `{"state":"transition"}`. That covers an installer flip while the old service still says idle, and a pre-round-8 status without the field. It tags the drop from the snapshot.
+  - A client may send the `origin` it displayed; a different value gives 409 `{"state":"stale"}`. The panel does not send it yet: the frontend (outside T72 scope) should pass `/api/cloud`'s `origin` with the code.
+  - A rename that lands after the reset still carries the old service's origin, and the new wrapper discards it (round 7).
+- **`revoked` under a mismatch (CombSecGLM2 #4).** During revoke confirmation a mismatch writes state `revoked` with detail "verifying with server -- <mismatch>"; the tunnel stays down. Elsewhere the state is still `server_mismatch`.
+- **Store identity.**
+  - `$STATE_DIR/store` holds `<deviceId> <store>` and counts only for the device id it names (`store_load`, at the start of `acquire_token`).
+  - `claim_succeeded` writes it after device-id and before the claimed marker, so it can't name a stale identity. `clear_identity` removes it.
+  - The store a claim went to is kept in memory (`CL_STORE`). A finalisation finished after a restart therefore records none and adopts the store on its first token 200 (`fetch_token`).
+  - Logs carry an 8-character store prefix only.
+- **Stub.**
+  - The challenge 200 carries `store` (random per stub; `/__ctl/auth {"store":"<id>"}` replaces it, `{"store":null}` omits it).
+  - The challenge needs a UUID-shaped deviceId (400 otherwise, as T69 round 4; CombReview2's test-fidelity note).
+
+**Tests added or changed**
+- **Wrapper harness.**
+  - `r8_status_names_active_origin`, `r8_revoke_confirmation_mismatch_stays_revoked`.
+  - `r8_store_recorded_at_claim`, `r8_store_mismatch_never_clears`: the wrong store also doesn't know the device; across a restart.
+  - `r8_store_absent_pre_round5_server` (armed identity and claim), `r8_legacy_identity_adopts_store`.
+  - `r7_origin_match_signs` now uses a UUID and checks the 400 for a non-UUID.
+  - The relay case's hostile preview also advertises a store.
+- **P-1.**
+  - Installer flip while the old service is idle → 409 `transition`.
+  - A status without, with an empty, or with a non-string origin → 409.
+  - A client origin that is stale → 409; one that matches → 200, tagged from the snapshot.
+
+**Results (local, Git Bash on Windows; real fsync, mawk and curl 7.64 unverified)**
+- **Wrapper harness: 565/565** (round 7: 542). Install: 41/41. P-1: 57/57.
+- **Per-commit check.** Each intermediate commit was exported and its own cases run (item 1: 15/15 + P-1 57/57; item 2: 14/14).
+- **Against `974aae8` (`WRAPPER_UNDER_TEST`).** The new wrapper cases fail 17 checks:
+  - `r8_status_names_active_origin`: 3;
+  - `r8_revoke_confirmation_mismatch_stays_revoked`: 2;
+  - `r8_store_recorded_at_claim`: 2;
+  - `r8_store_mismatch_never_clears`: 5. Round 7 signs for the wrong store; that database answers 401s, and the confirmed revoke clears the identity.
+  - `r8_store_absent_pre_round5_server`: 3;
+  - `r8_legacy_identity_adopts_store`: 2.
+- **P-1 against `974aae8`'s `index.js`.** The round-8 suite fails 6 tests.
