@@ -4,10 +4,14 @@
 // C1-C4 (default on; /__ctl/contract turns parts off to emulate today's
 // server):
 //   register  {publicKey}  -> 200 {deviceId} (server-minted UUID; staged key)
-//   challenge {deviceId}   -> 200 {challenge, origin} (32 B b64url, single use, TTL;
-//                             origin = the configured signing origin, T72 round 7 /
+//   challenge {deviceId}   -> 200 {challenge, origin, store} (32 B b64url, single use,
+//                             TTL; origin = the configured signing origin, T72 round 7 /
 //                             T69 round 4 handshake; /__ctl/auth advertise: false
-//                             omits it as a pre-round-4 server does)
+//                             omits it as a pre-round-4 server does; store = this
+//                             stub's data-store id, T72 round 8 / T69 round 5:
+//                             43-char b64url of 32 random bytes, fixed for the
+//                             stub's life; /__ctl/auth store: "<id>" replaces it
+//                             (a different database), store: null omits it)
 //   Signatures (decision 10, T72-DESIGN.md §14): "sig":"v1" -> Ed25519 over
 //     "litgui-device-auth-v1" 0x00 origin 0x00 purpose 0x00 deviceId 0x00
 //     challenge-bytes, origin = this server's CONFIGURED origin (default
@@ -48,8 +52,10 @@
 //   /__ctl/verify  {code}                     mark the code's owner verified
 //   /__ctl/sweep-codes                        delete every consumed code row (the
 //                                              tombstone stays)
-//   /__ctl/auth    {origin?, v0?, advertise?} configured device-auth origin; v0 accepted;
-//                                              advertise false = challenge 200 without origin
+//   /__ctl/auth    {origin?, v0?, advertise?, store?} configured device-auth origin; v0
+//                                              accepted; advertise false = challenge 200
+//                                              without origin; store = advertised store id
+//                                              (null = omitted)
 //   /__ctl/script  {endpoint, responses:[...], replace?} queue overrides (replace: drop the
 //                                              queued ones first); entries:
 //                    {status, body, headers?}  canned reply (body object or raw string)
@@ -114,6 +120,7 @@ let contractClaim = true;
 let authOrigin = ""; // set once listening: http://127.0.0.1:<port>
 let acceptV0 = process.env.STUB_ACCEPT_V0 === "1";
 let advertiseOrigin = true;
+let storeId = crypto.randomBytes(32).toString("base64url");
 // T69 round 4: an unset or malformed configured origin is a configuration
 // failure -> generic 503 on challenge, claim and token, never 401 (http
 // allowed here only because the stub listens on plain http).
@@ -198,11 +205,17 @@ function real(endpoint, body, entry) {
     }
     case "challenge": {
       requireOrigin();
-      if (!body.deviceId) return [400, { error: "deviceId is required" }];
+      // T69 round 4: a UUID-shaped deviceId only (no existence check).
+      if (typeof body.deviceId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(body.deviceId)) {
+        return [400, { error: "deviceId is required" }];
+      }
       const c = b64u(crypto.randomBytes(32));
       if (!challenges.has(body.deviceId)) challenges.set(body.deviceId, new Map());
       challenges.get(body.deviceId).set(c, Date.now() + challengeTtlMs);
-      return [200, advertiseOrigin ? { challenge: c, origin: authOrigin } : { challenge: c }];
+      const out = { challenge: c };
+      if (advertiseOrigin) out.origin = authOrigin;
+      if (storeId !== null) out.store = storeId;
+      return [200, out];
     }
     case "claim": {
       const r = claimCheck(body);
@@ -417,6 +430,7 @@ const server = http.createServer((req, res) => {
         if ("origin" in body) authOrigin = String(body.origin);
         if ("v0" in body) acceptV0 = body.v0 === true;
         if ("advertise" in body) advertiseOrigin = body.advertise !== false;
+        if ("store" in body) storeId = body.store === null ? null : String(body.store);
       }
       else if (op === "fault") {
         consumeFaults = Number(body.consume) || 0;

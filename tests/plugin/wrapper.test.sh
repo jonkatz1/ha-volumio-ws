@@ -108,7 +108,7 @@ API_BASE_FILE="$T/conf/api-base"; DEVICE_ID_FILE="$STATE_DIR/device-id"
 KEY_FILE="$STATE_DIR/device.key"; CLAIMED_FLAG="$STATE_DIR/claimed"
 FETCHED_FLAG="$STATE_DIR/has-fetched"; CLAIM_FILE="$STATE_DIR/claim"
 ORIGIN_FILE="$STATE_DIR/api-origin"; BOOT_ID_FILE="$T/boot_id"
-LEGACY_API_BASE_FILE="$STATE_DIR/api-base"'
+LEGACY_API_BASE_FILE="$STATE_DIR/api-base"; STORE_FILE="$STATE_DIR/store"'
 
 # WRAPPER_EXTRA: shell code evaluated after sourcing (per-case overrides).
 start_wrapper() {
@@ -189,7 +189,6 @@ drop_code() {
 }
 # Hand-seeded identity/record from a T72 install: its origin is recorded.
 seed_origin() { echo "$BASE" > "$T/state/api-origin"; }
-
 # A field of a fresh challenge 200 from the stub; the stub's store id now,
 # and as first generated (cached per case).
 challenge_field() {
@@ -1439,7 +1438,7 @@ case_r6_v1_relay_preview_to_prod() {
   id="$(SESSION_BASE="$prod" stub_session 'register')"
   relay() {  # relay <purpose>: preview hands the device a fresh prod challenge, advertising its own origin
     pch="$(curl -s -X POST "$prod/api/devices/challenge" -H 'Content-Type: application/json' -d "{\"deviceId\":\"$id\"}" | sed -n 's/.*"challenge":"\([^"]*\)".*/\1/p')"
-    ctl script "{\"endpoint\":\"challenge\",\"responses\":[{\"status\":200,\"body\":{\"challenge\":\"$pch\",\"origin\":\"$BASE\"}}]}" > /dev/null
+    ctl script "{\"endpoint\":\"challenge\",\"responses\":[{\"status\":200,\"body\":{\"challenge\":\"$pch\",\"origin\":\"$BASE\",\"store\":\"$(stub_store)\"}}]}" > /dev/null
   }
   relay claim
   out="$(stub_session "wchallenge $id claim; API_BASE=$prod; send_claim $id PROD0001")"
@@ -1663,8 +1662,10 @@ case_r7_origin_match_signs() {
   check "pairs: the challenge 200 names this API base" pair_running
   check "every challenge 200 carried origin = the API base" \
     eval '[ "$(grep -c "\"ep\":\"challenge\",\"status\":200" "$T/stub/requests.jsonl")" -ge 2 ]'
-  local got; got="$(curl -s -X POST "$BASE/api/devices/challenge" -H 'Content-Type: application/json' -d '{"deviceId":"x"}' | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).origin))')"
+  local got; got="$(challenge_field origin)"
   check "stub advertises its configured origin" test "$got" = "$BASE"
+  got="$(curl -s -X POST "$BASE/api/devices/challenge" -H 'Content-Type: application/json' -d '{"deviceId":"x"}' -o /dev/null -w '%{http_code}')"
+  check "stub refuses a deviceId that is not UUID-shaped (as T69 round 4)" test "$got" = 400
 }
 
 # -- Round 8: pairing bound to the wrapper's active origin (CombReview2 P2) --
@@ -1693,6 +1694,68 @@ case_r8_revoke_confirmation_mismatch_stays_revoked() {
     traced "revoked|verifying with server -- server origin does not match this device's API base"
   check "never server_mismatch while the tunnel was down" eval '! grep -q "^server_mismatch|" "$T/status.trace"'
   check "identity intact; one 401 only" eval 'identity_intact && [ "$(reqs token 401)" = 1 ]'
+}
+
+# -- Round 8: store identity (decision 13) ------------------------------------
+case_r8_store_recorded_at_claim() {
+  WRAPPER_EXTRA='eval "origs_$(declare -f api_post)"; api_post() { if [ "$1" = /api/devices/token ]; then if [ -s "$STORE_FILE" ]; then echo store; else echo -; fi >> "$T/store.trace"; fi; origs_api_post "$@"; }'
+  check "pairs" pair_running
+  check "store recorded with the identity at claim success" test "$(cat "$T/state/store")" = "$(device_id) $(stub_store)"
+  check "recorded before the first token request" test "$(head -n1 "$T/store.trace")" = store
+  check "not re-recorded by a token 200 (no adoption log)" eval '! log_has "Recorded the server data store"'
+}
+
+case_r8_store_mismatch_never_clears() {
+  # A valid but wrong database behind the right origin: it advertises
+  # another store and does not know the device (would answer 401s).
+  WRAPPER_EXTRA="$D1_TRACE"
+  pair_running || { bad "setup pair"; return; }
+  local id t0 c0 st0; id="$(device_id)"; st0="$(stub_store)"
+  ctl auth '{"store":"OTHERSTOREOTHERSTOREOTHERSTOREOTHERSTOREOTH"}' > /dev/null
+  command sleep 1   # a recheck already past its challenge finishes first
+  t0="$(reqs token)"; c0="$(reqs challenge)"
+  ctl revoke "{\"deviceId\":\"$id\"}" > /dev/null
+  check "rechecks: many store mismatches, no token request" wait_for 60 eval '[ "$(reqs challenge)" -ge $(( c0 + 6 )) ] && [ "$(reqs token)" = "$t0" ]'
+  check "tunnel up, identity intact, server_mismatch" eval 'cf_running && identity_intact && state_is server_mismatch && ! log_has "REVOKED"'
+  check "logs an 8-character store prefix only" eval 'log_has "Server data store (OTHERSTO) does not match this device'"'"'s pairing (${st0:0:8})" && ! log_has "OTHERSTOREOTHERSTORE"'
+  stop_wrapper
+  c0="$(reqs challenge)"
+  start_wrapper
+  check "restart: still no token request after many polls" wait_for 60 eval '[ "$(reqs challenge)" -ge $(( c0 + 6 )) ] && [ "$(reqs token)" = "$t0" ]'
+  check "identity and store record intact" eval 'identity_intact && [ "$(cat "$T/state/store")" = "$id $st0" ] && ! log_has "Revoke"'
+}
+
+case_r8_store_absent_pre_round5_server() {
+  WRAPPER_EXTRA="$D1_TRACE"
+  pair_running || { bad "setup pair"; return; }
+  local t0; t0="$(reqs token)"
+  stop_wrapper
+  ctl auth '{"store":null}' > /dev/null
+  start_wrapper
+  check "armed identity, no store advertised: no token request, server_mismatch" wait_for 40 eval '[ "$(reqs challenge)" -ge 6 ] && [ "$(reqs token)" = "$t0" ] && state_is server_mismatch'
+  check "logged as no server store; identity intact" eval 'log_has "Server data store ((none))" && identity_intact'
+  stop_wrapper
+  rm -rf "$T/state/"{claimed,has-fetched,device-id,store} "$T/run/status.json"
+  : > "$T/status.trace"
+  ctl code '{"code":"NOST1234","name":"Den"}' > /dev/null
+  start_wrapper
+  drop_code NOST1234
+  check "claim on a server without store: nothing sent" wait_for 30 eval 'traced "server_mismatch|server data store does not match this device'"'"'s pairing" && [ "$(reqs claim)" = 1 ]'
+}
+
+case_r8_legacy_identity_adopts_store() {
+  WRAPPER_EXTRA="$D1_TRACE"
+  pair_running || { bad "setup pair"; return; }
+  local id; id="$(device_id)"
+  stop_wrapper
+  echo "00000000-0000-4000-8000-0000000000ee $(stub_store)" > "$T/state/store"   # another identity's record
+  start_wrapper
+  check "first matching token 200 adopts the store" wait_for 30 eval 'log_has "Recorded the server data store" && [ "$(cat "$T/state/store")" = "$id $(stub_store)" ]'
+  check "running" wait_for 10 state_is running
+  ctl auth '{"store":"OTHERSTOREOTHERSTOREOTHERSTOREOTHERSTOREOTH"}' > /dev/null
+  command sleep 1   # a recheck already past its challenge finishes first
+  local t0 c0; t0="$(reqs token)"; c0="$(reqs challenge)"
+  check "after adoption a different store is a mismatch" wait_for 40 eval '[ "$(reqs challenge)" -ge $(( c0 + 3 )) ] && state_is server_mismatch && [ "$(reqs token)" = "$t0" ] && identity_intact'
 }
 
 # -- Round 2: clock, argv, epoch, TERM ----------------------------------------
@@ -2234,6 +2297,10 @@ ALL_CASES=(
   r7_origin_match_signs
   r8_status_names_active_origin
   r8_revoke_confirmation_mismatch_stays_revoked
+  r8_store_recorded_at_claim
+  r8_store_mismatch_never_clears
+  r8_store_absent_pre_round5_server
+  r8_legacy_identity_adopts_store
   backward_clock_step_ignored
   argv_has_no_secrets
   confirm_200_without_epoch_keeps_baseline

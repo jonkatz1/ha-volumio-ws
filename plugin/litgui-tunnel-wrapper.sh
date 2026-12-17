@@ -41,6 +41,9 @@ DEVICE_ID_FILE="$STATE_DIR/device-id"
 KEY_FILE="$STATE_DIR/device.key"
 CLAIMED_FLAG="$STATE_DIR/claimed"
 FETCHED_FLAG="$STATE_DIR/has-fetched"
+# T72 decision 13: "<deviceId> <store>" -- the server data store the
+# identity belongs to (store_load).
+STORE_FILE="$STATE_DIR/store"
 # T72: the API origin the local identity and claim record were made
 # against. A different api-base means a different environment: the old
 # identity and any pending code are never used against it.
@@ -111,6 +114,7 @@ CL_DLU=0      # deadline, monotonic (uptime) seconds, valid for CL_BOOT
 CL_DLW=0      # deadline, wall-clock seconds, fixed at creation
 CL_AMBIG=0    # 1 once a claim was sent and its outcome is unknown
 CL_INFLIGHT=0 # 1 while a claim request is out (persisted before send)
+CL_STORE=""   # data store of the server the claim went to (memory only)
 CLAIM_OUTCOME=""
 BEGIN_FAIL=""
 # Absolute monotonic deadline that caps every API call (0 = none).
@@ -517,23 +521,41 @@ url_host() {
 }
 
 # Fresh single-use challenge (120s TTL) for DEVICE_ID, signed for
-# <purpose> (sign_transcript). Sets CHALLENGE + SIGNATURE.
+# <purpose> (sign_transcript). Sets CHALLENGE + SIGNATURE, and
+# CHALLENGE_STORE (the server's data-store id).
 # T72 origin handshake (T72-DESIGN.md §15): the challenge 200 carries the
 # server's configured signing origin ("origin"); nothing is signed or
 # sent unless it equals API_BASE byte for byte. Absent (a pre-round-4
 # server), not a string or different (a wrong DEVICE_AUTH_ORIGIN) ->
-# ORIGIN_MISMATCH=1 (SERVER_ORIGIN_HOST for the log) and 1: callers
-# treat it as "server mismatch", never as a 401, never clear anything.
-ORIGIN_MISMATCH=""
+# SERVER_MISMATCH=origin.
+# T72 store identity (T72-DESIGN.md §16, decision 13): it also carries
+# "store", the id of the server's D1 database. Absent or malformed (a
+# pre-round-5 server) -> SERVER_MISMATCH=store for every purpose. A token
+# proof for an identity that recorded its store (STORE_ID) is signed
+# only when the challenge names that same store; a claim accepts any
+# well-formed store (claim_attempt records it). Either mismatch returns
+# 1 with nothing signed: callers treat it as "server mismatch", never as
+# a 401, never clear anything -- so a wrong database behind the right
+# origin cannot answer the two 401s that clear a healthy identity.
+SERVER_MISMATCH=""
 SERVER_ORIGIN_HOST=""
+SERVER_STORE_TAG=""
+CHALLENGE_STORE=""
+STORE_RE='^[A-Za-z0-9_-]{16,128}$'
 get_signed_challenge() {
-  CHALLENGE=""; SIGNATURE=""; ORIGIN_MISMATCH=""
+  CHALLENGE=""; SIGNATURE=""; SERVER_MISMATCH=""; CHALLENGE_STORE=""
   api_post /api/devices/challenge "{\"deviceId\":\"$DEVICE_ID\"}"
   [ "$HTTP_CODE" = "200" ] || return 1
-  json_parse "$HTTP_BODY" challenge origin || return 1
+  json_parse "$HTTP_BODY" challenge origin store || return 1
   if ! json_str_is origin "$API_BASE"; then
-    ORIGIN_MISMATCH=1
+    SERVER_MISMATCH=origin
     if [ "${JT[origin]:-}" = string ]; then SERVER_ORIGIN_HOST="$(url_host "${JD[origin]}")"; else SERVER_ORIGIN_HOST="(none)"; fi
+    return 1
+  fi
+  if [ "${JT[store]:-}" = string ] && [[ "${JR[store]}" =~ $STORE_RE ]]; then CHALLENGE_STORE="${JR[store]}"; fi
+  if [ -z "$CHALLENGE_STORE" ] || { [ "$1" = token ] && [ -n "$STORE_ID" ] && [ "$CHALLENGE_STORE" != "$STORE_ID" ]; }; then
+    SERVER_MISMATCH=store
+    if [ -n "$CHALLENGE_STORE" ]; then SERVER_STORE_TAG="${CHALLENGE_STORE:0:8}"; else SERVER_STORE_TAG="(none)"; fi
     return 1
   fi
   CHALLENGE="$(json_str_raw challenge)"
@@ -571,18 +593,43 @@ sign_transcript() {
   return 0
 }
 
-# Log + publish a server origin mismatch: report_mismatch <retry-s>
-# [revoked]. State server_mismatch (non-pairable); during a revoke
-# confirmation the state stays "revoked" (the tunnel is down) and the
-# mismatch goes in the detail.
+# Log + publish a server mismatch: report_mismatch <retry-s> [revoked].
+# State server_mismatch (non-pairable); during a revoke confirmation the
+# state stays "revoked" (the tunnel is down) and the mismatch goes in
+# the detail. Logs carry hostnames and an 8-character store prefix only.
 report_mismatch() {
-  local detail="server origin does not match this device's API base"
-  log "Server signing origin ($SERVER_ORIGIN_HOST) does not match this device's API base ($(url_host "$API_BASE")) -- nothing signed or sent; retrying in ${1}s"
+  local detail
+  if [ "$SERVER_MISMATCH" = store ]; then
+    local mine="${STORE_ID:0:8}"
+    log "Server data store ($SERVER_STORE_TAG) does not match this device's pairing (${mine:-none recorded}) -- nothing signed or sent; retrying in ${1}s"
+    detail="server data store does not match this device's pairing"
+  else
+    log "Server signing origin ($SERVER_ORIGIN_HOST) does not match this device's API base ($(url_host "$API_BASE")) -- nothing signed or sent; retrying in ${1}s"
+    detail="server origin does not match this device's API base"
+  fi
   if [ "${2:-}" = revoked ]; then
     status_write revoked "verifying with server -- $detail"
   else
     status_write server_mismatch "$detail"
   fi
+}
+
+# -- Store identity (decision 13) ---------------------------------------
+# STORE_FILE holds "<deviceId> <store>": the server data store the
+# identity was claimed in (or adopted on its first token 200). It counts
+# only for the device id it names, so a record left by another identity
+# is ignored.
+STORE_ID=""
+store_load() {
+  local id="" st="" rest=""
+  STORE_ID=""
+  if [ -f "$STORE_FILE" ]; then read -r id st rest < "$STORE_FILE" 2>/dev/null || true; fi
+  if [ -n "$DEVICE_ID" ] && [ "$id" = "$DEVICE_ID" ] && [[ "$st" =~ $STORE_RE ]] && [ -z "$rest" ]; then STORE_ID="$st"; fi
+}
+
+store_save() {  # store_save <deviceId> <store>
+  write_file_durable "$STORE_FILE" "$1 $2" || return 1
+  STORE_ID="$2"
 }
 
 # -- 1. Ensure pinned cloudflared --------------------------------
@@ -635,8 +682,9 @@ load_api_base() {
 # never called on an ambiguous server signal.
 clear_identity() {
   # (a directory planted at one of these names must not abort the reset)
-  rm -f -- "$CLAIMED_FLAG" "$FETCHED_FLAG" "$CLAIM_FILE" "$DEVICE_ID_FILE" 2>/dev/null ||
+  rm -f -- "$CLAIMED_FLAG" "$FETCHED_FLAG" "$CLAIM_FILE" "$DEVICE_ID_FILE" "$STORE_FILE" 2>/dev/null ||
     log "WARNING: could not remove every identity file"
+  STORE_ID=""
   fsync_path "$STATE_DIR" || log "WARNING: could not fsync $STATE_DIR after clearing identity"
   DEVICE_ID=""
   DEVICE_NAME=""
@@ -817,7 +865,7 @@ public_key_b64url() {
 # a restart mid-request counts as "sent, outcome unknown" while a known
 # non-commit (a 429, a failed challenge) stays unambiguous.
 claim_vars_clear() {
-  CL_STATE=""; CL_ID=""; CL_CODE=""; CL_BOOT=""; CL_DLU=0; CL_DLW=0; CL_AMBIG=0; CL_INFLIGHT=0
+  CL_STATE=""; CL_ID=""; CL_CODE=""; CL_BOOT=""; CL_DLU=0; CL_DLW=0; CL_AMBIG=0; CL_INFLIGHT=0; CL_STORE=""
 }
 
 claim_save() {
@@ -942,9 +990,11 @@ claim_attempt() {
   CLAIM_STAGE=challenge
   if ! get_signed_challenge claim; then
     # Nothing was sent: a known non-commit (ambiguity unchanged).
-    if [ "$ORIGIN_MISMATCH" = 1 ]; then CLAIM_OUTCOME=mismatch; else CLAIM_OUTCOME=retry; fi
+    if [ -n "$SERVER_MISMATCH" ]; then CLAIM_OUTCOME=mismatch; else CLAIM_OUTCOME=retry; fi
     return 0
   fi
+  # The store of the server this claim goes to; recorded on success.
+  CL_STORE="$CHALLENGE_STORE"
   CL_INFLIGHT=1
   if ! claim_save; then
     CL_INFLIGHT=0
@@ -1007,8 +1057,13 @@ claim_attempt() {
 # 401 goes through the two-401 confirmation and back to idle (a device
 # deleted before its first token 200 no longer loops on "401
 # pre-first-fetch" forever).
+# T72 decision 13: the store the claim succeeded in is recorded before
+# the marker. It is known only in the process that saw the 200 (a
+# finalisation finished after a restart has none): such an identity
+# adopts the store on its first token 200 (fetch_token).
 claim_succeeded() {
   write_file_durable "$DEVICE_ID_FILE" "$CL_ID" || return 1
+  if [ -n "${CL_STORE:-}" ]; then store_save "$CL_ID" "$CL_STORE" || return 1; fi
   write_file_durable "$CLAIMED_FLAG" "$CL_ID" || return 1
   durable_touch "$FETCHED_FLAG" || return 1
   if ! claim_remove; then
@@ -1251,14 +1306,25 @@ handle_token_response() {
 }
 
 # Fresh challenge -> signed token request -> handle_token_response.
+# T72 decision 13: an identity without a recorded store (paired before
+# round 8, or finalised after a restart) adopts the store of the
+# challenge behind its first token 200; a failed write is retried on
+# the next 200.
 fetch_token() {
   if ! get_signed_challenge token; then
-    if [ "$ORIGIN_MISMATCH" = 1 ]; then TOKEN_RESULT=mismatch; else TOKEN_RESULT=nochallenge; fi
+    if [ -n "$SERVER_MISMATCH" ]; then TOKEN_RESULT=mismatch; else TOKEN_RESULT=nochallenge; fi
     return 0
   fi
   api_post /api/devices/token \
     "{\"deviceId\":\"$DEVICE_ID\",\"challenge\":\"$CHALLENGE\",\"signature\":\"$SIGNATURE\",\"sig\":\"v1\"}"
   handle_token_response
+  if [ "$TOKEN_RESULT" = ok ] && [ -z "$STORE_ID" ] && [ -n "$CHALLENGE_STORE" ]; then
+    if store_save "$DEVICE_ID" "$CHALLENGE_STORE"; then
+      log "Recorded the server data store for this identity (${STORE_ID:0:8})"
+    else
+      log "WARNING: could not record the server data store (retried on the next token 200)"
+    fi
+  fi
 }
 
 # T72 R-a: record a token 200's connEpoch. Returns 0 only when the
@@ -1342,6 +1408,7 @@ confirm_revoke() {
 # load_identity for any valid claimed marker (round 7), so the round-6
 # arms on a token 200 and a bound 503 are gone.
 acquire_token() {
+  store_load
   status_write waiting-tunnel "claimed; fetching token"
   local backoff=5 wait
   while :; do
