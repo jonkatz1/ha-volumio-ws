@@ -2,14 +2,20 @@
 # LitGUI tunnel launcher -- runs as litgui-tunnel, NEVER root.
 # Root-owned at /usr/local/sbin: pinned version+sha256 tamper-proof.
 #
-# Lifecycle (ratified): binary-ensure -> register (idempotent) ->
-# CLAIM GATE (idle-poll for pairing code; broker collapsed into this
-# wrapper -- claim is signed HERE, in service context; volumio only
-# drops the code file) -> token loop -> exec cloudflared.
+# Lifecycle (ratified; T72 D-1): binary-ensure -> CLAIM GATE (idle-poll
+# for a pairing code; zero network while idle; broker collapsed into
+# this wrapper -- claim is signed HERE, in service context; volumio only
+# drops the code file; each claim attempt first re-registers the SAME
+# install-time public key and gets a fresh server-minted deviceId) ->
+# token loop -> supervised cloudflared -> (confirmed revoke) -> idle.
 #
 # Revoke semantics (ratified): 401 is the kill-switch ONLY after the
 # first successful token fetch (has-fetched flag). Pre-first-fetch
-# 401 = log + slow retry, never exit. 503 = backoff retry always.
+# 401 = log + slow retry, never clears anything. 503 = retry always.
+# T72 D-1: the first revoke 401 kills the tunnel and KEEPS identity;
+# after REVOKE_CONFIRM_DELAY a second 401 on a fresh challenge clears
+# identity and returns to idle; 200 or 503 resumes; anything else
+# retries and never clears.
 #
 # Structure (T72): every phase is a function and main() runs them.
 # main() only runs when this file is EXECUTED; sourcing it (the
@@ -42,6 +48,19 @@ HTTP_MAX_TIME=20
 # (its default is 30 s); the wrapper SIGKILLs after CF_STOP_TIMEOUT.
 CF_GRACE_PERIOD="5s"
 CF_STOP_TIMEOUT=10
+# T72 D-1: wait before re-checking a revoke 401 (a short server-side
+# 401 blip must not wipe identities); inconclusive re-checks retry at
+# the same pace.
+REVOKE_CONFIRM_DELAY=60
+# Pairing codes live 15 min server-side: a code kept for retry (the
+# server never evaluated it) is dropped after this long.
+PAIR_CODE_TTL=900
+PUBLIC_KEY=""
+# Set by acquire_token/supervise for main(): "claim" after a confirmed
+# revoke cleared identity, "token" to re-enter the token loop.
+LOOP_NEXT=""
+IDLE_DETAIL=""
+CONFIRM_RESULT=""
 API_BASE=""
 DEVICE_ID=""
 # DEVICE_NAME holds the name as JSON string CONTENT (escapes kept, as
@@ -182,29 +201,47 @@ load_api_base() {
   API_BASE="$(head -n1 "$API_BASE_FILE" | tr -d '[:space:]')"
 }
 
-# -- 2. Register device identity (idempotent) --------------------
-ensure_identity() {
+# -- 2. Local identity ---------------------------------------------
+# Identity = device-id + claimed (+ has-fetched). Order of removal is
+# claimed -> has-fetched -> device-id, so a crash part-way always
+# leaves "unclaimed" (which re-registers anyway). Local state only:
+# never called on an ambiguous server signal.
+clear_identity() {
+  rm -f "$CLAIMED_FLAG" "$FETCHED_FLAG" "$DEVICE_ID_FILE"
+  DEVICE_ID=""
+  DEVICE_NAME=""
+  TUNNEL_TOKEN=""
+  CONN_EPOCH=""
+}
+
+# Read identity at the top of every main-loop pass. Inconsistent local
+# state (claimed without a UUID device-id) cannot authenticate and is
+# reset to unclaimed; has-fetched without claimed is a leftover of an
+# interrupted clear and must not arm the kill-switch for the next
+# identity.
+load_identity() {
+  DEVICE_ID=""
   if [ -s "$DEVICE_ID_FILE" ]; then
     DEVICE_ID="$(head -n1 "$DEVICE_ID_FILE" | tr -d '[:space:]')"
-    log "Device identity: $DEVICE_ID"
-    return 0
   fi
-  log "Registering device with $API_BASE ..."
-  local pub
-  pub="$(openssl pkey -in "$KEY_FILE" -pubout -outform DER | tail -c 32 | basenc --base64url | tr -d '=')"
-  api_post /api/devices/register "{\"publicKey\":\"$pub\"}"
-  if [ "$HTTP_CODE" != "200" ]; then
-    log "ERROR: register failed (HTTP $HTTP_CODE): $HTTP_BODY"
-    exit 1
+  if [ -f "$CLAIMED_FLAG" ]; then
+    if [[ "$DEVICE_ID" =~ $UUID_RE ]]; then
+      log "Device identity: $DEVICE_ID"
+    else
+      log "claimed flag without a valid device-id -- resetting to unclaimed"
+      clear_identity
+    fi
+  else
+    rm -f "$FETCHED_FLAG"
   fi
-  DEVICE_ID="$(printf '%s' "$HTTP_BODY" | json_field deviceId)"
-  if [ -z "$DEVICE_ID" ]; then
-    log "ERROR: register returned no deviceId: $HTTP_BODY"
-    exit 1
+}
+
+# Install-time Ed25519 public key, raw 32 bytes, base64url no pad.
+public_key_b64url() {
+  if [ -z "$PUBLIC_KEY" ]; then
+    PUBLIC_KEY="$(openssl pkey -in "$KEY_FILE" -pubout -outform DER | tail -c 32 | basenc --base64url | tr -d '=')"
   fi
-  printf '%s\n' "$DEVICE_ID" > "$DEVICE_ID_FILE"
-  chmod 0644 "$DEVICE_ID_FILE"
-  log "Device registered: $DEVICE_ID"
+  printf '%s' "$PUBLIC_KEY"
 }
 
 # -- 3. Claim gate (pre-pair idle; no token polling) --------------
@@ -213,35 +250,83 @@ ensure_identity() {
 # volumio drops (local stat only, zero network). Claim failures back
 # off (doubling, 60s cap) so a code-spamming volumio can't make this
 # wrapper hammer the API.
+#
+# T72 D-1: each attempt re-registers the SAME install-time public key
+# (register is mint-only, T60: the server mints a fresh deviceId; the
+# key is the identity) and claims with that id. A staged key the sweep
+# aged out (7 days) can no longer strand a device. Failed attempts leave
+# staged rows the sweep removes.
+#
+# Sets CLAIM_STAGE (register|challenge|claim) + HTTP_CODE of the last
+# call made.
+claim_attempt() {
+  local code="$1" id
+  CLAIM_STAGE=register
+  api_post /api/devices/register "{\"publicKey\":\"$(public_key_b64url)\"}"
+  [ "$HTTP_CODE" = "200" ] || return 0
+  id="$(printf '%s' "$HTTP_BODY" | json_field deviceId)"
+  if ! [[ "$id" =~ $UUID_RE ]]; then
+    log "register returned no usable deviceId: $HTTP_BODY"
+    HTTP_CODE=000
+    return 0
+  fi
+  DEVICE_ID="$id"
+  printf '%s\n' "$DEVICE_ID" > "$DEVICE_ID_FILE"
+  chmod 0644 "$DEVICE_ID_FILE"
+  log "Registered for this claim attempt: $DEVICE_ID"
+  CLAIM_STAGE=challenge
+  get_signed_challenge || return 0
+  CLAIM_STAGE=claim
+  api_post /api/devices/claim \
+    "{\"code\":\"$code\",\"deviceId\":\"$DEVICE_ID\",\"challenge\":\"$CHALLENGE\",\"signature\":\"$SIGNATURE\"}"
+}
+
+# Did the server never evaluate the code? (network/timeout, rate limit,
+# 5xx incl. the fail-closed limiter's 503 -- at any stage.) Then the
+# code is KEPT and retried with a fresh register + challenge after
+# backoff, until PAIR_CODE_TTL. A claim 4xx (the uniform 400) consumes
+# it.
+code_not_evaluated() {
+  case "$HTTP_CODE" in
+    000|429|5??) return 0 ;;
+  esac
+  [ "$CLAIM_STAGE" != "claim" ]
+}
+
 claim_gate() {
-  [ -f "$CLAIMED_FLAG" ] && return 0
   log "Not claimed -- waiting for pairing code at $PAIR_DIR/code"
-  status_write idle "waiting for pairing code"
-  local backoff=5 code
-  while [ ! -f "$CLAIMED_FLAG" ]; do
+  status_write idle "${1:-waiting for pairing code}"
+  local backoff=5 code="" code_at=0
+  while :; do
     if [ -f "$PAIR_DIR/code" ]; then
       code="$(head -c 32 "$PAIR_DIR/code" | tr -cd 'A-Za-z0-9' | tr 'a-z' 'A-Z')"
       rm -f "$PAIR_DIR/code"
-      status_write claiming "code received"
-      if [ -n "$code" ] && get_signed_challenge; then
-        api_post /api/devices/claim \
-          "{\"code\":\"$code\",\"deviceId\":\"$DEVICE_ID\",\"challenge\":\"$CHALLENGE\",\"signature\":\"$SIGNATURE\"}"
-        if [ "$HTTP_CODE" = "200" ]; then
-          touch "$CLAIMED_FLAG"
-          log "Claim succeeded -- device paired"
-          break
-        fi
-        log "Claim failed (HTTP $HTTP_CODE): $HTTP_BODY"
-        status_write error "claim failed HTTP $HTTP_CODE"
-      else
-        log "Claim prep failed (bad code or challenge unavailable)"
-        status_write error "claim prep failed"
+      code_at=$SECONDS
+      if [ -z "$code" ]; then
+        status_write error "claim prep failed (empty code)"
+        continue
       fi
-      sleep "$backoff"
-      backoff=$(( backoff * 2 )); if [ "$backoff" -gt 60 ]; then backoff=60; fi
-    else
+    elif [ -z "$code" ]; then
       sleep 5
+      continue
     fi
+    status_write claiming "code received"
+    claim_attempt "$code"
+    if [ "$CLAIM_STAGE" = "claim" ] && [ "$HTTP_CODE" = "200" ]; then
+      touch "$CLAIMED_FLAG"
+      log "Claim succeeded -- device paired"
+      return 0
+    fi
+    if code_not_evaluated && [ $(( SECONDS - code_at )) -lt "$PAIR_CODE_TTL" ]; then
+      log "Claim not evaluated ($CLAIM_STAGE HTTP $HTTP_CODE) -- keeping code, retry in ${backoff}s"
+      status_write claiming "server busy -- retrying"
+    else
+      log "Claim failed ($CLAIM_STAGE HTTP $HTTP_CODE): $HTTP_BODY"
+      status_write error "claim failed HTTP $HTTP_CODE"
+      code=""
+    fi
+    sleep "$backoff"
+    backoff=$(( backoff * 2 )); if [ "$backoff" -gt 60 ]; then backoff=60; fi
   done
 }
 
@@ -313,27 +398,70 @@ conn_epoch_changed() {
   return 0
 }
 
+# T72 D-1: called after a revoke 401, with the tunnel already DOWN
+# (the 401 is the kill-switch; fail closed). Identity is kept while
+# confirming. After REVOKE_CONFIRM_DELAY, a fresh challenge + token
+# fetch decides (CONFIRM_RESULT):
+#   cleared  second 401: identity cleared, back to idle
+#   ok       200: spurious 401; token/name/epoch set, resume
+#   token    503: authed, so not revoked; back to the token loop
+# Anything else is inconclusive: retry at the same pace, never clear.
+confirm_revoke() {
+  log "Device REVOKED by server (401) -- tunnel stopped; confirming in ${REVOKE_CONFIRM_DELAY}s"
+  status_write revoked "verifying with server"
+  while :; do
+    sleep "$REVOKE_CONFIRM_DELAY"
+    fetch_token
+    case "$TOKEN_RESULT" in
+      revoked)
+        log "Revoke CONFIRMED (second 401) -- clearing identity; re-pair with a new code"
+        clear_identity
+        IDLE_DETAIL="access revoked -- enter a new pairing code"
+        CONFIRM_RESULT=cleared
+        return 0
+        ;;
+      ok)
+        log "Revoke NOT confirmed (200) -- resuming"
+        CONFIRM_RESULT=ok
+        return 0
+        ;;
+      retry)
+        log "Revoke NOT confirmed (503, authenticated) -- back to token loop"
+        CONFIRM_RESULT=token
+        return 0
+        ;;
+      *)
+        log "Revoke confirmation inconclusive ($TOKEN_RESULT, HTTP $HTTP_CODE) -- identity kept, retrying"
+        ;;
+    esac
+  done
+}
+
 #   ok              -> tunnel token held, baseline epoch recorded
 #   malformed/other -> exit 1 (systemd restarts)
-#   revoked         -> kill-switch: exit 0 (no systemd restart)
+#   revoked         -> confirm_revoke (D-1): cleared -> LOOP_NEXT=claim;
+#                      ok -> token held; token(503) -> keep looping
 #   unauth          -> log + slow retry (should not occur under the
-#                      claim gate; never exit on it)
+#                      claim gate; never clears anything)
 #   retry/nochallenge -> backoff
 acquire_token() {
   status_write waiting-tunnel "claimed; fetching token"
   local backoff=5
   while :; do
     fetch_token
+    if [ "$TOKEN_RESULT" = "revoked" ]; then
+      confirm_revoke
+      case "$CONFIRM_RESULT" in
+        cleared) LOOP_NEXT=claim; return 0 ;;
+        ok)      TOKEN_RESULT=ok ;;
+        token)   status_write waiting-tunnel "tunnel not provisioned"; continue ;;
+      esac
+    fi
     case "$TOKEN_RESULT" in
       ok)
         touch "$FETCHED_FLAG"
         conn_epoch_changed "$NEW_EPOCH" || true
         return 0
-        ;;
-      revoked)
-        log "Device REVOKED by server (401) -- stopping. Re-pair to restore."
-        status_write revoked "server kill-switch"
-        exit 0
         ;;
       unauth)
         log "401 before first fetch (unexpected under claim gate) -- slow retry"
@@ -403,7 +531,9 @@ restart_tunnel() {
 #                     connEpoch (T72 R-a) restarts cloudflared with
 #                     THIS response's token, dropping sockets opened
 #                     under a revoked/expired session
-#   revoked        -> kill cloudflared, status revoked, exit 0
+#   revoked        -> kill cloudflared NOW, then confirm_revoke (D-1):
+#                     cleared -> back to idle (LOOP_NEXT=claim); ok ->
+#                     restart with the new token; 503 -> token loop
 #   anything else  -> cloud-side trouble; NEVER sever a healthy tunnel;
 #                     next poll after RECHECK_RETRY
 # If cloudflared exits on its own (e.g. tunnel deleted server-side),
@@ -414,8 +544,6 @@ supervise() {
   log "Token acquired -- starting cloudflared (supervised)"
   status_write running "tunnel starting"
   start_tunnel
-  # Expanded at signal time, so it always stops the CURRENT child.
-  trap 'stop_tunnel; exit 0' TERM INT
   local poll_start next=$(( SECONDS + RECHECK_INTERVAL ))
   while :; do
     while [ "$SECONDS" -lt "$next" ]; do
@@ -439,10 +567,18 @@ supervise() {
         status_write running "tunnel healthy"
         ;;
       revoked)
-        log "Device REVOKED by server (401) -- stopping tunnel. Re-pair to restore."
         stop_tunnel
-        status_write revoked "server kill-switch"
-        exit 0
+        confirm_revoke
+        case "$CONFIRM_RESULT" in
+          cleared) LOOP_NEXT=claim; return 0 ;;
+          token)   LOOP_NEXT=token; return 0 ;;
+        esac
+        # Spurious 401: fresh tunnel with the token just fetched; its
+        # epoch is the new baseline.
+        CONN_EPOCH="$NEW_EPOCH"
+        start_tunnel
+        status_write running "tunnel healthy"
+        next=$(( SECONDS + RECHECK_INTERVAL ))
         ;;
       *)
         log "recheck inconclusive ($TOKEN_RESULT, HTTP $HTTP_CODE) -- tunnel stays up, retry in ${RECHECK_RETRY}s"
@@ -455,10 +591,22 @@ supervise() {
 main() {
   ensure_cloudflared
   load_api_base
-  ensure_identity
-  claim_gate
-  acquire_token
-  supervise
+  # Expanded at signal time, so it always stops the CURRENT child (or
+  # nothing, when no tunnel is running).
+  trap 'stop_tunnel; exit 0' TERM INT
+  while :; do
+    LOOP_NEXT=""
+    load_identity
+    if [ ! -f "$CLAIMED_FLAG" ]; then
+      claim_gate "${IDLE_DETAIL:-}"
+      IDLE_DETAIL=""
+      DEVICE_NAME=""
+      CONN_EPOCH=""
+    fi
+    acquire_token
+    [ "$LOOP_NEXT" = "claim" ] && continue
+    supervise
+  done
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

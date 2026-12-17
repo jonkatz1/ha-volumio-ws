@@ -109,7 +109,9 @@ chmod 0775 "$PAIR_DIR"
 # -- 5. Hardened systemd unit (systemd 252) -----------------------
 # Runs the wrapper as litgui-tunnel, never root. Restart=on-failure
 # honors the wrapper's exit semantics: nonzero -> retry (transient/
-# network); exit 0 on 401 -> STOP (server kill-switch, no hammering).
+# network); exit 0 on SIGTERM -> stopped. A server revoke no longer
+# exits (T72 D-1): the wrapper kills the tunnel, confirms the 401 and
+# returns to idle, waiting for a new pairing code.
 UNIT_FILE="/etc/systemd/system/litgui-tunnel.service"
 cat > "$UNIT_FILE" << 'UNIT'
 [Unit]

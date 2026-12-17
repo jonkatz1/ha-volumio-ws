@@ -14,7 +14,9 @@
 set -u
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-WRAPPER="$(cd "$HERE/../.." && pwd)/plugin/litgui-tunnel-wrapper.sh"
+# WRAPPER_UNDER_TEST: run the cases against another copy (e.g. an older
+# revision, to show a case catches the old behaviour).
+WRAPPER="${WRAPPER_UNDER_TEST:-$(cd "$HERE/../.." && pwd)/plugin/litgui-tunnel-wrapper.sh}"
 PASS=0
 FAIL=0
 FAILED=()
@@ -203,15 +205,212 @@ case_pre_first_fetch_401_never_clears() {
   check "status error 401 pre-first-fetch" wait_for 5 eval '[ "$(status_get detail)" = "401 pre-first-fetch" ]'
   check "identity kept" test -f "$T/state/claimed" -a -s "$T/state/device-id"
   check "no tunnel started" test "$(cf_starts)" = 0
+  check "never entered revoke confirmation" eval '! grep -q "Revoke" "$T/wrapper.log"'
 }
 
-case_revoke_exits() {
+# -- D-1 ---------------------------------------------------------------------
+# Trace every status write and every token fetch (virtual time + whether
+# the claimed flag existed at that moment).
+D1_TRACE='eval "orig_$(declare -f status_write)"; status_write() { echo "$1|${2:-}" >> "$T/status.trace"; orig_status_write "$@"; }
+eval "orig_$(declare -f fetch_token)"; fetch_token() { echo "$SECONDS $([ -f "$CLAIMED_FLAG" ] && echo claimed || echo unclaimed)" >> "$T/polls"; orig_fetch_token; }'
+traced() { grep -qxF -- "$1" "$T/status.trace" 2>/dev/null; }
+identity_intact() { [ -f "$T/state/claimed" ] && [ -f "$T/state/has-fetched" ] && [ -s "$T/state/device-id" ]; }
+identity_cleared() { [ ! -e "$T/state/claimed" ] && [ ! -e "$T/state/has-fetched" ] && [ ! -e "$T/state/device-id" ]; }
+poll_line() { sed -n "${1}p" "$T/polls"; }
+req_field() {  # req_field <endpoint> <n> <field>: field of the n-th request body
+  grep "\"ep\":\"$1\"" "$T/stub/requests.jsonl" | sed -n "${2}p" |
+    node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const r=JSON.parse(s);process.stdout.write(String(r.req[process.argv[1]]??""))})' "$3"
+}
+req_status() { grep "\"ep\":\"$1\"" "$T/stub/requests.jsonl" | sed -n "${2}p" | sed -n 's/.*"status":\([0-9]*\).*/\1/p'; }
+total_reqs() { wc -l < "$T/stub/requests.jsonl"; }
+
+case_revoke_confirmed_returns_idle() {
+  WRAPPER_EXTRA="$D1_TRACE"
   pair_running || { bad "setup pair"; return; }
+  local id; id="$(device_id)"
+  ctl revoke "{\"deviceId\":\"$id\"}" > /dev/null
+  check "back to idle after the second 401" wait_for 40 eval 'state_is idle && traced "idle|access revoked -- enter a new pairing code"'
+  check "first 401 reported as revoked while confirming" traced "revoked|verifying with server"
+  check "tunnel stopped" cf_none_running
+  check "identity cleared (claimed, has-fetched, device-id)" identity_cleared
+  check "two token 401s" test "$(reqs token 401)" = 2
+  local n; n="$(grep -c . "$T/polls")"
+  check "identity intact at the confirmation fetch" eval '[ "$(poll_line '"$n"' | cut -d" " -f2)" = claimed ]'
+  local d=$(( $(poll_line "$n" | cut -d' ' -f1) - $(poll_line $(( n - 1 )) | cut -d' ' -f1) ))
+  check "confirmation ~60s after the first 401 (got $d)" in_range "$d" 60 71
+  check "fresh challenge for the confirmation" test "$(req_field token "$(reqs token)" challenge)" != "$(req_field token $(( $(reqs token) - 1 )) challenge)"
+  check "wrapper keeps running (no exit)" wrapper_alive
+  local before; before="$(total_reqs)"
+  command sleep 1.5
+  check "idle = zero network" test "$(total_reqs)" = "$before"
+  # Re-pair with a new code: same install-time key, new server-minted id.
+  ctl code '{"code":"REPAIR22","name":"Den 2"}' > /dev/null
+  drop_code REPAIR22
+  check "re-paired and running again" wait_for 30 eval 'cf_starts_at_least 2 && state_is running'
+  check "new deviceId" test -n "$(device_id)" -a "$(device_id)" != "$id"
+  check "same public key re-registered" test "$(req_field register 1 publicKey)" = "$(req_field register 2 publicKey)"
+  check "new identity bound server-side" test "$(bound_ids)" = "$(device_id)"
+}
+
+case_revoke_spurious_401_resumes() {
+  WRAPPER_EXTRA="$D1_TRACE"
+  pair_running || { bad "setup pair"; return; }
+  local id; id="$(device_id)"
+  script_token '[{"status":401,"body":{"error":"Unauthorized"}}]'
+  check "tunnel restarted after the confirmation 200" wait_for 40 cf_starts_at_least 2
+  check "first child was killed on the first 401" grep -q "stop pid=$(sed -n 's/^start pid=\([0-9]*\).*/\1/p' "$FAKE_CF_LOG" | head -n1)" "$FAKE_CF_LOG"
+  check "status went revoked, then running" eval 'traced "revoked|verifying with server" && wait_for 10 state_is running'
+  check "identity intact" identity_intact
+  check "same deviceId" test "$(device_id)" = "$id"
+  check "no re-register" test "$(reqs register)" = 1
+}
+
+case_revoke_then_503_keeps_identity() {
+  WRAPPER_EXTRA="$D1_TRACE"
+  pair_running || { bad "setup pair"; return; }
+  script_token '[{"status":401,"body":{"error":"Unauthorized"}},{"status":503,"body":{"error":"Tunnel not provisioned"}}]'
+  check "503 on the confirmation -> token loop -> running again" wait_for 40 eval 'cf_starts_at_least 2 && state_is running'
+  check "token loop status seen" traced "waiting-tunnel|claimed; fetching token"
+  check "identity intact" identity_intact
+}
+
+case_revoke_inconclusive_never_clears() {
+  pair_running || { bad "setup pair"; return; }
+  # recheck: challenge ok + token 401; confirmations: challenge 500,
+  # token 429, token 500, token 402 (stand-in for a future B-1 status),
+  # then a real 200.
+  ctl script '{"endpoint":"challenge","responses":[{"real":true},{"status":500,"body":{}}]}' > /dev/null
+  script_token '[{"status":401,"body":{}},{"status":429,"body":{}},{"status":500,"body":{}},{"status":402,"body":{"error":"future B-1 status"}}]'
+  check "eventually resumes" wait_for 60 eval 'cf_starts_at_least 2 && state_is running'
+  check "never cleared identity" identity_intact
+  check "no re-register" test "$(reqs register)" = 1
+  check "each inconclusive confirmation logged" test "$(grep -c 'Revoke confirmation inconclusive' "$T/wrapper.log")" = 4
+}
+
+case_revoke_on_restart_path() {
+  # Service restarted while revoked (e.g. reboot): the INITIAL token
+  # fetch sees the 401 -> same confirmation -> idle.
+  pair_running || { bad "setup pair"; return; }
+  stop_wrapper
   ctl revoke "{\"deviceId\":\"$(device_id)\"}" > /dev/null
-  check "wrapper exits on revoke" wait_for 30 wrapper_exited
-  check "exit 0" test "$(exit_code)" = 0
-  check "status revoked" state_is revoked
-  check "cloudflared stopped" cf_none_running
+  start_wrapper
+  check "idle with identity cleared" wait_for 40 eval 'state_is idle && identity_cleared'
+  check "no tunnel started on the revoked restart" test "$(cf_starts)" = 1
+  check "wrapper still running" wrapper_alive
+}
+
+case_recheck_429_and_unknown_never_clear() {
+  pair_running || { bad "setup pair"; return; }
+  script_token '[{"status":429,"body":{}},{"status":402,"body":{}},{"status":400,"body":{}}]'
+  check "three odd rechecks consumed" wait_for 40 eval '[ "$(reqs token 429)" = 1 ] && [ "$(reqs token 402)" = 1 ] && [ "$(reqs token 400)" = 1 ]'
+  check "tunnel never touched" test "$(cf_starts)" = 1
+  check "identity intact" identity_intact
+  check "no revoke state" eval '! grep -q "Revoke" "$T/wrapper.log"'
+}
+
+case_boot_inconsistent_state() {
+  touch "$T/state/claimed" "$T/state/has-fetched"   # claimed, no device-id
+  start_wrapper
+  check "reset to idle" wait_for 20 state_is idle
+  check "flags removed" identity_cleared
+  check "no network while idle" test "$(total_reqs)" = 0
+  stop_wrapper
+  rm -f "$T/run/status.json"
+  echo "not-a-uuid" > "$T/state/device-id"; touch "$T/state/claimed"
+  start_wrapper
+  check "non-UUID device-id + claimed -> idle" wait_for 20 eval 'state_is idle && identity_cleared'
+  stop_wrapper
+  rm -f "$T/run/status.json"
+  touch "$T/state/has-fetched"                        # leftover of an interrupted clear
+  start_wrapper
+  check "stray has-fetched without claimed is removed" wait_for 20 eval 'state_is idle && [ ! -e "$T/state/has-fetched" ]'
+}
+
+case_fresh_device_idle_no_network() {
+  start_wrapper
+  check "idle" wait_for 20 state_is idle
+  command sleep 2
+  check "zero requests while idle (no register at launch)" test "$(total_reqs)" = 0
+  check "no device-id yet" test ! -e "$T/state/device-id"
+}
+
+case_reregister_each_attempt() {
+  ctl code '{"code":"GOOD1234","name":"Den"}' > /dev/null
+  start_wrapper
+  drop_code BADC0DE1
+  check "bad code -> error" wait_for 30 eval 'state_is error && [ "$(reqs claim 400)" = 1 ]'
+  local first; first="$(device_id)"
+  drop_code GOOD1234
+  check "good code pairs" wait_for 30 cf_starts_at_least 1
+  check "two registrations, same public key" eval '[ "$(reqs register 200)" = 2 ] && [ "$(req_field register 1 publicKey)" = "$(req_field register 2 publicKey)" ]'
+  check "new deviceId per attempt (device-id updated)" test -n "$first" -a "$(device_id)" != "$first"
+  check "claim used the new id" test "$(req_field claim 2 deviceId)" = "$(device_id)"
+  check "bad code not retried" test "$(reqs claim)" = 2
+}
+
+case_stale_staged_key() {
+  # Legacy state: registered long ago (device-id on disk, not claimed),
+  # then the sweep aged the staged key out. Old wrapper: claim with the
+  # stale id -> uniform 400 forever. New: re-register first -> pairs.
+  local old
+  old="$(curl -s -X POST "$BASE/api/devices/register" -H 'Content-Type: application/json' \
+    -d "{\"publicKey\":\"$(openssl pkey -in "$T/state/device.key" -pubout -outform DER | tail -c 32 | basenc --base64url | tr -d '=')\"}" |
+    sed -n 's/.*"deviceId":"\([^"]*\)".*/\1/p')"
+  echo "$old" > "$T/state/device-id"
+  ctl forget-staged > /dev/null
+  ctl code '{"code":"STALE123","name":"Den"}' > /dev/null
+  start_wrapper
+  drop_code STALE123
+  check "pairs despite the swept staged key" wait_for 30 eval 'cf_starts_at_least 1 && state_is running'
+  check "claimed with a fresh id, not the stale one" test "$(device_id)" != "$old" -a "$(req_field claim 1 deviceId)" = "$(device_id)"
+}
+
+case_claim_503_keeps_code() {
+  WRAPPER_EXTRA="$D1_TRACE"
+  ctl code '{"code":"KEEP1234","name":"Den"}' > /dev/null
+  ctl script '{"endpoint":"claim","responses":[{"status":503,"body":{"error":"Service unavailable"}}]}' > /dev/null
+  start_wrapper
+  drop_code KEEP1234
+  check "pairs on the retry without a new code" wait_for 30 eval 'cf_starts_at_least 1 && state_is running'
+  check "two claims, same code" eval '[ "$(reqs claim)" = 2 ] && [ "$(req_field claim 1 code)" = KEEP1234 ] && [ "$(req_field claim 2 code)" = KEEP1234 ]'
+  check "first 503, second 200" test "$(req_status claim 1)$(req_status claim 2)" = "503200"
+  check "fresh challenge for the retry" test "$(req_field claim 1 challenge)" != "$(req_field claim 2 challenge)"
+  check "fresh register for the retry" test "$(reqs register)" = 2
+  check "status said retrying, never error" eval 'traced "claiming|server busy -- retrying" && ! grep -q "^error|" "$T/status.trace"'
+}
+
+case_claim_not_evaluated_variants_keep_code() {
+  ctl code '{"code":"KEEP5678","name":"Den"}' > /dev/null
+  ctl script '{"endpoint":"register","responses":[{"status":503,"body":{}}]}' > /dev/null
+  ctl script '{"endpoint":"challenge","responses":[{"status":429,"body":{}}]}' > /dev/null
+  ctl script '{"endpoint":"claim","responses":[{"status":429,"body":{}},{"status":502,"body":{}}]}' > /dev/null
+  start_wrapper
+  drop_code KEEP5678
+  check "register 503, challenge 429, claim 429, claim 502 all keep the code" wait_for 60 eval 'cf_starts_at_least 1 && state_is running'
+  check "three claims sent, all with the same code" eval '[ "$(reqs claim)" = 3 ] && [ "$(req_field claim 3 code)" = KEEP5678 ]'
+}
+
+case_claim_400_discards_code() {
+  ctl code '{"code":"GONE1234","name":"Den"}' > /dev/null
+  ctl script '{"endpoint":"claim","responses":[{"status":400,"body":{"error":"Invalid or expired pairing code"}}]}' > /dev/null
+  start_wrapper
+  drop_code GONE1234
+  check "error after the 400" wait_for 30 eval 'state_is error && [ "$(reqs claim)" = 1 ]'
+  command sleep 1.5
+  check "code discarded (no retry)" test "$(reqs claim)" = 1
+  check "not paired" test ! -e "$T/state/claimed"
+}
+
+case_claim_kept_code_expires() {
+  WRAPPER_EXTRA='PAIR_CODE_TTL=100'
+  ctl code '{"code":"SLOW1234","name":"Den"}' > /dev/null
+  ctl script '{"endpoint":"claim","responses":[{"status":503,"body":{}},{"status":503,"body":{}},{"status":503,"body":{}},{"status":503,"body":{}},{"status":503,"body":{}},{"status":503,"body":{}},{"status":503,"body":{}},{"status":503,"body":{}}]}' > /dev/null
+  start_wrapper
+  drop_code SLOW1234
+  check "gives up with error after the code TTL" wait_for 60 eval 'state_is error'
+  local n; n="$(reqs claim)"
+  command sleep 1.5
+  check "no further attempts after giving up ($n claims)" test "$(reqs claim)" = "$n" -a "$n" -ge 3 -a "$n" -lt 8
 }
 
 # -- L-6 -----------------------------------------------------------------
@@ -417,7 +616,6 @@ ALL_CASES=(
   child_exit_restarts_service
   sigterm_stops_tunnel
   pre_first_fetch_401_never_clears
-  revoke_exits
   l6_quote_reproduction
   l6_names
   l6_invalid_name_dropped
@@ -432,6 +630,20 @@ ALL_CASES=(
   ra_hung_request_bounded
   ra_schedule_and_retry
   ra_fixed_deadline
+  revoke_confirmed_returns_idle
+  revoke_spurious_401_resumes
+  revoke_then_503_keeps_identity
+  revoke_inconclusive_never_clears
+  revoke_on_restart_path
+  recheck_429_and_unknown_never_clear
+  boot_inconsistent_state
+  fresh_device_idle_no_network
+  reregister_each_attempt
+  stale_staged_key
+  claim_503_keeps_code
+  claim_not_evaluated_variants_keep_code
+  claim_400_discards_code
+  claim_kept_code_expires
 )
 
 CASES=("$@")
