@@ -38,9 +38,13 @@
 //       {"error":"Service temporarily unavailable"} + Retry-After: 5
 //
 // Test control (JSON POST bodies):
-//   /__ctl/code    {code, name, ttlMs?, unverified?}  issue a code (reissue: same text again)
+//   /__ctl/code    {code, name, ttlMs?, unverified?}  issue a code. Decision 9: a
+//                                              text is never reissued -- every issued
+//                                              text is tombstoned; issuing it again
+//                                              -> 409 {"error":"tombstoned"}, no change
 //   /__ctl/verify  {code}                     mark the code's owner verified
-//   /__ctl/sweep-codes                        delete every consumed code row
+//   /__ctl/sweep-codes                        delete every consumed code row (the
+//                                              tombstone stays)
 //   /__ctl/auth    {origin?, v0?}             configured device-auth origin; v0 accepted
 //   /__ctl/script  {endpoint, responses:[...], replace?} queue overrides (replace: drop the
 //                                              queued ones first); entries:
@@ -93,6 +97,7 @@ const staged = new Map(); // deviceId -> pubkey b64url
 const bound = new Map(); // deviceId -> {pub, token, name, epoch, codeMac}
 const challenges = new Map(); // deviceId -> Map(challenge -> expiresAt)
 const codes = new Map(); // code -> {iid, name, claimed, claimedBy, expiresAt, unverified}
+const tombstones = new Set(); // every normalised code text ever issued (decision 9)
 let issuance = 0;
 let batchFaults = 0;
 const scripts = new Map(); // endpoint -> [entries]
@@ -197,7 +202,8 @@ function real(endpoint, body, entry) {
       if (!consume(body.deviceId, body.challenge)) return [401, { error: "Unauthorized" }];
       if (!dev.token) {
         // C3: provisioning attempt only when the per-device limit allows.
-        let retryAfter = 5;
+        // T69 round 3: one provisioning attempt per device per 60 s.
+        let retryAfter = 60;
         const pv = provisioning.get(body.deviceId);
         if (pv) {
           const now = Date.now();
@@ -365,7 +371,10 @@ const server = http.createServer((req, res) => {
     if (url.pathname.startsWith("/__ctl/")) {
       const op = url.pathname.slice(7);
       if (op === "code") {
-        codes.set(normCode(body.code), {
+        const n = normCode(body.code);
+        if (tombstones.has(n)) return send(res, 409, { error: "tombstoned" });
+        tombstones.add(n);
+        codes.set(n, {
           iid: ++issuance, name: body.name ?? "Test Device", claimed: false, claimedBy: null,
           expiresAt: body.ttlMs ? Date.now() + body.ttlMs : 0, unverified: !!body.unverified,
         });

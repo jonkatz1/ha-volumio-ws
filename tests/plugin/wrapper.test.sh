@@ -1084,14 +1084,18 @@ case_r4_contract_invariants() {
   ctl sweep-codes > /dev/null
   out="$(stub_session "claim $id1 GOOD0001")"
   check "replay after the code row was swept: 200" eval '[ "${out%% *}" = 200 ] && [ "$(code_claimed GOOD0001)" = gone ]'
-  ctl code '{"code":"GOOD0001","name":"Other owner"}' > /dev/null
+  out="$(ctl code '{"code":"GOOD0001","name":"Other owner"}')"
+  check "a swept code text is never reissued (tombstone, decision 9)" test "$out" = '{"error":"tombstoned"}'
   out="$(stub_session "claim $id1 GOOD0001")"
-  check "replay after the code text was REISSUED: 200, reissued row untouched" eval '[ "${out%% *}" = 200 ] && [ "$(code_claimed GOOD0001)" = false ] && [ "$(commits_for "$id1")" = 1 ]'
+  check "replay after the refused reissue: still 200, one commit" eval '[ "${out%% *}" = 200 ] && [ "$(code_claimed GOOD0001)" = gone ] && [ "$(commits_for "$id1")" = 1 ]'
   id2="$(stub_session 'register')"
   out="$(stub_session "claim $id2 GOOD0001")"
-  check "the reissued code still works for another device" test "${out%% *}" = 200
+  check "the swept, tombstoned code is code_invalid for another device" test "$out" = "400 $CI"
+  ctl code '{"code":"CONS0001","name":"Den"}' > /dev/null
+  out="$(stub_session "claim $id2 CONS0001")"
+  check "a fresh code pairs the other device" test "${out%% *}" = 200
   local id3; id3="$(stub_session 'register')"
-  out="$(stub_session "claim $id3 GOOD0001")"
+  out="$(stub_session "claim $id3 CONS0001")"
   check "code consumed by a different device: 400 code_invalid" test "$out" = "400 $CI"
   # C3: unprovisioned claim -> hostname null.
   ctl code '{"code":"NOTU0001","name":"Den"}' > /dev/null
@@ -1302,7 +1306,8 @@ case_r5_stub_delayed_claim_bound_to_issuance() {
   local CI='{"error":"code_invalid"}' id out
   id="$(stub_session 'register')"
   # Held request for issuance 1; the code expires; a retry gets terminal
-  # code_invalid; the text is reissued; the held request must not bind.
+  # code_invalid; reissuing the text is refused (tombstone); the held
+  # request must not bind.
   local t0=$SECONDS
   ctl code '{"code":"DLAY01","name":"Den","ttlMs":6000}' > /dev/null
   ctl script '{"endpoint":"claim","responses":[{"real":true,"commitDelayMs":12000}]}' > /dev/null
@@ -1312,10 +1317,11 @@ case_r5_stub_delayed_claim_bound_to_issuance() {
   while [ $(( SECONDS - t0 )) -lt 7 ]; do command sleep 0.2; done   # issuance 1 expired
   out="$(stub_session "claim $id DLAY01")"
   check "retry after expiry: terminal 400 code_invalid" test "$out" = "400 $CI"
-  ctl code '{"code":"DLAY01","name":"Other owner"}' > /dev/null
+  out="$(ctl code '{"code":"DLAY01","name":"Other owner"}')"
+  check "reissuing the expired text is refused (tombstone)" test "$out" = '{"error":"tombstoned"}'
   wait "$held"
-  check "the held request does NOT bind (issuance 1 is gone)" test "$(cat "$T/held.out")" = "400 $CI"
-  check "no binding, reissued code untouched" eval '[ "$(bound_mac "$id")" = none ] && [ "$(code_claimed DLAY01)" = false ] && [ "$(commits_for "$id")" = 0 ]'
+  check "the held request does NOT bind (issuance 1 expired)" test "$(cat "$T/held.out")" = "400 $CI"
+  check "no binding, expired code never burned" eval '[ "$(bound_mac "$id")" = none ] && [ "$(code_claimed DLAY01)" = false ] && [ "$(commits_for "$id")" = 0 ]'
 }
 
 # -- Round 6: signed transcript v1 (decision 10) -----------------------------
@@ -1429,6 +1435,50 @@ case_r6_v1_relay_preview_to_prod() {
   out="$(SESSION_BASE="$prod" stub_session "challenge_for $id token; send_token $id")"
   check "control: prod-origin token proof: 200" test "$out" = 200
   kill "$stub2" 2>/dev/null || true; wait "$stub2" 2>/dev/null || true
+}
+
+# -- Round 6: tombstones (decision 9), unverified owner (decision 8) ---------
+case_r6_tombstone_reentered_expired_code() {
+  # A claim never confirmed (503s) outlives its code's issuance; the text
+  # is never reissued, so re-entering it is code_invalid (terminal) and
+  # the wrapper drops that deviceId; the next code registers afresh.
+  WRAPPER_EXTRA="PAIR_CODE_TTL=40; $D1_TRACE"
+  ctl code '{"code":"TOMB1234","name":"Den","ttlMs":2000}' > /dev/null
+  local t0=$SECONDS out old
+  ctl script '{"endpoint":"claim","responses":['"$(n503 12)"']}' > /dev/null
+  start_wrapper
+  drop_code TOMB1234
+  check "unconfirmed claim expires locally (ambiguous)" wait_for 40 eval '[ "$(claim_field 2)" = expired ] && [ "$(claim_field 9)" = 1 ]'
+  old="$(claim_field 4)"
+  while [ $(( SECONDS - t0 )) -lt 3 ]; do command sleep 0.2; done   # issuance expired server-side
+  out="$(ctl code '{"code":"TOMB1234","name":"Other owner"}')"
+  check "the stub refuses to reissue the text" test "$out" = '{"error":"tombstoned"}'
+  ctl script '{"endpoint":"claim","responses":[],"replace":true}' > /dev/null
+  local n; n="$(reqs claim)"
+  drop_code TOMB1234
+  check "re-entered old code: retried for the same deviceId, then 400 code_invalid" \
+    wait_for 30 eval 'log_has "Same code as an unconfirmed claim" && [ "$(reqs claim 400)" = 1 ] && state_is error'
+  check "that claim was for the old deviceId" test "$(req_field claim $(( n + 1 )) deviceId)" = "$old"
+  check "terminal: record (code -> deviceId) dropped, nothing committed" eval '[ ! -e "$T/state/claim" ] && [ "$(commits_for "$old")" = 0 ] && log_has "Claim rejected (HTTP 400)"'
+  ctl code '{"code":"NEXT1234","name":"Den"}' > /dev/null
+  drop_code NEXT1234
+  check "next code: new register, new deviceId, pairs" wait_for 30 eval 'cf_starts_at_least 1 && state_is running'
+  check "the dropped deviceId is not reused" eval '[ "$(reqs register)" = 2 ] && [ "$(device_id)" != "$old" ] && [ "$(req_field claim "$(reqs claim)" deviceId)" = "$(device_id)" ]'
+}
+
+case_r6_unverified_owner_terminal() {
+  # Decision 8: an unverified owner's code is 400 code_invalid -- terminal
+  # for the wrapper, nothing burned or bound; verifying later changes
+  # nothing for that deviceId.
+  ctl code '{"code":"UNVR1234","name":"Den","unverified":true}' > /dev/null
+  start_wrapper
+  drop_code UNVR1234
+  check "400 code_invalid -> pairable error" wait_for 30 eval 'state_is error && [ "$(reqs claim 400)" = 1 ]'
+  local id; id="$(device_id)"
+  check "record dropped; code not burned; nothing bound" eval '[ ! -e "$T/state/claim" ] && [ "$(code_claimed UNVR1234)" = false ] && [ "$(commits_for "$id")" = 0 ]'
+  ctl verify '{"code":"UNVR1234"}' > /dev/null
+  command sleep 1.5
+  check "no further claim for that deviceId" test "$(reqs claim)" = 1
 }
 
 case_r5_stub_expiry_in_burn() {
@@ -1994,6 +2044,8 @@ ALL_CASES=(
   r6_v1_wrapper_pairs
   r6_v1_rejections
   r6_v1_relay_preview_to_prod
+  r6_tombstone_reentered_expired_code
+  r6_unverified_owner_terminal
   backward_clock_step_ignored
   argv_has_no_secrets
   confirm_200_without_epoch_keeps_baseline
