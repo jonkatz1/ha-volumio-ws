@@ -133,14 +133,29 @@ let verifierStore = null;
 // "store" that is malformed or differs from this database's store gets
 // the generic 503 BEFORE signature verification or challenge
 // consumption -- never a 400/401. Absent: unchanged (older wrappers).
+// As production (lib/device-auth.js storeEchoMismatch): only a non-null,
+// non-array object can carry the member; primitives and arrays have none.
 const STORE_RE = /^[A-Za-z0-9_-]{16,128}$/;
+const isObject = (b) => b !== null && typeof b === "object" && !Array.isArray(b);
 const requireStoreEcho = (body) => {
-  if (!("store" in body)) return;
+  if (!isObject(body) || !Object.hasOwn(body, "store")) return;
   const own = verifierStore ?? storeId;
   if (typeof body.store !== "string" || !STORE_RE.test(body.store) || body.store !== own) {
     throw new Fault("store mismatch");
   }
 };
+// Claim/token body admission, as production (claim.js / token.js): the
+// origin check (503) comes first, then invalid JSON -> 400 "Invalid
+// JSON"; a JSON value that is not an object (number, string, boolean,
+// null, array) has no fields: claim -> 400 auth_failed, token -> 400
+// "deviceId is required". null = admitted (an object).
+function admission(endpoint, body, badJson) {
+  if (endpoint !== "claim" && endpoint !== "token") return null;
+  if (!badJson && isObject(body)) return null;
+  if (!ORIGIN_RE.test(authOrigin)) return [503, MIDDLEWARE_503, { "Retry-After": "5" }];
+  if (badJson) return [400, { error: "Invalid JSON" }];
+  return endpoint === "claim" ? [400, AUTH_FAILED] : [400, { error: "deviceId is required" }];
+}
 // T69 round 4: an unset or malformed configured origin is a configuration
 // failure -> generic 503 on challenge, claim and token, never 401 (http
 // allowed here only because the stub listens on plain http).
@@ -412,10 +427,13 @@ const server = http.createServer((req, res) => {
   req.on("data", (c) => (raw += c));
   req.on("end", async () => {
     let body = {};
+    // (an empty body is invalid JSON to production's request.json())
+    let badJson = !raw;
     try {
       body = raw ? JSON.parse(raw) : {};
     } catch {
       body = { __raw: raw };
+      badJson = true;
     }
     const url = new URL(req.url, "http://stub");
     if (url.pathname.startsWith("/__ctl/")) {
@@ -470,9 +488,9 @@ const server = http.createServer((req, res) => {
     const m = /^\/api\/devices\/(register|challenge|claim|token)$/.exec(url.pathname);
     if (req.method !== "POST" || !m) return send(res, 404, { error: "not found" });
     res.on("close", () => {
-      if (!res.writableEnded) logEvent({ ep: "client-gone", of: m[1], deviceId: body.deviceId });
+      if (!res.writableEnded) logEvent({ ep: "client-gone", of: m[1], deviceId: isObject(body) ? body.deviceId : undefined });
     });
-    const [status, out, headers, opts] = await respond(m[1], body);
+    const [status, out, headers, opts] = admission(m[1], body, badJson) ?? (await respond(m[1], body));
     fs.appendFileSync(logFile, JSON.stringify({ t: Date.now(), ep: m[1], status, req: body }) + "\n");
     send(res, status, out, headers, opts);
   });

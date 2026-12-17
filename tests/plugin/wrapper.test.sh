@@ -1828,6 +1828,32 @@ case_r9_stub_store_echo() {
   check "token without a store member: unchanged (200)" test "$out" = 200
 }
 
+# -- Round 10: stub body admission matches production ------------------------
+raw_post() {  # raw_post <endpoint> <raw body> -> "<status> <body>"
+  local out
+  out="$(printf '%s' "$2" | curl -s -X POST "$BASE/api/devices/$1" -H 'Content-Type: application/json' --data-binary @- -w '\n%{http_code}')"
+  printf '%s %s' "${out##*$'\n'}" "${out%$'\n'*}"
+}
+
+case_r10_stub_non_object_bodies() {
+  local b ep out other='OTHERSTOREOTHERSTOREOTHERSTOREOTHERSTOREOTH'
+  for b in '5' '"x"' 'true' 'null' '[]' "[{\"store\":\"$other\"}]"; do
+    out="$(raw_post claim "$b")"
+    check "claim body $b: 400 auth_failed (no store member on a non-object)" test "$out" = '400 {"error":"auth_failed"}'
+    out="$(raw_post token "$b")"
+    check "token body $b: 400 deviceId is required" test "$out" = '400 {"error":"deviceId is required"}'
+  done
+  for ep in claim token; do
+    check "$ep invalid JSON: 400 Invalid JSON" test "$(raw_post "$ep" '{')" = '400 {"error":"Invalid JSON"}'
+    check "$ep empty body: 400 Invalid JSON" test "$(raw_post "$ep" '')" = '400 {"error":"Invalid JSON"}'
+    check "$ep object with a different store: still the 503" test "$(raw_post "$ep" "{\"store\":\"$other\"}")" = '503 {"error":"Service temporarily unavailable"}'
+  done
+  ctl auth "{\"origin\":\"$BASE/\"}" > /dev/null
+  check "malformed configured origin: a primitive body still gets the 503 first" test "$(raw_post token 5)" = '503 {"error":"Service temporarily unavailable"}'
+  ctl auth "{\"origin\":\"$BASE\"}" > /dev/null
+  check "stub still serving afterwards" test -n "$(challenge_field challenge)"
+}
+
 # -- Round 2: clock, argv, epoch, TERM ----------------------------------------
 case_backward_clock_step_ignored() {
   # Bash SECONDS follows wall-clock steps on Bookworm. Step it back an
@@ -2376,6 +2402,7 @@ ALL_CASES=(
   r9_final_record_pins_store
   r9_store_unknown_logged_once
   r9_stub_store_echo
+  r10_stub_non_object_bodies
   backward_clock_step_ignored
   argv_has_no_secrets
   confirm_200_without_epoch_keeps_baseline
