@@ -591,7 +591,7 @@ case_bound_wait_then_resolves() {
   drop_code WAIT1234
   check "claimed; waiting for the tunnel" wait_for 30 eval '[ -f "$T/state/claimed" ] && traced "waiting-tunnel|tunnel not provisioned"'
   check "several bound 503s" wait_for 30 eval '[ "$(reqs token 503)" -ge 3 ]'
-  check "a bound 503 never sets has-fetched" test ! -e "$T/state/has-fetched"
+  check "has-fetched armed at the claim 200 (N-6), before any token 200" eval '[ -f "$T/state/has-fetched" ] && [ "$(reqs token 200)" = 0 ]'
   ctl provisioning "{\"deviceId\":\"$(device_id)\",\"afterAttempts\":2,\"intervalMs\":0}" > /dev/null
   check "re-provisioned (C3) -> running with the new token" wait_for 40 eval 'cf_starts_at_least 1 && [ "$(cf_last_token)" = "tok-$(device_id)-reprov" ]'
   check "identity kept throughout; has-fetched now set" \
@@ -865,13 +865,85 @@ case_r4_failed_fsync_at_pending_begin() {
 }
 
 case_r4_failed_fsync_has_fetched() {
-  echo 1 > "$T/fault.sync"; echo "has-fetched" > "$T/fault.sync.match"
+  # At the claim 200 (N-6): the pairing is finished locally, no token
+  # request until has-fetched is durable.
+  WRAPPER_EXTRA="$FETCH_TRACE"
+  echo 2 > "$T/fault.sync"; echo "has-fetched" > "$T/fault.sync.match"
   ctl code '{"code":"HFET1234","name":"Den"}' > /dev/null
   start_wrapper
   drop_code HFET1234
-  check "has-fetched could not be made durable: exit 1, no tunnel" wait_for 30 wrapper_exited
+  check "claim 200 with has-fetched not durable: finalised locally, then pairs" wait_for 40 eval 'cf_starts_at_least 1 && state_is running && log_has "Pairing confirmed but not yet stored"'
+  check "one claim; first token request only after has-fetched is durable" \
+    eval '[ "$(reqs claim)" = 1 ] && [ "$(grep "^/api/devices/token " "$T/api.trace" | head -n1 | cut -d" " -f2)" = fetched ]'
+  # At a token 200 (a claimed marker without has-fetched, e.g. pre-T72).
+  stop_wrapper
+  rm -f "$T/state/has-fetched"
+  local n; n="$(cf_starts)"
+  echo 1 > "$T/fault.sync"
+  start_wrapper
+  check "token 200 with has-fetched not durable: exit 1, no tunnel" wait_for 30 wrapper_exited
   check "exit 1" test "$(exit_code)" = 1
-  check "no cloudflared started" test "$(cf_starts)" = 0
+  check "no cloudflared started" test "$(cf_starts)" = "$n"
+}
+
+# -- Round 6: N-6 (T60 lock amended: claim success arms has-fetched) ---------
+case_r6_n6_claim_200_token_401_confirm_idle() {
+  # Deleted after the claim 200 but before any token 200: the two-401
+  # confirmation returns the device to idle (round 5 looped on "401
+  # pre-first-fetch" forever).
+  WRAPPER_EXTRA="$D1_TRACE; $FETCH_TRACE"
+  ctl code '{"code":"NSIX1234","name":"Den"}' > /dev/null
+  script_token '[{"status":401,"body":{"error":"Unauthorized"}},{"status":401,"body":{"error":"Unauthorized"}}]'
+  start_wrapper
+  drop_code NSIX1234
+  check "claim 200, then token 401, confirmed 401 -> idle" wait_for 40 eval 'state_is idle && traced "idle|access revoked -- enter a new pairing code"'
+  check "went through the revoke confirmation" eval 'traced "revoked|verifying with server" && log_has "Revoke CONFIRMED"'
+  check "has-fetched was durable before the first token request" test "$(grep "^/api/devices/token " "$T/api.trace" | head -n1 | cut -d" " -f2)" = fetched
+  check "two token 401s, no tunnel ever started" eval '[ "$(reqs token 401)" = 2 ] && [ "$(cf_starts)" = 0 ]'
+  local d=$(( $(poll_line 2 | cut -d' ' -f1) - $(poll_line 1 | cut -d' ' -f1) ))
+  check "confirmation ~60s after the first 401 (got $d)" in_range "$d" 60 71
+  check "identity cleared" identity_cleared
+  check "never the pre-first-fetch loop" eval '! log_has "401 before first fetch"'
+}
+
+case_r6_n6_bound_503_revoke_confirm_idle() {
+  # A claimed marker without has-fetched (claim 200 recovered by the
+  # token path, or a pre-round-6 install): a bound 503 arms has-fetched;
+  # a later revoke is confirmed and returns to idle.
+  WRAPPER_EXTRA="$D1_TRACE; $FETCH_TRACE"
+  local id
+  id="$(stub_session 'register')"
+  ctl code '{"code":"BNDR1234","name":"Den"}' > /dev/null
+  ctl script '{"endpoint":"claim","responses":[{"real":true,"provision":false}]}' > /dev/null
+  stub_session "claim $id BNDR1234" > /dev/null
+  echo "$id" > "$T/state/device-id"; echo "$id" > "$T/state/claimed"; seed_origin
+  start_wrapper
+  check "bound 503 arms has-fetched" wait_for 30 eval '[ "$(reqs token 503)" -ge 1 ] && [ -f "$T/state/has-fetched" ]'
+  check "first token request was made without has-fetched" test "$(grep "^/api/devices/token " "$T/api.trace" | head -n1 | cut -d" " -f2)" = -
+  ctl revoke "{\"deviceId\":\"$id\"}" > /dev/null
+  check "revoke -> confirm -> idle" wait_for 40 eval 'state_is idle && traced "revoked|verifying with server" && log_has "Revoke CONFIRMED"'
+  check "identity cleared, no tunnel" eval 'identity_cleared && [ "$(cf_starts)" = 0 ]'
+}
+
+case_r6_n6_401_before_claim_success_never_clears() {
+  # No claim success known: a pending claim never probes token, and a
+  # claimed marker without has-fetched (pre-T72) treats 401 as unauth;
+  # a NON-bound 503 proves nothing and never arms has-fetched.
+  WRAPPER_EXTRA="$D1_TRACE"
+  ctl code '{"code":"PEND1234","name":"Den"}' > /dev/null
+  ctl script '{"endpoint":"claim","responses":['"$(n503 4)"']}' > /dev/null
+  start_wrapper
+  drop_code PEND1234
+  check "pending claim retried" wait_for 30 eval '[ "$(reqs claim 503)" -ge 3 ]'
+  check "no token request (no 401 can arrive) before the claim succeeds" test "$(reqs token)" = 0
+  stop_wrapper
+  rm -rf "$T/state/claim" "$T/state/has-fetched" "$T/run/status.json"
+  echo "00000000-0000-4000-8000-0000000000dd" > "$T/state/device-id"; : > "$T/state/claimed"
+  script_token '[{"status":503,"body":{"error":"Service temporarily unavailable"}}]'
+  start_wrapper
+  check "non-bound 503 then 401s" wait_for 30 eval '[ "$(reqs token 503)" = 1 ] && [ "$(reqs token 401)" -ge 2 ]'
+  check "has-fetched never armed" test ! -e "$T/state/has-fetched"
+  check "identity kept, no revoke flow, still running" eval '[ -f "$T/state/claimed" ] && [ -s "$T/state/device-id" ] && ! log_has "Revoke" && wrapper_alive'
 }
 
 case_r4_retry_after_honoured() {
@@ -1757,6 +1829,9 @@ ALL_CASES=(
   r4_device_id_write_fails
   r4_failed_fsync_at_pending_begin
   r4_failed_fsync_has_fetched
+  r6_n6_claim_200_token_401_confirm_idle
+  r6_n6_bound_503_revoke_confirm_idle
+  r6_n6_401_before_claim_success_never_clears
   r4_retry_after_honoured
   r4_provisioning_rate_limited
   r4_c4_fault_keeps_identity

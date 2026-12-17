@@ -911,12 +911,19 @@ claim_attempt() {
 
 # Paired: publish the id and the claimed state as one unit -- device-id
 # (normally already this id, pending_begin) then the claimed marker
-# CONTAINING the id, each durable -- and only then retire the record.
-# 1 = not durable yet (the caller keeps the record, see claim_finalise;
-# load_identity resolves a marker left visible by a failed dir fsync).
+# CONTAINING the id, then has-fetched, each durable -- and only then
+# retire the record. 1 = not durable yet (the caller keeps the record,
+# see claim_finalise; load_identity resolves a marker left visible by a
+# failed dir fsync).
+# T72 N-6 (T60 lock amended, Jon 2026-12-17): a claim 200 is a server-
+# confirmed success, so has-fetched is armed here: from now on a token
+# 401 goes through the two-401 confirmation and back to idle (a device
+# deleted before its first token 200 no longer loops on "401
+# pre-first-fetch" forever).
 claim_succeeded() {
   write_file_durable "$DEVICE_ID_FILE" "$CL_ID" || return 1
   write_file_durable "$CLAIMED_FLAG" "$CL_ID" || return 1
+  durable_touch "$FETCHED_FLAG" || return 1
   if ! claim_remove; then
     log "WARNING: could not remove the claim record (claimed marker is durable)"
   fi
@@ -1081,9 +1088,10 @@ claim_gate() {
 #   ok          200 with a valid tunnelToken: TUNNEL_TOKEN, DEVICE_NAME
 #               and NEW_EPOCH (connEpoch, "" if absent) are set
 #   malformed   200 that is not strict JSON or lacks a valid tunnelToken
-#   revoked     401 after the first successful fetch (kill-switch, T60)
-#   unauth      401 before the first successful fetch (never a
-#               kill-switch, T60)
+#   revoked     401 once has-fetched is armed: by a claim 200, a bound
+#               503 or a token 200 (kill-switch, T60 as amended by N-6)
+#   unauth      401 while has-fetched is not armed -- no claim success
+#               is known (never a kill-switch, T60)
 #   retry       503: authed but tunnel not provisioned (TOKEN_BOUND=1),
 #               or the API's fail-closed limiter -- always retry
 #   nochallenge challenge request failed (network/limiter/5xx)
@@ -1214,9 +1222,13 @@ confirm_revoke() {
 #   malformed/other -> exit 1 (systemd restarts)
 #   revoked         -> confirm_revoke (D-1): cleared -> LOOP_NEXT=claim;
 #                      ok -> token held; token(503) -> keep looping
-#   unauth          -> log + slow retry (should not occur under the
-#                      claim gate; never clears anything)
-#   retry/nochallenge -> backoff (a bound 503's Retry-After, capped, wins)
+#   unauth          -> log + slow retry (only a claimed marker without
+#                      has-fetched, e.g. a pre-T72 install; never
+#                      clears anything)
+#   retry/nochallenge -> backoff (a bound 503's Retry-After, capped, wins);
+#                      a bound 503 is authenticated proof of a claim
+#                      success, so it arms has-fetched (N-6) -- this
+#                      covers a claimed marker without has-fetched
 acquire_token() {
   status_write waiting-tunnel "claimed; fetching token"
   local backoff=5 wait
@@ -1253,6 +1265,11 @@ acquire_token() {
         # Retry-After paces a bound 503 (capped at RETRY_AFTER_MAX).
         bound_retry_wait "$backoff"
         wait="$RA_WAIT"
+        if [ "$TOKEN_BOUND" = 1 ] && [ ! -e "$FETCHED_FLAG" ] && ! durable_touch "$FETCHED_FLAG"; then
+          log "ERROR: could not persist has-fetched -- not continuing"
+          status_write error "local storage error"
+          exit 1
+        fi
         if [ "$TOKEN_BOUND" = 1 ]; then
           log "Bound; tunnel not provisioned yet. Retrying in ${wait}s"
           status_write waiting-tunnel "tunnel not provisioned"
