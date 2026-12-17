@@ -312,3 +312,19 @@ Build deltas against §1–§8:
 - **Boot repair.** `has-fetched` without `claimed` is removed, so a leftover flag cannot arm the kill-switch for the next identity.
 - **Architecture mapping.** `armv6l` maps to cloudflared's `arm` asset (GOARM=5), because `armhf` is GOARM=7 and won't run on a Pi Zero/1 with an armhf userland. `armv8l` maps to `armhf`. The download is bounded to 600 s.
 - **Revoke no longer exits.** A revoke returns to idle (`exit 0` is now reached only on TERM or an unsupported architecture); the unit comment in `plugin/install.sh` is updated. `Restart=on-failure` is unchanged.
+
+## 11. Review fix round (2026-12-16; T72Review, T72SecCodex, T72SecGLM)
+- **Ambiguous claim.** `claim.js` burns the code and binds the key before it provisions the tunnel, so a claim timeout or 5xx may hide a committed claim. The wrapper writes `claim-pending` before sending the claim. On 000 or 5xx it keeps the original deviceId and reconciles with an authenticated token fetch for that id: 200, or a 503 carrying `"bound":true`, means paired; 401 means not committed (the kept code is retried with a fresh register); anything else retries. No new id is minted while a claim is pending, and the marker survives restarts. It is abandoned after the 15-minute code TTL, leaving a pairable error state.
+- **Server contract (for T69).** On `POST /api/devices/token`, the authenticated-but-unprovisioned 503 body adds `"bound": true`; no other 503 (middleware, limiter) carries it. Together with the consumeChallenge DB-error → 503 fix, this makes 401 mean "no binding" and 503+bound mean "bound". Without the field, a committed claim whose tunnel never provisions keeps reconciling until the TTL.
+- **Monotonic clock.** Poll deadlines, the 60-second confirmation and the pairing-code age use `/proc/uptime` (`mono_now`), never `SECONDS` or wall time. Scheduling still counts from poll start.
+- **No secrets in argv.** Request bodies go to curl on stdin (`--data-binary @-`). `/api/pair` writes the code through an O_EXCL temp file, forced to 0640, then renames it into place; `install.sh` makes the pairing dir 2770 volumio:litgui-tunnel (setgid).
+- **Smaller wrapper fixes.**
+  - A confirmation 200 without `connEpoch` keeps the remembered epoch.
+  - TERM during a launch is deferred until `CF_PID` is captured.
+  - An unknown architecture publishes the non-pairable state `unsupported`.
+  - A failed download removes its temp file.
+  - Logs carry the stage and HTTP status only, never response bodies.
+  - cloudflared's sha256 is re-verified before every launch.
+- **Root install.** `api-base` moved to root-owned `/etc/litgui-tunnel/`, with a one-time migration from the legacy file. On reinstall, root never chowns, chmods or writes through the service-writable state dir: a new key is generated in root-private staging and renamed in, symlinks are refused where directories are expected, and files are recreated by rename.
+- **Express.** One authority parser serves both the Host guard and the CORS check, and the declared Content-Type header is checked directly.
+- **One-liner.** The script ends with `{ main "$@"; }`, whose closing brace is the last byte.
