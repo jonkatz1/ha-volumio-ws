@@ -1003,7 +1003,7 @@ claim_attempt() {
   fi
   CLAIM_STAGE=claim
   api_post /api/devices/claim \
-    "{\"code\":\"$CL_CODE\",\"deviceId\":\"$CL_ID\",\"challenge\":\"$CHALLENGE\",\"signature\":\"$SIGNATURE\",\"sig\":\"v1\"}"
+    "{\"code\":\"$CL_CODE\",\"deviceId\":\"$CL_ID\",\"challenge\":\"$CHALLENGE\",\"signature\":\"$SIGNATURE\",\"sig\":\"v1\",\"store\":\"$CHALLENGE_STORE\"}"
   local err=""
   if [ "$HTTP_CODE" != 200 ] && json_parse "$HTTP_BODY" error; then
     if json_str_is error code_invalid; then err=code_invalid
@@ -1316,7 +1316,7 @@ fetch_token() {
     return 0
   fi
   api_post /api/devices/token \
-    "{\"deviceId\":\"$DEVICE_ID\",\"challenge\":\"$CHALLENGE\",\"signature\":\"$SIGNATURE\",\"sig\":\"v1\"}"
+    "{\"deviceId\":\"$DEVICE_ID\",\"challenge\":\"$CHALLENGE\",\"signature\":\"$SIGNATURE\",\"sig\":\"v1\",\"store\":\"$CHALLENGE_STORE\"}"
   handle_token_response
   if [ "$TOKEN_RESULT" = ok ] && [ -z "$STORE_ID" ] && [ -n "$CHALLENGE_STORE" ]; then
     if store_save "$DEVICE_ID" "$CHALLENGE_STORE"; then

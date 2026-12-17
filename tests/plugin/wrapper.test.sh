@@ -1758,6 +1758,41 @@ case_r8_legacy_identity_adopts_store() {
   check "after adoption a different store is a mismatch" wait_for 40 eval '[ "$(reqs challenge)" -ge $(( c0 + 3 )) ] && state_is server_mismatch && [ "$(reqs token)" = "$t0" ] && identity_intact'
 }
 
+# -- Round 9: store echo on claim and token; store in the claim record -------
+case_r9_store_echo_sent() {
+  check "pairs" pair_running
+  check "a recheck happened" wait_for 30 reqs_at_least token 2 200
+  local st; st="$(stub_store)"
+  check "every claim and token request echoed the challenge's store" \
+    eval '[ "$(grep -c "\"ep\":\"\(claim\|token\)\"" "$T/stub/requests.jsonl")" = "$(grep "\"ep\":\"\(claim\|token\)\"" "$T/stub/requests.jsonl" | grep -c "\"store\":\"$st\"")" ]'
+}
+
+case_r9_split_routing_token_never_401() {
+  # Challenge served by the intended database (store matches), token
+  # routed to another one that does not know the device: the echoed
+  # store makes it a 503, never a 401.
+  WRAPPER_EXTRA="$D1_TRACE"
+  pair_running || { bad "setup pair"; return; }
+  local id t0; id="$(device_id)"; t0="$(reqs token 503)"
+  ctl auth '{"verifierStore":"OTHERSTOREOTHERSTOREOTHERSTOREOTHERSTOREOTH"}' > /dev/null
+  ctl revoke "{\"deviceId\":\"$id\"}" > /dev/null
+  check "token requests answered 503 by the other database" wait_for 60 eval '[ "$(reqs token 503)" -ge $(( t0 + 4 )) ]'
+  check "never a 401; identity intact; tunnel up" eval '[ "$(reqs token 401)" = 0 ] && identity_intact && cf_running && ! log_has "REVOKED"'
+}
+
+case_r9_stub_store_echo() {
+  local id out st; st="$(stub_store)"
+  id="$(stub_session 'register')"
+  ctl code '{"code":"ECHO0001","name":"Den"}' > /dev/null
+  out="$(stub_session "challenge_for $id claim; send_claim $id ECHO0001 ',\"sig\":\"v1\",\"store\":\"OTHERSTOREOTHERSTORE\"'; printf '|%s' \"\$HTTP_RETRY_AFTER\"; send_claim $id ECHO0001 ',\"sig\":\"v1\",\"store\":\"$st\"'")"
+  check "claim: wrong store -> generic 503 + Retry-After 5 before auth; the same proof then succeeds (challenge not consumed)" \
+    eval '[[ "$out" == "503 {\"error\":\"Service temporarily unavailable\"}|5200 "* ]]'
+  out="$(stub_session "challenge_for $id token; send_token $id ',\"sig\":\"v1\",\"store\":\"bad\"'; send_token $id ',\"sig\":\"v1\",\"store\":\"$st\"'")"
+  check "token: malformed store -> 503 (not 401); matching store -> 200" test "$out" = 503200
+  out="$(stub_session "challenge_for $id token; send_token $id")"
+  check "token without a store member: unchanged (200)" test "$out" = 200
+}
+
 # -- Round 2: clock, argv, epoch, TERM ----------------------------------------
 case_backward_clock_step_ignored() {
   # Bash SECONDS follows wall-clock steps on Bookworm. Step it back an
@@ -2301,6 +2336,9 @@ ALL_CASES=(
   r8_store_mismatch_never_clears
   r8_store_absent_pre_round5_server
   r8_legacy_identity_adopts_store
+  r9_store_echo_sent
+  r9_split_routing_token_never_401
+  r9_stub_store_echo
   backward_clock_step_ignored
   argv_has_no_secrets
   confirm_200_without_epoch_keeps_baseline

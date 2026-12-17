@@ -52,10 +52,14 @@
 //   /__ctl/verify  {code}                     mark the code's owner verified
 //   /__ctl/sweep-codes                        delete every consumed code row (the
 //                                              tombstone stays)
-//   /__ctl/auth    {origin?, v0?, advertise?, store?} configured device-auth origin; v0
-//                                              accepted; advertise false = challenge 200
-//                                              without origin; store = advertised store id
-//                                              (null = omitted)
+//   /__ctl/auth    {origin?, v0?, advertise?, store?, verifierStore?} configured
+//                                              device-auth origin; v0 accepted; advertise
+//                                              false = challenge 200 without origin; store =
+//                                              advertised store id (null = omitted);
+//                                              verifierStore = the store claim/token check
+//                                              an echoed "store" against (null = store)
+//   claim/token store echo: body "store" malformed or != this database's store
+//     -> generic 503 + Retry-After 5 before auth; absent -> unchanged
 //   /__ctl/script  {endpoint, responses:[...], replace?} queue overrides (replace: drop the
 //                                              queued ones first); entries:
 //                    {status, body, headers?}  canned reply (body object or raw string)
@@ -121,6 +125,22 @@ let authOrigin = ""; // set once listening: http://127.0.0.1:<port>
 let acceptV0 = process.env.STUB_ACCEPT_V0 === "1";
 let advertiseOrigin = true;
 let storeId = crypto.randomBytes(32).toString("base64url");
+// The store the claim/token handlers compare an echoed "store" against
+// (null = storeId). A different value models split routing: challenge
+// served by one database, claim/token by another.
+let verifierStore = null;
+// Store echo (T72 round 9 / T69 round 6): a claim or token body carrying
+// "store" that is malformed or differs from this database's store gets
+// the generic 503 BEFORE signature verification or challenge
+// consumption -- never a 400/401. Absent: unchanged (older wrappers).
+const STORE_RE = /^[A-Za-z0-9_-]{16,128}$/;
+const requireStoreEcho = (body) => {
+  if (!("store" in body)) return;
+  const own = verifierStore ?? storeId;
+  if (typeof body.store !== "string" || !STORE_RE.test(body.store) || body.store !== own) {
+    throw new Fault("store mismatch");
+  }
+};
 // T69 round 4: an unset or malformed configured origin is a configuration
 // failure -> generic 503 on challenge, claim and token, never 401 (http
 // allowed here only because the stub listens on plain http).
@@ -223,6 +243,7 @@ function real(endpoint, body, entry) {
     }
     case "token": {
       requireOrigin();
+      requireStoreEcho(body);
       const dev = bound.get(body.deviceId);
       if (!dev) return [401, { error: "Unauthorized" }];
       if (!verifySig(dev.pub, body, "token")) return [401, { error: "Unauthorized" }];
@@ -263,6 +284,7 @@ const usable = (c) => !c.claimed && !c.unverified && !(c.expiresAt && Date.now()
 // {reply} (final) or {held} = the issuance this request may burn.
 function claimCheck(body) {
   requireOrigin();
+  requireStoreEcho(body);
   const code = normCode(body.code);
   const id = body.deviceId;
   if (!contractClaim) {
@@ -431,6 +453,7 @@ const server = http.createServer((req, res) => {
         if ("v0" in body) acceptV0 = body.v0 === true;
         if ("advertise" in body) advertiseOrigin = body.advertise !== false;
         if ("store" in body) storeId = body.store === null ? null : String(body.store);
+        if ("verifierStore" in body) verifierStore = body.verifierStore === null ? null : String(body.verifierStore);
       }
       else if (op === "fault") {
         consumeFaults = Number(body.consume) || 0;
