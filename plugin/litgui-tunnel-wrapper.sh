@@ -726,6 +726,15 @@ load_identity() {
     clear_identity
     return 0
   fi
+  # T72 (N-6 for pre-T72 installs): a claimed marker naming this id is
+  # proof of a claim success, so has-fetched is armed -- a device paired
+  # before T72 that never fetched a token goes through the revoke
+  # confirmation to idle when its row is deleted, instead of looping on
+  # "401 pre-first-fetch".
+  if [ ! -e "$FETCHED_FLAG" ] && ! durable_touch "$FETCHED_FLAG"; then
+    log "ERROR: could not persist has-fetched -- retrying after restart"
+    exit 1
+  fi
   log "Device identity: $DEVICE_ID"
 }
 
@@ -1145,8 +1154,9 @@ claim_gate() {
 #   ok          200 with a valid tunnelToken: TUNNEL_TOKEN, DEVICE_NAME
 #               and NEW_EPOCH (connEpoch, "" if absent) are set
 #   malformed   200 that is not strict JSON or lacks a valid tunnelToken
-#   revoked     401 once has-fetched is armed: by a claim 200, a bound
-#               503 or a token 200 (kill-switch, T60 as amended by N-6)
+#   revoked     401 once has-fetched is armed: by a claim 200 or a valid
+#               claimed marker at load (kill-switch, T60 as amended by
+#               N-6)
 #   unauth      401 while has-fetched is not armed -- no claim success
 #               is known (never a kill-switch, T60)
 #   retry       503: authed but tunnel not provisioned (TOKEN_BOUND=1),
@@ -1279,13 +1289,12 @@ confirm_revoke() {
 #   malformed/other -> exit 1 (systemd restarts)
 #   revoked         -> confirm_revoke (D-1): cleared -> LOOP_NEXT=claim;
 #                      ok -> token held; token(503) -> keep looping
-#   unauth          -> log + slow retry (only a claimed marker without
-#                      has-fetched, e.g. a pre-T72 install; never
-#                      clears anything)
-#   retry/nochallenge -> backoff (a bound 503's Retry-After, capped, wins);
-#                      a bound 503 is authenticated proof of a claim
-#                      success, so it arms has-fetched (N-6) -- this
-#                      covers a claimed marker without has-fetched
+#   unauth          -> log + slow retry (has-fetched vanished after
+#                      load_identity armed it; never clears anything)
+#   retry/nochallenge -> backoff (a bound 503's Retry-After, capped, wins)
+# has-fetched is already armed here: by claim_succeeded, or by
+# load_identity for any valid claimed marker (round 7), so the round-6
+# arms on a token 200 and a bound 503 are gone.
 acquire_token() {
   status_write waiting-tunnel "claimed; fetching token"
   local backoff=5 wait
@@ -1301,13 +1310,6 @@ acquire_token() {
     fi
     case "$TOKEN_RESULT" in
       ok)
-        # Durable BEFORE any further request: from here a 401 is the
-        # revoke kill-switch (with confirmation), never "pre-first-fetch".
-        if ! durable_touch "$FETCHED_FLAG"; then
-          log "ERROR: could not persist has-fetched -- not starting the tunnel"
-          status_write error "local storage error"
-          exit 1
-        fi
         conn_epoch_changed "$NEW_EPOCH" || true
         return 0
         ;;
@@ -1322,11 +1324,6 @@ acquire_token() {
         # Retry-After paces a bound 503 (capped at RETRY_AFTER_MAX).
         bound_retry_wait "$backoff"
         wait="$RA_WAIT"
-        if [ "$TOKEN_BOUND" = 1 ] && [ ! -e "$FETCHED_FLAG" ] && ! durable_touch "$FETCHED_FLAG"; then
-          log "ERROR: could not persist has-fetched -- not continuing"
-          status_write error "local storage error"
-          exit 1
-        fi
         if [ "$TOKEN_BOUND" = 1 ]; then
           log "Bound; tunnel not provisioned yet. Retrying in ${wait}s"
           status_write waiting-tunnel "tunnel not provisioned"

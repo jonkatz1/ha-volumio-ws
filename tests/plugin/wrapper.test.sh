@@ -241,19 +241,19 @@ case_sigterm_stops_tunnel() {
   check "cloudflared stopped" wait_for 10 cf_none_running
 }
 
-case_pre_first_fetch_401_never_clears() {
-  # Claimed locally but never fetched; server says 401 (T60 lock: not a
-  # kill-switch before the first success).
+case_pre_t72_never_fetched_401_confirm_idle() {
+  # Round 7 (GLM): paired before T72 (empty claimed marker), never
+  # fetched, row deleted. The marker naming the loaded id arms
+  # has-fetched at load, so the 401 goes through the two-401
+  # confirmation to idle (round 6 looped on "401 pre-first-fetch").
   echo "00000000-0000-4000-8000-000000000000" > "$T/state/device-id"
   touch "$T/state/claimed"
   seed_origin
   start_wrapper
-  check "token 401s observed" wait_for 30 reqs_at_least token 2 401
-  check "wrapper still running" wrapper_alive
-  check "status error 401 pre-first-fetch" wait_for 5 eval '[ "$(status_get detail)" = "401 pre-first-fetch" ]'
-  check "identity kept" test -f "$T/state/claimed" -a -s "$T/state/device-id"
-  check "no tunnel started" test "$(cf_starts)" = 0
-  check "never entered revoke confirmation" eval '! grep -q "Revoke" "$T/wrapper.log"'
+  check "marker rebound and has-fetched armed at load" wait_for 20 eval 'log_has "Pre-T72 claimed marker" && [ -f "$T/state/has-fetched" ]'
+  check "401, confirmed 401 -> idle, identity cleared" wait_for 40 eval 'state_is idle && log_has "Revoke CONFIRMED" && identity_cleared'
+  check "two token 401s, no tunnel" eval '[ "$(reqs token 401)" = 2 ] && [ "$(cf_starts)" = 0 ]'
+  check "never the pre-first-fetch loop" eval '! log_has "401 before first fetch"'
 }
 
 # -- D-1 ---------------------------------------------------------------------
@@ -881,13 +881,13 @@ case_r4_failed_fsync_has_fetched() {
   check "claim 200 with has-fetched not durable: finalised locally, then pairs" wait_for 40 eval 'cf_starts_at_least 1 && state_is running && log_has "Pairing confirmed but not yet stored"'
   check "one claim; first token request only after has-fetched is durable" \
     eval '[ "$(reqs claim)" = 1 ] && [ "$(grep "^/api/devices/token " "$T/api.trace" | head -n1 | cut -d" " -f2)" = fetched ]'
-  # At a token 200 (a claimed marker without has-fetched, e.g. pre-T72).
+  # At load (a claimed marker without has-fetched, e.g. pre-T72).
   stop_wrapper
   rm -f "$T/state/has-fetched"
   local n; n="$(cf_starts)"
   echo 1 > "$T/fault.sync"
   start_wrapper
-  check "token 200 with has-fetched not durable: exit 1, no tunnel" wait_for 30 wrapper_exited
+  check "load with has-fetched not durable: exit 1, no tunnel" wait_for 30 wrapper_exited
   check "exit 1" test "$(exit_code)" = 1
   check "no cloudflared started" test "$(cf_starts)" = "$n"
 }
@@ -914,8 +914,9 @@ case_r6_n6_claim_200_token_401_confirm_idle() {
 
 case_r6_n6_bound_503_revoke_confirm_idle() {
   # A claimed marker without has-fetched (claim 200 recovered by the
-  # token path, or a pre-round-6 install): a bound 503 arms has-fetched;
-  # a later revoke is confirmed and returns to idle.
+  # token path, or a pre-round-6 install): has-fetched is armed at load
+  # (round 7; round 6 armed it on the bound 503); while bound 503s
+  # continue, a revoke is confirmed and returns to idle.
   WRAPPER_EXTRA="$D1_TRACE; $FETCH_TRACE"
   local id
   id="$(stub_session 'register')"
@@ -924,17 +925,16 @@ case_r6_n6_bound_503_revoke_confirm_idle() {
   stub_session "claim $id BNDR1234" > /dev/null
   echo "$id" > "$T/state/device-id"; echo "$id" > "$T/state/claimed"; seed_origin
   start_wrapper
-  check "bound 503 arms has-fetched" wait_for 30 eval '[ "$(reqs token 503)" -ge 1 ] && [ -f "$T/state/has-fetched" ]'
-  check "first token request was made without has-fetched" test "$(grep "^/api/devices/token " "$T/api.trace" | head -n1 | cut -d" " -f2)" = -
+  check "bound 503s with has-fetched armed" wait_for 30 eval '[ "$(reqs token 503)" -ge 1 ] && [ -f "$T/state/has-fetched" ]'
+  check "armed at load, before the first token request" test "$(grep "^/api/devices/token " "$T/api.trace" | head -n1 | cut -d" " -f2)" = fetched
   ctl revoke "{\"deviceId\":\"$id\"}" > /dev/null
   check "revoke -> confirm -> idle" wait_for 40 eval 'state_is idle && traced "revoked|verifying with server" && log_has "Revoke CONFIRMED"'
   check "identity cleared, no tunnel" eval 'identity_cleared && [ "$(cf_starts)" = 0 ]'
 }
 
 case_r6_n6_401_before_claim_success_never_clears() {
-  # No claim success known: a pending claim never probes token, and a
-  # claimed marker without has-fetched (pre-T72) treats 401 as unauth;
-  # a NON-bound 503 proves nothing and never arms has-fetched.
+  # No claim success known: a pending claim never probes token, so no
+  # 401 can arrive; nothing is armed.
   WRAPPER_EXTRA="$D1_TRACE"
   ctl code '{"code":"PEND1234","name":"Den"}' > /dev/null
   ctl script '{"endpoint":"claim","responses":['"$(n503 4)"']}' > /dev/null
@@ -942,14 +942,7 @@ case_r6_n6_401_before_claim_success_never_clears() {
   drop_code PEND1234
   check "pending claim retried" wait_for 30 eval '[ "$(reqs claim 503)" -ge 3 ]'
   check "no token request (no 401 can arrive) before the claim succeeds" test "$(reqs token)" = 0
-  stop_wrapper
-  rm -rf "$T/state/claim" "$T/state/has-fetched" "$T/run/status.json"
-  echo "00000000-0000-4000-8000-0000000000dd" > "$T/state/device-id"; : > "$T/state/claimed"
-  script_token '[{"status":503,"body":{"error":"Service temporarily unavailable"}}]'
-  start_wrapper
-  check "non-bound 503 then 401s" wait_for 30 eval '[ "$(reqs token 503)" = 1 ] && [ "$(reqs token 401)" -ge 2 ]'
-  check "has-fetched never armed" test ! -e "$T/state/has-fetched"
-  check "identity kept, no revoke flow, still running" eval '[ -f "$T/state/claimed" ] && [ -s "$T/state/device-id" ] && ! log_has "Revoke" && wrapper_alive'
+  check "nothing armed, nothing claimed" eval '[ ! -e "$T/state/has-fetched" ] && [ ! -e "$T/state/claimed" ]'
 }
 
 case_r4_retry_after_honoured() {
@@ -2032,7 +2025,7 @@ ALL_CASES=(
   recheck_503_keeps_tunnel
   child_exit_restarts_service
   sigterm_stops_tunnel
-  pre_first_fetch_401_never_clears
+  pre_t72_never_fetched_401_confirm_idle
   l6_quote_reproduction
   l6_names
   l6_invalid_name_dropped
