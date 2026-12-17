@@ -571,10 +571,18 @@ sign_transcript() {
   return 0
 }
 
-# Log + publish a server origin mismatch (non-pairable server_mismatch).
+# Log + publish a server origin mismatch: report_mismatch <retry-s>
+# [revoked]. State server_mismatch (non-pairable); during a revoke
+# confirmation the state stays "revoked" (the tunnel is down) and the
+# mismatch goes in the detail.
 report_mismatch() {
+  local detail="server origin does not match this device's API base"
   log "Server signing origin ($SERVER_ORIGIN_HOST) does not match this device's API base ($(url_host "$API_BASE")) -- nothing signed or sent; retrying in ${1}s"
-  status_write server_mismatch "server origin does not match this device's API base"
+  if [ "${2:-}" = revoked ]; then
+    status_write revoked "verifying with server -- $detail"
+  else
+    status_write server_mismatch "$detail"
+  fi
 }
 
 # -- 1. Ensure pinned cloudflared --------------------------------
@@ -1314,7 +1322,7 @@ confirm_revoke() {
         CONFIRM_RESULT=token
         return 0
         ;;
-      mismatch) report_mismatch "$REVOKE_CONFIRM_DELAY" ;;
+      mismatch) report_mismatch "$REVOKE_CONFIRM_DELAY" revoked ;;
       *)
         log "Revoke confirmation inconclusive ($TOKEN_RESULT, HTTP $HTTP_CODE) -- identity kept, retrying"
         ;;

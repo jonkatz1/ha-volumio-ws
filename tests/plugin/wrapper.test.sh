@@ -190,6 +190,15 @@ drop_code() {
 # Hand-seeded identity/record from a T72 install: its origin is recorded.
 seed_origin() { echo "$BASE" > "$T/state/api-origin"; }
 
+# A field of a fresh challenge 200 from the stub; the stub's store id now,
+# and as first generated (cached per case).
+challenge_field() {
+  curl -s -X POST "$BASE/api/devices/challenge" -H 'Content-Type: application/json' \
+    -d '{"deviceId":"00000000-0000-4000-8000-000000000001"}' |
+    node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(String(JSON.parse(s)[process.argv[1]]??"")))' "$1"
+}
+stub_store() { challenge_field store; }
+
 # Pair a fresh device end to end; leaves the wrapper supervising.
 pair_running() {
   ctl code '{"code":"PAIR1234","name":"Den"}' > /dev/null
@@ -1671,6 +1680,21 @@ case_r8_status_names_active_origin() {
     eval 'grep -q "\"state\":\"starting\"" "$T/status.before-origin" && grep -q "\"origin\":\"\"" "$T/status.before-origin"'
 }
 
+# -- Round 8: revoked stays the state under a mismatch (CombSecGLM2 #4) ------
+case_r8_revoke_confirmation_mismatch_stays_revoked() {
+  # (slow rechecks: the scripts below are queued before the next one)
+  WRAPPER_EXTRA="RECHECK_INTERVAL=300; $D1_TRACE"
+  pair_running || { bad "setup pair"; return; }
+  local bad='{"status":200,"body":{"challenge":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","origin":"https://litgui.com","store":"'"$(stub_store)"'"}}'
+  ctl script '{"endpoint":"challenge","responses":[{"real":true},'"$bad,$bad,$bad"']}' > /dev/null
+  script_token '[{"status":401,"body":{"error":"Unauthorized"}}]'
+  check "confirmation hit three mismatches, then resumed" wait_for 60 eval 'cf_starts_at_least 2 && state_is running'
+  check "status stayed revoked with the mismatch in the detail" \
+    traced "revoked|verifying with server -- server origin does not match this device's API base"
+  check "never server_mismatch while the tunnel was down" eval '! grep -q "^server_mismatch|" "$T/status.trace"'
+  check "identity intact; one 401 only" eval 'identity_intact && [ "$(reqs token 401)" = 1 ]'
+}
+
 # -- Round 2: clock, argv, epoch, TERM ----------------------------------------
 case_backward_clock_step_ignored() {
   # Bash SECONDS follows wall-clock steps on Bookworm. Step it back an
@@ -2209,6 +2233,7 @@ ALL_CASES=(
   r7_origin_absent_pre_round4_server
   r7_origin_match_signs
   r8_status_names_active_origin
+  r8_revoke_confirmation_mismatch_stays_revoked
   backward_clock_step_ignored
   argv_has_no_secrets
   confirm_200_without_epoch_keeps_baseline
