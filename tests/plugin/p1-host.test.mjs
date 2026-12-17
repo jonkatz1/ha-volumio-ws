@@ -3,10 +3,9 @@
 // Runs the REAL plugin/index.js Express app. The plugin is copied into
 // a scratch dir under LITGUI_PLUGIN_DEPS (a dir whose node_modules holds
 // express@4 + kew) so require() resolves there and _startExpress's
-// cloud-config.json write never touches the repo. The status file
-// (/run/litgui-tunnel/status.json) is absent on the test host, so an
-// allowed /api/pair reaches the route and answers 409 "unavailable"
-// without writing the pairing drop file.
+// cloud-config.json write never touches the repo. The controller's
+// statusFile/pairDir point at fixtures in that scratch dir, so the real
+// tunnel-service paths are never read or written (asserted below).
 //
 //   LITGUI_PLUGIN_DEPS=<dir> node --test tests/plugin/p1-host.test.mjs
 
@@ -32,6 +31,18 @@ const HOST = os.hostname().toLowerCase();
 let scratch;
 let controller;
 let port;
+let statusFile;
+let pairDir;
+// The real drop file as this host resolves it (C:\var\lib\... on
+// Windows): must be no more present after the suite than before.
+const REAL_CODE_FILE = path.resolve("/var/lib/litgui-pair/code");
+const realCodeExistedBefore = fs.existsSync(REAL_CODE_FILE);
+
+function setStatus(state) {
+  if (state === null) fs.rmSync(statusFile, { force: true });
+  else fs.writeFileSync(statusFile, JSON.stringify({ state, detail: "", deviceId: "", name: "" }));
+}
+const pairDirEntries = () => fs.readdirSync(pairDir).sort();
 
 function freePort() {
   return new Promise((resolve, reject) => {
@@ -83,6 +94,11 @@ before(async () => {
     logger: { info: noop, warn: noop, error: noop },
     configManager: {},
   });
+  statusFile = path.join(scratch, "fixture-status.json");
+  pairDir = path.join(scratch, "fixture-pair");
+  fs.mkdirSync(pairDir);
+  controller.statusFile = statusFile;
+  controller.pairDir = pairDir;
   port = await freePort();
   controller.port = port;
   controller._startExpress();
@@ -95,6 +111,7 @@ before(async () => {
 after(async () => {
   await new Promise((resolve) => controller.expressServer.close(resolve));
   fs.rmSync(scratch, { recursive: true, force: true });
+  assert.equal(fs.existsSync(REAL_CODE_FILE), realCodeExistedBefore, "real pairing drop file touched");
 });
 
 const ALLOWED = [
@@ -199,9 +216,111 @@ test("unpair: disallowed Host -> 403; allowed -> 501", async () => {
 });
 
 test("CORS preflight from a rebinding host gets 403, no CORS headers", async () => {
-  const r = await request({ method: "OPTIONS", urlPath: "/api/pair", host: "evil.example:7777" });
-  assert.equal(r.status, 403);
+  // Origin matches the (attacker) Host, so if CORS ever ran ahead of
+  // the Host guard it would reflect it and answer 204.
+  const r = await new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: "127.0.0.1", port, method: "OPTIONS", path: "/api/pair", setHost: false,
+        headers: { Host: "evil.example:7777", Origin: "http://evil.example:7777" },
+      },
+      (res) => { res.resume(); res.on("end", () => resolve(res)); }
+    );
+    req.on("error", reject);
+    req.end();
+  });
+  assert.equal(r.statusCode, 403);
   assert.equal(r.headers["access-control-allow-origin"], undefined);
+});
+
+test("CORS reflects a cross-port IPv6 same-host origin", async () => {
+  const r = await new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: "127.0.0.1", port, method: "OPTIONS", path: "/api/pair", setHost: false,
+        headers: { Host: "[fe80::1]:7777", Origin: "http://[fe80::1]:3000" },
+      },
+      (res) => { res.resume(); res.on("end", () => resolve(res)); }
+    );
+    req.on("error", reject);
+    req.end();
+  });
+  assert.equal(r.statusCode, 204);
+  assert.equal(r.headers["access-control-allow-origin"], "http://[fe80::1]:3000");
+});
+
+test("CORS does not reflect a different IPv6 host", async () => {
+  const r = await new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: "127.0.0.1", port, method: "OPTIONS", path: "/api/pair", setHost: false,
+        headers: { Host: "[fe80::1]:7777", Origin: "http://[fe80::2]:3000" },
+      },
+      (res) => { res.resume(); res.on("end", () => resolve(res)); }
+    );
+    req.on("error", reject);
+    req.end();
+  });
+  assert.equal(r.headers["access-control-allow-origin"], undefined);
+});
+
+test("pair: empty JSON POST (no body framing at all) reaches the route's 400, not 415", async () => {
+  // Raw socket: neither Content-Length nor Transfer-Encoding, the case
+  // where req.is() returns null although application/json is declared.
+  const raw = await new Promise((resolve, reject) => {
+    const s = net.connect(port, "127.0.0.1", () => {
+      s.end("POST /api/pair HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n");
+    });
+    let data = "";
+    s.on("data", (c) => (data += c));
+    s.on("end", () => resolve(data));
+    s.on("error", reject);
+  });
+  assert.match(raw, /^HTTP\/1\.1 400 /, raw.split("\r\n")[0]);
+});
+
+test("pair: idle service -> 200, code written ONLY to the fixture dir, atomically", async () => {
+  setStatus("idle");
+  try {
+    const r = await pair("localhost", "application/json", '{"code":"ab-cd 1234"}');
+    assert.equal(r.status, 200, r.body);
+    assert.deepEqual(pairDirEntries(), ["code"], "no temp file left behind");
+    assert.equal(fs.readFileSync(path.join(pairDir, "code"), "utf8"), "ABCD1234\n");
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(path.join(pairDir, "code")).mode & 0o777, 0o640);
+    }
+    // A second code replaces the first (rename over), never appends.
+    const r2 = await pair("localhost", "application/json", '{"code":"ZZZZ9999"}');
+    assert.equal(r2.status, 200);
+    assert.equal(fs.readFileSync(path.join(pairDir, "code"), "utf8"), "ZZZZ9999\n");
+  } finally {
+    fs.rmSync(path.join(pairDir, "code"), { force: true });
+    setStatus(null);
+  }
+});
+
+for (const state of ["unsupported", "claiming", "running", "revoked", "waiting-tunnel"]) {
+  test(`pair: service state "${state}" -> 409, nothing written`, async () => {
+    setStatus(state);
+    try {
+      const r = await pair("localhost");
+      assert.equal(r.status, 409, r.body);
+      assert.equal(JSON.parse(r.body).state, state);
+      assert.deepEqual(pairDirEntries(), []);
+    } finally {
+      setStatus(null);
+    }
+  });
+}
+
+test("cloud: returns the fixture status", async () => {
+  setStatus("unsupported");
+  try {
+    const r = await request({ urlPath: "/api/cloud", host: "localhost" });
+    assert.equal(JSON.parse(r.body).state, "unsupported");
+  } finally {
+    setStatus(null);
+  }
 });
 
 test("CORS still reflects a same-host origin for an allowed Host", async () => {

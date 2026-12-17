@@ -29,14 +29,17 @@ var libQ = require('kew');
 var express = require('express');
 var path = require('path');
 var fs = require('fs');
+var crypto = require('crypto');
 var net = require('net');
 var os = require('os');
 
 var DEFAULT_PORT = 7777;
 
 var PAIR_DIR = '/var/lib/litgui-pair';
-var PAIR_CODE_FILE = path.join(PAIR_DIR, 'code');
 var STATUS_FILE = '/run/litgui-tunnel/status.json';
+// Pairing drop file mode: owner volumio (writer) + group litgui-tunnel
+// (reader, via the setgid PAIR_DIR install.sh creates); nobody else.
+var PAIR_CODE_MODE = 416; // 0640
 
 module.exports = ControllerLitGUI;
 
@@ -47,23 +50,53 @@ module.exports = ControllerLitGUI;
 // and no trailing-dot normalisation. Accepted cost (ruled): router DNS
 // names such as volumio.lan get 403. os.hostname() is read per request
 // so a rename in Volumio's settings applies without a plugin restart.
-function hostAllowed(hostHeader) {
-  var host = String(hostHeader || '').trim().toLowerCase();
-  if (!host) return false;
-  if (host.charAt(0) === '[') {
-    var end = host.indexOf(']');
-    if (end < 0) return false;
-    var rest = host.slice(end + 1);
-    if (rest && !/^:\d+$/.test(rest)) return false;
-    return net.isIPv6(host.slice(1, end));
+// Parse an HTTP authority ("host[:port]", "[v6][:port]") into its
+// lowercased host name, IPv6 without brackets; null when malformed.
+// Used for BOTH the Host guard and the CORS same-host check, so the two
+// can never disagree (e.g. on cross-port IPv6).
+function parseAuthority(authority) {
+  var a = String(authority || '').trim().toLowerCase();
+  if (!a) return null;
+  if (a.charAt(0) === '[') {
+    var end = a.indexOf(']');
+    if (end < 0) return null;
+    var rest = a.slice(end + 1);
+    if (rest && !/^:\d+$/.test(rest)) return null;
+    var v6 = a.slice(1, end);
+    return net.isIPv6(v6) ? v6 : null;
   }
-  var m = /^([^:]+)(?::\d+)?$/.exec(host);
-  if (!m) return false;
-  var name = m[1];
-  if (net.isIPv4(name)) return true;
+  var m = /^([^:]+)(?::\d+)?$/.exec(a);
+  return m ? m[1] : null;
+}
+
+function hostAllowed(hostHeader) {
+  var name = parseAuthority(hostHeader);
+  if (!name) return false;
+  if (net.isIPv4(name) || net.isIPv6(name)) return true;
   var self = String(os.hostname() || '').toLowerCase();
   return name === 'localhost' ||
     (self !== '' && (name === self || name === self + '.local'));
+}
+
+// T72: hand the code to the tunnel service atomically and privately: a
+// fresh O_EXCL temp file (never follows or reuses an existing path),
+// mode forced to 0640 regardless of umask, then rename over "code" so
+// the service never reads a partial write.
+function writePairCode(dir, code) {
+  var tmp = path.join(dir, '.code.' + process.pid + '.' + crypto.randomBytes(6).toString('hex'));
+  var fd = fs.openSync(tmp, 'wx', PAIR_CODE_MODE);
+  try {
+    fs.writeSync(fd, code + '\n');
+    fs.fchmodSync(fd, PAIR_CODE_MODE);
+  } finally {
+    fs.closeSync(fd);
+  }
+  try {
+    fs.renameSync(tmp, path.join(dir, 'code'));
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch (e2) {}
+    throw e;
+  }
 }
 
 function ControllerLitGUI(context) {
@@ -75,6 +108,10 @@ function ControllerLitGUI(context) {
   this.port = DEFAULT_PORT;
   this.expressApp = null;
   this.expressServer = null;
+  // Tunnel-service hand-off paths (instance properties so tests can
+  // point them at fixtures).
+  this.statusFile = STATUS_FILE;
+  this.pairDir = PAIR_DIR;
 }
 
 ControllerLitGUI.prototype.onVolumioStart = function () {
@@ -188,8 +225,8 @@ ControllerLitGUI.prototype._startExpress = function () {
 
     var allowed = false;
     try {
-      var originHost = new URL(origin).hostname;
-      var requestHost = String(req.headers.host || '').split(':')[0];
+      var originHost = parseAuthority(new URL(origin).host);
+      var requestHost = parseAuthority(req.headers.host);
       allowed = !!originHost && originHost === requestHost;
     } catch (e) {
       allowed = false;
@@ -215,11 +252,15 @@ ControllerLitGUI.prototype._startExpress = function () {
   // "idle" and "error" mean it is waiting for a code. Anything else —
   // mid-claim, running, revoked, or "unavailable" (status file missing
   // or unreadable, i.e. the service isn't running to consume a code) —
-  // is a 409.
+  // is a 409. ("unsupported" -- no pinned cloudflared for this
+  // architecture -- is therefore refused too.)
   app.post('/api/pair', function (req, res) {
     // T72 P-1: JSON only. A cross-site form or text/plain "simple"
     // request can't send application/json without a CORS preflight.
-    if (!req.is('application/json')) {
+    // The declared header itself is checked (req.is() returns null for
+    // a bodiless request), so an empty JSON POST reaches the 400 below.
+    var mediaType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+    if (mediaType !== 'application/json') {
       return res.status(415).json({ error: 'content-type must be application/json' });
     }
     var raw = req.body && req.body.code;
@@ -233,7 +274,7 @@ ControllerLitGUI.prototype._startExpress = function () {
 
     var state = 'unavailable';
     try {
-      var status = JSON.parse(fs.readFileSync(STATUS_FILE, 'utf8'));
+      var status = JSON.parse(fs.readFileSync(self.statusFile, 'utf8'));
       if (status && status.state) state = status.state;
     } catch (e) {}
     if (state !== 'idle' && state !== 'error') {
@@ -241,7 +282,7 @@ ControllerLitGUI.prototype._startExpress = function () {
     }
 
     try {
-      fs.writeFileSync(PAIR_CODE_FILE, code + '\n');
+      writePairCode(self.pairDir, code);
     } catch (e) {
       self.logger.warn(
         '[LitGUI] Could not write pairing code: ' + (e && e.message ? e.message : e)
@@ -258,7 +299,7 @@ ControllerLitGUI.prototype._startExpress = function () {
   app.get('/api/cloud', function (req, res) {
     var status;
     try {
-      status = JSON.parse(fs.readFileSync(STATUS_FILE, 'utf8'));
+      status = JSON.parse(fs.readFileSync(self.statusFile, 'utf8'));
     } catch (e) {
       status = {
         state: 'unavailable',
