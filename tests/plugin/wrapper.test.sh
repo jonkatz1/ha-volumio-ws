@@ -52,7 +52,7 @@ teardown() {
   # Reap any fake cloudflared still alive (only possible on a failure).
   local p
   for p in $(sed -n 's/^start pid=\([0-9]*\).*/\1/p' "$FAKE_CF_LOG" 2>/dev/null); do
-    kill "$p" 2>/dev/null || true
+    kill -KILL "$p" 2>/dev/null || true
   done
   kill "$STUB_PID" 2>/dev/null || true
   wait "$STUB_PID" 2>/dev/null || true
@@ -80,6 +80,7 @@ start_wrapper() {
     ensure_cloudflared() { :; }
     sleep() { command sleep 0.05; SECONDS=$(( SECONDS + ${1%%.*} )); }
     eval "$WRAPPER_EXTRA"
+    if [ "${WTRACE:-0}" = 1 ]; then set -x; fi
     main
   ) >> "$T/wrapper.log" 2>&1 &
   WPID=$!
@@ -281,6 +282,133 @@ case_l6_end_to_end_quote_name() {
   check "state running" state_is running
 }
 
+# -- R-a -------------------------------------------------------------------
+# Record the (virtual) time of every token fetch to $T/polls.
+POLL_TRACE='eval "orig_$(declare -f fetch_token)"; fetch_token() { echo "$SECONDS" >> "$T/polls"; orig_fetch_token; }'
+polls_at_least() { [ "$(wc -l < "$T/polls" 2>/dev/null || echo 0)" -ge "$1" ]; }
+poll_delta() {  # poll_delta <n>: seconds between fetch n-1 and n (1-based)
+  local a b
+  a="$(sed -n "$(( $1 - 1 ))p" "$T/polls")"; b="$(sed -n "${1}p" "$T/polls")"
+  echo $(( b - a ))
+}
+in_range() { [ "$1" -ge "$2" ] && [ "$1" -lt "$3" ]; }
+dev() { device_id; }
+script_token() { ctl script "{\"endpoint\":\"token\",\"responses\":$1}" > /dev/null; }
+
+case_ra_defaults() {
+  local v
+  v="$(source "$WRAPPER"; echo "$RECHECK_INTERVAL $RECHECK_RETRY $HTTP_CONNECT_TIMEOUT $HTTP_MAX_TIME $CF_GRACE_PERIOD $CF_STOP_TIMEOUT")"
+  check "defaults: interval 840, retry 60, curl 10/20, grace 5s, stop 10" test "$v" = "840 60 10 20 5s 10"
+  check "api_post passes both curl timeouts" grep -q -- '--connect-timeout "$HTTP_CONNECT_TIMEOUT" --max-time "$HTTP_MAX_TIME"' "$WRAPPER"
+}
+
+case_ra_epoch_change_restarts() {
+  pair_running || { bad "setup pair"; return; }
+  local id; id="$(dev)"
+  check "cloudflared gets TUNNEL_GRACE_PERIOD=5s" grep -q "grace=5s" "$FAKE_CF_LOG"
+  check "first recheck, same epoch" wait_for 30 reqs_at_least token 2 200
+  check "same epoch: no restart" test "$(cf_starts)" = 1
+  local old; old="$(cf_last_pid)"
+  ctl set "{\"deviceId\":\"$id\",\"epoch\":1,\"token\":\"tok-new\"}" > /dev/null
+  check "epoch change restarts cloudflared" wait_for 30 cf_starts_at_least 2
+  check "new child runs with THAT response's token" test "$(cf_last_token)" = "tok-new"
+  check "old child stopped before the new one started" \
+    test "$(grep -n "stop pid=$old" "$FAKE_CF_LOG" | cut -d: -f1)" -lt "$(grep -n '^start' "$FAKE_CF_LOG" | tail -n1 | cut -d: -f1)"
+  check "old child gone" eval "! kill -0 $old 2>/dev/null"
+  check "status running after restart" wait_for 10 state_is running
+  # Absent field, then the same remembered value: no further restarts.
+  script_token '[{"real":true,"epoch":null},{"real":true}]'
+  local n; n="$(reqs token 200)"
+  check "two more rechecks" wait_for 30 reqs_at_least token $(( n + 2 )) 200
+  check "absent / unchanged epoch: no restart" test "$(cf_starts)" = 2
+  # Liveness follows the NEW pid: killing it makes the wrapper exit 1.
+  touch "$FAKE_CF_LOG.die"
+  check "liveness tracks the new child" wait_for 30 wrapper_exited
+  check "exit 1 on new child's death" test "$(exit_code)" = 1
+}
+
+case_ra_term_after_restart() {
+  pair_running || { bad "setup pair"; return; }
+  ctl set "{\"deviceId\":\"$(dev)\",\"epoch\":7}" > /dev/null
+  check "restart happened" wait_for 30 cf_starts_at_least 2
+  # Send TERM once the post-restart status write is done: under MSYS a
+  # signal landing mid-fork (command substitution) can hang Cygwin's
+  # fork emulation -- a test-host artifact, not wrapper behaviour.
+  check "status back to healthy" wait_for 10 eval '[ "$(status_get detail)" = "tunnel healthy" ]'
+  command sleep 0.3
+  stop_wrapper
+  check "TERM stops the current (restarted) child, exit 0" test "$WRAPPER_RC" = 0
+  check "no cloudflared left" wait_for 10 cf_none_running
+}
+
+case_ra_bad_epoch_values_ignored() {
+  pair_running || { bad "setup pair"; return; }
+  # 1e3 must be sent raw (JSON.stringify would normalise it to 1000).
+  script_token '[{"real":true,"epoch":"1"},{"real":true,"epoch":-1},{"real":true,"epoch":1.5},{"status":200,"body":"{\"tunnelToken\":\"tok-x\",\"name\":\"Den\",\"connEpoch\":1e3}"},{"real":true,"epoch":true},{"real":true,"name":"x\",\"connEpoch\":9"}]'
+  check "six rechecks with odd connEpoch values" wait_for 60 reqs_at_least token 7 200
+  check "string/negative/float/exponent/injected/bool: no restart" test "$(cf_starts)" = 1
+  check "injected name shown verbatim, status valid" wait_for 10 eval '[ "$(status_get name)" = "x\",\"connEpoch\":9" ]'
+}
+
+case_ra_baseline_when_first_200_lacks_field() {
+  ctl code '{"code":"BASE1234","name":"Den"}' > /dev/null
+  script_token '[{"real":true,"epoch":null}]'
+  start_wrapper
+  drop_code BASE1234
+  check "running" wait_for 30 cf_starts_at_least 1
+  local id; id="$(dev)"
+  ctl set "{\"deviceId\":\"$id\",\"epoch\":5}" > /dev/null
+  check "recheck with the field" wait_for 30 reqs_at_least token 2 200
+  check "first value seen = baseline, no restart" test "$(cf_starts)" = 1
+  ctl set "{\"deviceId\":\"$id\",\"epoch\":6}" > /dev/null
+  check "then a change restarts" wait_for 30 cf_starts_at_least 2
+}
+
+case_ra_stubborn_child_sigkilled() {
+  pair_running || { bad "setup pair"; return; }
+  # Make the RUNNING child ignore TERM: restart once with the flag set,
+  # clear it, then trigger a second epoch restart.
+  touch "$FAKE_CF_LOG.stubborn"
+  ctl set "{\"deviceId\":\"$(dev)\",\"epoch\":1}" > /dev/null
+  check "first restart (old child obeys TERM)" wait_for 30 cf_starts_at_least 2
+  local stubborn; stubborn="$(cf_last_pid)"
+  rm -f "$FAKE_CF_LOG.stubborn"
+  ctl set "{\"deviceId\":\"$(dev)\",\"epoch\":2}" > /dev/null
+  check "second restart despite a TERM-ignoring child" wait_for 30 cf_starts_at_least 3
+  check "stubborn child saw TERM" grep -q "ignored-term pid=$stubborn" "$FAKE_CF_LOG"
+  check "stubborn child SIGKILLed" eval "! kill -0 $stubborn 2>/dev/null"
+}
+
+case_ra_hung_request_bounded() {
+  WRAPPER_EXTRA='HTTP_MAX_TIME=2; HTTP_CONNECT_TIMEOUT=2'
+  pair_running || { bad "setup pair"; return; }
+  script_token '[{"hangMs":6000}]'
+  check "hung recheck times out (logged as HTTP 000)" wait_for 40 log_has "recheck inconclusive (other, HTTP 000)"
+  check "loop continues: next recheck succeeds" wait_for 40 eval '[ "$(reqs token 200)" -ge 2 ]'
+  check "tunnel untouched" test "$(cf_starts)" = 1 -a "$(status_get state)" = running
+}
+
+case_ra_schedule_and_retry() {
+  WRAPPER_EXTRA="RECHECK_INTERVAL=300; RECHECK_RETRY=60; $POLL_TRACE"
+  pair_running || { bad "setup pair"; return; }
+  script_token '[{"real":true},{"status":503,"body":{"error":"Tunnel not provisioned"}}]'
+  check "four token fetches" wait_for 60 polls_at_least 4
+  # polls: 1 = initial fetch, 2 = recheck ok, 3 = recheck 503, 4 = retry
+  check "recheck interval ~300s (got $(poll_delta 2))" in_range "$(poll_delta 2)" 300 311
+  check "after 503: retry ~60s later (got $(poll_delta 4))" in_range "$(poll_delta 4)" 60 71
+  check "503 never severs the tunnel" test "$(cf_starts)" = 1
+}
+
+case_ra_fixed_deadline() {
+  # Slow API (challenge + token each ~6 s real, ~12 s per poll): the next poll is
+  # scheduled from the previous poll's START, so HTTP time doesn't add.
+  WRAPPER_EXTRA="RECHECK_INTERVAL=300; $POLL_TRACE"
+  pair_running || { bad "setup pair"; return; }
+  ctl throttle '{"ms":6000}' > /dev/null
+  check "three token fetches" wait_for 90 polls_at_least 4
+  check "poll-to-poll stays ~300s despite ~12s HTTP (got $(poll_delta 4))" in_range "$(poll_delta 4)" 300 311
+}
+
 # ======================================================================
 ALL_CASES=(
   fresh_pair
@@ -295,6 +423,15 @@ ALL_CASES=(
   l6_invalid_name_dropped
   l6_detail_and_id
   l6_end_to_end_quote_name
+  ra_defaults
+  ra_epoch_change_restarts
+  ra_term_after_restart
+  ra_bad_epoch_values_ignored
+  ra_baseline_when_first_200_lacks_field
+  ra_stubborn_child_sigkilled
+  ra_hung_request_bounded
+  ra_schedule_and_retry
+  ra_fixed_deadline
 )
 
 CASES=("$@")
