@@ -4,8 +4,8 @@
 # Each case runs the REAL wrapper (sourced; main() called in a subshell)
 # against tests/plugin/stub-api.mjs, with tests/plugin/fake-cloudflared.sh
 # as the tunnel binary. Paths are redirected into a scratch dir; `sleep`
-# is shadowed with a short real sleep that advances bash's SECONDS by
-# the requested amount (virtual time), so 60 s confirmations and 15 min
+# is shadowed with a short real sleep that advances the wrapper's virtual
+# monotonic clock (VCLOCK), so 60 s confirmations and 15 min
 # windows run in milliseconds. Assertions read the stub's request log,
 # the fake cloudflared log, the state files and status.json.
 #
@@ -33,16 +33,19 @@ check() { local d="$1"; shift; if "$@"; then ok "$d"; else bad "$d"; fi; }
 # -- scratch + stub ---------------------------------------------------
 setup() {
   T="$(mktemp -d)"
-  mkdir -p "$T/state/bin" "$T/pair" "$T/run" "$T/stub"
+  mkdir -p "$T/state/bin" "$T/pair" "$T/run" "$T/stub" "$T/conf"
   node "$HERE/stub-api.mjs" "$T/stub" &
   STUB_PID=$!
   local i
   for (( i=0; i<100; i++ )); do [ -s "$T/stub/port" ] && break; command sleep 0.05; done
   BASE="http://127.0.0.1:$(cat "$T/stub/port")"
-  echo "$BASE" > "$T/state/api-base"
+  echo "$BASE" > "$T/conf/api-base"
   openssl genpkey -algorithm ed25519 -out "$T/state/device.key" 2>/dev/null
   cp "$HERE/fake-cloudflared.sh" "$T/state/bin/cloudflared"
   chmod 0755 "$T/state/bin/cloudflared"
+  # The wrapper re-verifies the binary's sha256 before every launch:
+  # pin the fake.
+  FAKE_SHA="$(sha256sum "$T/state/bin/cloudflared" | cut -d' ' -f1)"
   export FAKE_CF_LOG="$T/cf.log"
   : > "$FAKE_CF_LOG"
   : > "$T/stub/requests.jsonl"
@@ -68,19 +71,29 @@ ctl() {
 }
 
 # -- wrapper under test -------------------------------------------------
+# Virtual monotonic time: the wrapper's clock is mono_now (/proc/uptime);
+# the harness shadows it as real uptime + VOFF, and `sleep N` sleeps
+# 0.05 s for real while advancing VOFF by N. Real HTTP time still counts.
+VCLOCK='VOFF=0
+mono_now() { local up rest; read -r up rest < /proc/uptime; NOW=$(( ${up%.*} + VOFF )); }
+sleep() { command sleep 0.05; VOFF=$(( VOFF + ${1%%.*} )); }'
+
+# Point a sourced wrapper at the scratch dir.
+WRAPPER_PATHS='STATE_DIR="$T/state"; PAIR_DIR="$T/pair"; RUN_DIR="$T/run"
+BIN_DIR="$STATE_DIR/bin"; CF_BIN="$BIN_DIR/cloudflared"; CF_SHA256="$FAKE_SHA"
+API_BASE_FILE="$T/conf/api-base"; DEVICE_ID_FILE="$STATE_DIR/device-id"
+KEY_FILE="$STATE_DIR/device.key"; CLAIMED_FLAG="$STATE_DIR/claimed"
+FETCHED_FLAG="$STATE_DIR/has-fetched"; CLAIM_PENDING_FILE="$STATE_DIR/claim-pending"'
+
 # WRAPPER_EXTRA: shell code evaluated after sourcing (per-case overrides).
 start_wrapper() {
   (
     # shellcheck source=/dev/null
     source "$WRAPPER"
-    STATE_DIR="$T/state"; PAIR_DIR="$T/pair"; RUN_DIR="$T/run"
-    BIN_DIR="$STATE_DIR/bin"; CF_BIN="$BIN_DIR/cloudflared"
-    API_BASE_FILE="$STATE_DIR/api-base"; DEVICE_ID_FILE="$STATE_DIR/device-id"
-    KEY_FILE="$STATE_DIR/device.key"; CLAIMED_FLAG="$STATE_DIR/claimed"
-    FETCHED_FLAG="$STATE_DIR/has-fetched"
+    eval "$WRAPPER_PATHS"
     RECHECK_INTERVAL=20
     ensure_cloudflared() { :; }
-    sleep() { command sleep 0.05; SECONDS=$(( SECONDS + ${1%%.*} )); }
+    eval "$VCLOCK"
     eval "$WRAPPER_EXTRA"
     if [ "${WTRACE:-0}" = 1 ]; then set -x; fi
     main
@@ -212,7 +225,7 @@ case_pre_first_fetch_401_never_clears() {
 # Trace every status write and every token fetch (virtual time + whether
 # the claimed flag existed at that moment).
 D1_TRACE='eval "orig_$(declare -f status_write)"; status_write() { echo "$1|${2:-}" >> "$T/status.trace"; orig_status_write "$@"; }
-eval "orig_$(declare -f fetch_token)"; fetch_token() { echo "$SECONDS $([ -f "$CLAIMED_FLAG" ] && echo claimed || echo unclaimed)" >> "$T/polls"; orig_fetch_token; }'
+eval "orig_$(declare -f fetch_token)"; fetch_token() { mono_now; echo "$NOW $([ -f "$CLAIMED_FLAG" ] && echo claimed || echo unclaimed)" >> "$T/polls"; orig_fetch_token; }'
 traced() { grep -qxF -- "$1" "$T/status.trace" 2>/dev/null; }
 identity_intact() { [ -f "$T/state/claimed" ] && [ -f "$T/state/has-fetched" ] && [ -s "$T/state/device-id" ]; }
 identity_cleared() { [ ! -e "$T/state/claimed" ] && [ ! -e "$T/state/has-fetched" ] && [ ! -e "$T/state/device-id" ]; }
@@ -376,7 +389,190 @@ case_claim_503_keeps_code() {
   check "first 503, second 200" test "$(req_status claim 1)$(req_status claim 2)" = "503200"
   check "fresh challenge for the retry" test "$(req_field claim 1 challenge)" != "$(req_field claim 2 challenge)"
   check "fresh register for the retry" test "$(reqs register)" = 2
-  check "status said retrying, never error" eval 'traced "claiming|server busy -- retrying" && ! grep -q "^error|" "$T/status.trace"'
+  check "the 503 was reconciled first (token 401 for the original id)" eval '[ "$(reqs token 401)" = 1 ] && [ "$(req_field token 1 deviceId)" = "$(req_field claim 1 deviceId)" ]'
+  check "status said confirming, never error" eval 'traced "claiming|confirming pairing with server" && ! grep -q "^error|" "$T/status.trace"'
+}
+
+# -- Round 2: ambiguous claim outcome -----------------------------------------
+# claim.js burns the code and binds the key BEFORE provisioning; a
+# client timeout can hide a committed claim.
+case_ambiguous_claim_commit_then_timeout() {
+  WRAPPER_EXTRA="HTTP_MAX_TIME=2; $D1_TRACE"
+  ctl code '{"code":"SLOWOK12","name":"Den"}' > /dev/null
+  ctl script '{"endpoint":"claim","responses":[{"real":true,"delayMs":4000}]}' > /dev/null
+  start_wrapper
+  drop_code SLOWOK12
+  check "paired via reconciliation" wait_for 40 eval 'cf_starts_at_least 1 && state_is running'
+  check "status went through confirming" traced "claiming|confirming pairing with server"
+  check "no second deviceId minted (one register)" test "$(reqs register)" = 1
+  check "one claim only (code not re-sent)" test "$(reqs claim)" = 1
+  check "kept the original id" test "$(device_id)" = "$(req_field claim 1 deviceId)"
+  check "server has exactly that one binding" test "$(bound_ids)" = "$(device_id)"
+  check "claim-pending cleared" test ! -e "$T/state/claim-pending"
+}
+
+case_ambiguous_claim_bound_unprovisioned() {
+  # Contract: token 503 with "bound":true = committed claim, tunnel not
+  # provisioned yet -> paired; the token loop waits for provisioning.
+  WRAPPER_EXTRA="HTTP_MAX_TIME=2"
+  ctl code '{"code":"PROV1234","name":"Den"}' > /dev/null
+  ctl script '{"endpoint":"claim","responses":[{"real":true,"delayMs":4000,"provision":false}]}' > /dev/null
+  start_wrapper
+  drop_code PROV1234
+  check "bound:true 503 accepted as paired" wait_for 40 test -f "$T/state/claimed"
+  check "waiting for the tunnel" wait_for 10 state_is waiting-tunnel
+  ctl set "{\"deviceId\":\"$(device_id)\",\"token\":\"tok-late\"}" > /dev/null
+  check "runs once provisioned" wait_for 40 eval 'cf_starts_at_least 1 && [ "$(cf_last_token)" = tok-late ]'
+  check "one register, one claim" test "$(reqs register)$(reqs claim)" = 11
+}
+
+case_ambiguous_claim_pre_contract_server() {
+  # Today's server: the 503 has no "bound" field -> unknown; keep
+  # reconciling the SAME id, never mint a new one.
+  WRAPPER_EXTRA="HTTP_MAX_TIME=2"
+  ctl contract '{"bound":false}' > /dev/null
+  ctl code '{"code":"OLDS1234","name":"Den"}' > /dev/null
+  ctl script '{"endpoint":"claim","responses":[{"real":true,"delayMs":4000,"provision":false}]}' > /dev/null
+  start_wrapper
+  drop_code OLDS1234
+  check "several unknown reconciliations" wait_for 40 eval '[ "$(reqs token 503)" -ge 3 ]'
+  check "still one register (no new id)" test "$(reqs register)" = 1
+  check "not paired yet, still confirming" eval '[ ! -e "$T/state/claimed" ] && state_is claiming'
+  ctl set "{\"deviceId\":\"$(device_id)\",\"token\":\"tok-late\"}" > /dev/null
+  check "pairs once the token fetch returns 200" wait_for 60 eval 'cf_starts_at_least 1 && state_is running'
+  check "still one register" test "$(reqs register)" = 1
+}
+
+case_ambiguous_claim_survives_restart() {
+  WRAPPER_EXTRA="HTTP_MAX_TIME=2"
+  ctl contract '{"bound":false}' > /dev/null
+  ctl code '{"code":"BOOT1234","name":"Den"}' > /dev/null
+  ctl script '{"endpoint":"claim","responses":[{"real":true,"delayMs":4000,"provision":false}]}' > /dev/null
+  start_wrapper
+  drop_code BOOT1234
+  check "claim outcome unknown" wait_for 40 log_has "Claim outcome unknown"
+  stop_wrapper
+  check "claim-pending persisted" test -f "$T/state/claim-pending"
+  ctl set "{\"deviceId\":\"$(device_id)\",\"token\":\"tok-boot\"}" > /dev/null
+  start_wrapper
+  check "reconciled at boot, paired with the same id" wait_for 40 eval 'cf_starts_at_least 1 && state_is running'
+  check "no second register after restart" test "$(reqs register)" = 1
+  check "boot reconciliation logged" log_has "has an unknown outcome -- reconciling first"
+}
+
+case_ambiguous_claim_gives_up_after_ttl() {
+  WRAPPER_EXTRA="HTTP_MAX_TIME=2; PAIR_CODE_TTL=100"
+  ctl contract '{"bound":false}' > /dev/null
+  ctl code '{"code":"STUK1234","name":"Den"}' > /dev/null
+  ctl script '{"endpoint":"claim","responses":[{"real":true,"delayMs":4000,"provision":false}]}' > /dev/null
+  start_wrapper
+  drop_code STUK1234
+  check "gives up with a pairable error" wait_for 60 eval 'state_is error && [ "$(status_get detail)" = "pairing outcome unknown -- enter a new pairing code" ]'
+  check "claim-pending cleared" test ! -e "$T/state/claim-pending"
+  check "never minted a second id while pending" test "$(reqs register)" = 1
+}
+
+# -- Round 2: clock, argv, epoch, TERM ----------------------------------------
+case_backward_clock_step_ignored() {
+  # Bash SECONDS follows wall-clock steps on Bookworm. Step it back an
+  # hour before every fetch: polls must stay on the monotonic schedule.
+  WRAPPER_EXTRA="RECHECK_INTERVAL=300; $POLL_TRACE"'
+eval "orig2_$(declare -f fetch_token)"; fetch_token() { SECONDS=$(( SECONDS - 3600 )); orig2_fetch_token; }'
+  pair_running || { bad "setup pair"; return; }
+  check "three fetches" wait_for 60 polls_at_least 3
+  check "recheck still ~300s after a -1h step (got $(poll_delta 2))" in_range "$(poll_delta 2)" 300 311
+  check "and again (got $(poll_delta 3))" in_range "$(poll_delta 3)" 300 311
+}
+
+case_argv_has_no_secrets() {
+  WRAPPER_EXTRA='curl() { printf "%s\n" "$*" >> "$T/curl-argv.log"; command curl "$@"; }'
+  pair_running || { bad "setup pair"; return; }
+  check "a recheck happened" wait_for 30 reqs_at_least token 2 200
+  local secrets s leaked=""
+  secrets="$(node -e '
+    const lines=require("fs").readFileSync(process.argv[1],"utf8").trim().split("\n");
+    for (const l of lines) { const r=JSON.parse(l).req; for (const k of ["code","challenge","signature","publicKey"]) if (r[k]) console.log(r[k]); }' "$T/stub/requests.jsonl")"
+  check "secrets collected from the stub log" test -n "$secrets"
+  while IFS= read -r s; do
+    [ -n "$s" ] && grep -qF -- "$s" "$T/curl-argv.log" && leaked="$leaked $s"
+  done <<< "$secrets"
+  check "no code/challenge/signature/key in any curl argv" test -z "$leaked"
+  # (-w's value contains a newline, so count calls by their POST line.)
+  check "every API call sends its body via --data-binary @-" \
+    eval '[ "$(grep -c -- "-X POST" "$T/curl-argv.log")" -ge 5 ] && [ "$(grep -c -- "-X POST" "$T/curl-argv.log")" = "$(grep -c -- "--data-binary @-" "$T/curl-argv.log")" ]'
+}
+
+case_confirm_200_without_epoch_keeps_baseline() {
+  pair_running || { bad "setup pair"; return; }
+  script_token '[{"status":401,"body":{}},{"real":true,"epoch":null}]'
+  check "spurious 401 resumed (restart 1)" wait_for 40 cf_starts_at_least 2
+  ctl set "{\"deviceId\":\"$(device_id)\",\"epoch\":1}" > /dev/null
+  check "a later epoch change still restarts (baseline 0 kept)" wait_for 40 cf_starts_at_least 3
+}
+
+case_term_during_launch_deferred() {
+  local out
+  out="$(
+    source "$WRAPPER"; eval "$WRAPPER_PATHS"
+    trap on_term TERM
+    LAUNCHING=1
+    kill -TERM "$BASHPID"
+    echo "alive STOP=$STOP_REQUESTED"
+  )"
+  check "TERM while launching is recorded, not acted on" test "$out" = "alive STOP=1"
+  (
+    source "$WRAPPER"; eval "$WRAPPER_PATHS"; eval "$VCLOCK"
+    TUNNEL_TOKEN=tok-x
+    eval "orig_$(declare -f stop_tunnel)"
+    stop_tunnel() { echo "$CF_PID" > "$T/stopped.pid"; orig_stop_tunnel; }
+    STOP_REQUESTED=1   # as if TERM landed between fork and CF_PID=$!
+    start_tunnel
+    echo "returned"     # must not be reached
+  ) > "$T/launch.out" 2>&1
+  local rc=$?
+  check "honoured right after CF_PID is known: exit 0" test "$rc" = 0 -a ! -s "$T/launch.out"
+  # (The TERM can land before the fake even logs its start, so the PID
+  # stop_tunnel received is the evidence.)
+  check "stop_tunnel got the NEW child's pid, which is gone" \
+    eval '[ -s "$T/stopped.pid" ] && ! kill -0 "$(cat "$T/stopped.pid")" 2>/dev/null'
+  check "no cloudflared left" cf_none_running
+}
+
+case_binary_reverified_before_launch() {
+  pair_running || { bad "setup pair"; return; }
+  # Swap the binary after boot verification; the next launch (epoch
+  # restart) must refuse it.
+  printf '#!/bin/bash\necho "start pid=$$ token=${TUNNEL_TOKEN:-} SWAPPED" >> "$FAKE_CF_LOG"\nsleep 60\n' > "$T/state/bin/cloudflared"
+  ctl set "{\"deviceId\":\"$(device_id)\",\"epoch\":1}" > /dev/null
+  check "wrapper exits 1 instead of launching" wait_for 40 wrapper_exited
+  check "exit 1" test "$(exit_code)" = 1
+  check "swapped binary never ran" eval '! grep -q SWAPPED "$FAKE_CF_LOG"'
+  check "status reports the pin failure" test "$(status_get detail)" = "cloudflared failed pin verification"
+}
+
+case_download_failure_cleans_temp() {
+  export ARCH_UNDER_TEST=x86_64
+  rm -rf "$T/state/bin"; mkdir -p "$T/state/bin"
+  (
+    source "$WRAPPER"
+    STATE_DIR="$T/state"; RUN_DIR="$T/run"; BIN_DIR="$STATE_DIR/bin"; CF_BIN="$BIN_DIR/cloudflared"
+    uname() { echo "$ARCH_UNDER_TEST"; }
+    curl() { local o=""; while [ $# -gt 0 ]; do [ "$1" = -o ] && o="$2"; shift; done; printf 'partial' > "$o"; return 28; }
+    ensure_cloudflared
+  ) >> "$T/wrapper.log" 2>&1
+  check "exit 1 on a failed download" test $? = 1
+  check "partial temp file removed" test -z "$(ls -A "$T/state/bin")"
+}
+
+case_logs_carry_no_bodies() {
+  ctl code '{"code":"LOGS1234","name":"Den"}' > /dev/null
+  ctl script '{"endpoint":"claim","responses":[{"status":400,"body":{"error":"SECRET-BODY-MARKER"}}]}' > /dev/null
+  ctl script '{"endpoint":"register","responses":[{"status":200,"body":{"deviceId":"SECRET-BODY-MARKER"}}]}' > /dev/null
+  start_wrapper
+  drop_code LOGS1234
+  check "both failures handled" wait_for 30 eval '[ "$(reqs claim)" -ge 1 ]'
+  command sleep 0.5
+  check "no response body in the journal" eval '! grep -q SECRET-BODY-MARKER "$T/wrapper.log"'
 }
 
 case_claim_not_evaluated_variants_keep_code() {
@@ -483,7 +679,7 @@ case_l6_end_to_end_quote_name() {
 
 # -- R-a -------------------------------------------------------------------
 # Record the (virtual) time of every token fetch to $T/polls.
-POLL_TRACE='eval "orig_$(declare -f fetch_token)"; fetch_token() { echo "$SECONDS" >> "$T/polls"; orig_fetch_token; }'
+POLL_TRACE='eval "orig_$(declare -f fetch_token)"; fetch_token() { mono_now; echo "$NOW" >> "$T/polls"; orig_fetch_token; }'
 polls_at_least() { [ "$(wc -l < "$T/polls" 2>/dev/null || echo 0)" -ge "$1" ]; }
 poll_delta() {  # poll_delta <n>: seconds between fetch n-1 and n (1-based)
   local a b
@@ -658,8 +854,8 @@ case_arch_unknown_fails_closed() {
   for m in i686 riscv64 mips armv5tel ""; do
     export ARCH_UNDER_TEST="$m"
     got="$(arch_run "$m")"
-    check "unknown arch '$m': exit 0, no download, status error" \
-      test "$got" = "0||||error|unsupported architecture $m"
+    check "unknown arch '$m': exit 0, no download, status unsupported" \
+      test "$got" = "0||||unsupported|no pinned cloudflared for architecture $m"
   done
 }
 
@@ -735,6 +931,18 @@ ALL_CASES=(
   claim_not_evaluated_variants_keep_code
   claim_400_discards_code
   claim_kept_code_expires
+  ambiguous_claim_commit_then_timeout
+  ambiguous_claim_bound_unprovisioned
+  ambiguous_claim_pre_contract_server
+  ambiguous_claim_survives_restart
+  ambiguous_claim_gives_up_after_ttl
+  backward_clock_step_ignored
+  argv_has_no_secrets
+  confirm_200_without_epoch_keeps_baseline
+  term_during_launch_deferred
+  binary_reverified_before_launch
+  download_failure_cleans_temp
+  logs_carry_no_bodies
   arch_table
   arch_unknown_fails_closed
   arch_existing_good_binary_kept

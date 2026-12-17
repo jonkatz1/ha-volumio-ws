@@ -15,7 +15,13 @@
 //                    {status, body}            canned reply (body object or raw string)
 //                    {real:true, epoch, name, token}  real auth, then override 200 fields
 //                                              (epoch:null drops connEpoch; epoch may be any JSON value)
+//                    {real:true, delayMs}      real handling (e.g. a claim COMMITS), then wait
+//                                              before replying (commit-then-timeout tests)
+//                    {real:true, provision:false}  claim: bind, but leave the tunnel token NULL
 //                    {hangMs}                  wait then reply 503 (client timeout tests)
+//   /__ctl/contract {bound}                   token 503 for a bound-but-unprovisioned device
+//                                              carries "bound":true (default, the T72 contract);
+//                                              bound:false emulates the pre-contract server
 //   /__ctl/forget-staged                      drop every staged key (sweep)
 //   /__ctl/revoke  {deviceId}                 delete the bound row
 //   /__ctl/set     {deviceId, epoch?, name?, token?}
@@ -40,6 +46,7 @@ const challenges = new Map(); // deviceId -> Set
 const codes = new Map(); // code -> {name, claimed}
 const scripts = new Map(); // endpoint -> [entries]
 let throttleMs = 0;
+let contractBound = true;
 
 const SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
 const b64u = (buf) => buf.toString("base64url");
@@ -99,6 +106,9 @@ function real(endpoint, body) {
       if (!dev) return [401, { error: "Unauthorized" }];
       if (!verifySig(dev.pub, body.challenge, body.signature)) return [401, { error: "Unauthorized" }];
       if (!consume(body.deviceId, body.challenge)) return [401, { error: "Unauthorized" }];
+      if (!dev.token) {
+        return [503, contractBound ? { error: "Tunnel not provisioned", bound: true } : { error: "Tunnel not provisioned" }];
+      }
       return [200, { tunnelToken: dev.token, name: dev.name, connEpoch: dev.epoch }];
     }
   }
@@ -118,6 +128,10 @@ async function respond(endpoint, body) {
   }
   if (entry.real) {
     const [status, out] = real(endpoint, body);
+    if (endpoint === "claim" && status === 200 && entry.provision === false) {
+      bound.get(body.deviceId).token = null;
+    }
+    if (entry.delayMs) await sleep(entry.delayMs);
     if (status !== 200) return [status, out];
     if ("epoch" in entry) {
       if (entry.epoch === null) delete out.connEpoch;
@@ -157,6 +171,7 @@ const server = http.createServer((req, res) => {
         const d = bound.get(body.deviceId);
         if (d) for (const k of ["epoch", "name", "token"]) if (k in body) d[k] = body[k];
       } else if (op === "throttle") throttleMs = Number(body.ms) || 0;
+      else if (op === "contract") contractBound = body.bound !== false;
       return send(res, 200, {
         staged: [...staged.keys()],
         stagedKeys: Object.fromEntries(staged),
