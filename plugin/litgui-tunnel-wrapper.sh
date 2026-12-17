@@ -32,19 +32,42 @@ FETCHED_FLAG="$STATE_DIR/has-fetched"
 RECHECK_INTERVAL=900
 API_BASE=""
 DEVICE_ID=""
+# DEVICE_NAME holds the name as JSON string CONTENT (escapes kept, as
+# extracted by json_str_field) -- written into status.json verbatim.
 DEVICE_NAME=""
 TUNNEL_TOKEN=""
 CF_PID=""
 
 log() { echo "[litgui-tunnel] $*"; }
 
+UUID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+
+# T72 L-6: escape a raw shell string as JSON string content. C0
+# controls other than tab/LF/CR are dropped; \ " LF CR TAB escaped.
+json_escape() {
+  local s
+  s="$(printf '%s' "$1" | tr -d '\000-\010\013\014\016-\037')"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\n'/\\n}"
+  s="${s//$'\r'/\\r}"
+  s="${s//$'\t'/\\t}"
+  printf '%s' "$s"
+}
+
 # Status for volumio's /api/cloud (world-readable tmpfs; reset on
 # service stop -- correct runtime semantics). Never fatal.
+# T72 L-6: every field is valid JSON (state/detail escaped, deviceId
+# only if it is a UUID, name already JSON content), and the file is
+# replaced atomically (tmp + mv) so /api/cloud never reads a partial.
 status_write() {
-  printf '{"state":"%s","detail":"%s","deviceId":"%s","name":"%s"}\n' \
-    "$1" "$(printf '%s' "${2:-}" | tr -d '"')" "${DEVICE_ID}" \
-    "$(printf '%s' "${DEVICE_NAME:-}" | tr -d '"')" \
-    > "$RUN_DIR/status.json" 2>/dev/null || true
+  local id="" tmp="$RUN_DIR/.status.json.$$"
+  [[ "$DEVICE_ID" =~ $UUID_RE ]] && id="$DEVICE_ID"
+  {
+    printf '{"state":"%s","detail":"%s","deviceId":"%s","name":"%s"}\n' \
+      "$(json_escape "$1")" "$(json_escape "${2:-}")" "$id" "${DEVICE_NAME:-}" \
+      > "$tmp" && mv -f "$tmp" "$RUN_DIR/status.json"
+  } 2>/dev/null || rm -f "$tmp" 2>/dev/null || true
 }
 
 verify() { echo "${CF_SHA256}  ${1}" | sha256sum -c --status; }
@@ -58,11 +81,27 @@ b64url_decode() {
   printf '%s' "$s" | basenc -d --base64url
 }
 
+# Quoted field with no escapes possible (UUID, base64url): spaces
+# stripped, first quote ends the value.
 json_field() { tr -d ' \n' | sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p"; }
 
-# Like json_field but preserves spaces inside the value (device names).
-# Only strips newlines; the regex is the same first-match extraction.
-json_field_text() { tr -d '\n' | sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p"; }
+# T72 L-6: escape-aware string field (device names). Returns the JSON
+# string CONTENT (escapes kept, e.g. Living \"Room\"), so it can be
+# written back into JSON verbatim -- lossless, no decoding in bash. An
+# escaped quote never ends the match, and a key inside a value is always
+# preceded by a backslash, so only the real top-level key matches.
+# Anything that is not valid JSON string content yields "": after
+# removing the escapes JSON defines, no quote, backslash or control
+# byte may remain. Byte-wise (LC_ALL=C) so UTF-8 names pass in any
+# service locale.
+json_str_field() {
+  local v rest
+  v="$(tr -d '\n' | LC_ALL=C sed -n "s/.*\"$1\":\"\(\([^\"\\\\]\|\\\\.\)*\)\".*/\1/p")"
+  rest="$(printf '%s' "$v" | LC_ALL=C sed 's/\\\(["\\/bfnrt]\|u[0-9a-fA-F]\{4\}\)//g')"
+  case "$rest" in *[\"\\]*) v="" ;; esac
+  [ -z "$(printf '%s' "$rest" | LC_ALL=C tr -cd '\001-\037')" ] || v=""
+  printf '%s' "$v"
+}
 
 # Direct-call POST helper (NOT via $() -- subshell strands globals).
 # Sets HTTP_CODE + HTTP_BODY; 000 = network failure.
@@ -207,7 +246,7 @@ acquire_token() {
           exit 1
         fi
         touch "$FETCHED_FLAG"
-        DEVICE_NAME="$(printf '%s' "$HTTP_BODY" | json_field_text name)"
+        DEVICE_NAME="$(printf '%s' "$HTTP_BODY" | json_str_field name)"
         return 0
         ;;
       401)
@@ -271,7 +310,7 @@ supervise() {
         "{\"deviceId\":\"$DEVICE_ID\",\"challenge\":\"$CHALLENGE\",\"signature\":\"$SIGNATURE\"}"
       case "$HTTP_CODE" in
         200)
-          DEVICE_NAME="$(printf '%s' "$HTTP_BODY" | json_field_text name)"
+          DEVICE_NAME="$(printf '%s' "$HTTP_BODY" | json_str_field name)"
           status_write running "tunnel healthy"
           ;;
         401)

@@ -213,6 +213,74 @@ case_revoke_exits() {
   check "cloudflared stopped" cf_none_running
 }
 
+# -- L-6 -----------------------------------------------------------------
+# Run status_write in a sourced wrapper for one token-response body and
+# return the decoded status fields (via node) as name|state|detail|id.
+l6_roundtrip() {  # <response body> [detail] [deviceId]
+  (
+    source "$WRAPPER"
+    RUN_DIR="$T/run"
+    DEVICE_ID="${3:-}"
+    DEVICE_NAME="$(printf '%s' "$1" | json_str_field name)"
+    status_write running "${2:-ok}"
+  )
+  node -e '
+    const s = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+    process.stdout.write([s.name, s.state, s.detail, s.deviceId].join("|"));
+  ' "$T/run/status.json" 2>/dev/null || printf '<invalid>'
+}
+# Body as the server would send it: JSON.stringify of the given name.
+body_for() { node -e 'process.stdout.write(JSON.stringify({tunnelToken:"t",name:process.argv[1],connEpoch:0}))' "$1"; }
+
+case_l6_quote_reproduction() {
+  # The T72 Step-0 reproduction: this name made status.json invalid.
+  local got
+  got="$(l6_roundtrip "$(body_for 'Living "Room"')")"
+  check "Living \"Room\" round-trips through valid JSON" test "$got" = 'Living "Room"|running|ok|'
+}
+
+case_l6_names() {
+  local n got
+  for n in 'a\b' 'trailing\' 'x","state":"running' 'café ☕' $'line1\nline2' $'tab\there' \
+           '\u0041 literal' "$(printf 'x%.0s' {1..200})" ''; do
+    got="$(l6_roundtrip "$(body_for "$n")")"
+    check "name $(printf '%q' "$n" | cut -c1-40) round-trips" test "$got" = "$n|running|ok|"
+  done
+  got="$(l6_roundtrip '{"tunnelToken":"t","name":"x\",\"connEpoch\":9","connEpoch":0}')"
+  check "injected key stays inside the name" test "$got" = 'x","connEpoch":9|running|ok|'
+  # The service may run under the C locale: UTF-8 names must still pass.
+  got="$(LC_ALL=C l6_roundtrip "$(body_for 'café ☕ "q"')")"
+  check "UTF-8 name round-trips under LC_ALL=C" test "$got" = 'café ☕ "q"|running|ok|'
+}
+
+case_l6_invalid_name_dropped() {
+  # Malformed (not valid JSON string content) -> name "", file still valid.
+  local got
+  got="$(l6_roundtrip '{"name":"bad\x01escape","tunnelToken":"t"}')"
+  check "invalid escape -> empty name, valid JSON" test "$got" = '|running|ok|'
+  got="$(l6_roundtrip "{\"name\":\"raw$(printf '\001')ctl\",\"tunnelToken\":\"t\"}")"
+  check "raw control char -> empty name, valid JSON" test "$got" = '|running|ok|'
+}
+
+case_l6_detail_and_id() {
+  local got
+  got="$(l6_roundtrip '{"name":"n"}' $'say "hi" \\ back\nnew\001line' 'not-a-uuid"')"
+  check "detail escaped, control dropped, bad id blanked" \
+    test "$got" = $'n|running|say "hi" \\ back\nnewline|'
+  got="$(l6_roundtrip '{"name":"n"}' ok '0a1b2c3d-0000-4000-8000-00000000abcd')"
+  check "UUID deviceId kept" test "$got" = 'n|running|ok|0a1b2c3d-0000-4000-8000-00000000abcd'
+  check "no temp file left behind" test -z "$(ls -A "$T/run" | grep -v '^status.json$')"
+}
+
+case_l6_end_to_end_quote_name() {
+  ctl code '{"code":"QUOTE123","name":"Living \"Room\""}' > /dev/null
+  start_wrapper
+  drop_code QUOTE123
+  check "tunnel running" wait_for 30 cf_starts_at_least 1
+  check "status.json valid with the quoted name" wait_for 10 eval '[ "$(status_get name)" = "Living \"Room\"" ]'
+  check "state running" state_is running
+}
+
 # ======================================================================
 ALL_CASES=(
   fresh_pair
@@ -222,6 +290,11 @@ ALL_CASES=(
   sigterm_stops_tunnel
   pre_first_fetch_401_never_clears
   revoke_exits
+  l6_quote_reproduction
+  l6_names
+  l6_invalid_name_dropped
+  l6_detail_and_id
+  l6_end_to_end_quote_name
 )
 
 CASES=("$@")
