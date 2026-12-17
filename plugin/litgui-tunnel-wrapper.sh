@@ -27,9 +27,13 @@ PAIR_DIR="/var/lib/litgui-pair"
 RUN_DIR="/run/litgui-tunnel"
 BIN_DIR="$STATE_DIR/bin"
 CF_BIN="$BIN_DIR/cloudflared"
+# cloudflared pin (T72): ONE release, a sha256 per architecture asset
+# (cf_select_asset). Updating the pin = new version + every sha256 from
+# the release's asset digests.
 CF_VERSION="2026.6.1"
-CF_SHA256="59816ce9b16db71f5bc2a86d59b3632a96c8c3ee934bde2bc8641ee83a6070eb"
-CF_URL="https://github.com/cloudflare/cloudflared/releases/download/${CF_VERSION}/cloudflared-linux-arm64"
+CF_ASSET=""
+CF_SHA256=""
+CF_URL=""
 API_BASE_FILE="$STATE_DIR/api-base"
 DEVICE_ID_FILE="$STATE_DIR/device-id"
 KEY_FILE="$STATE_DIR/device.key"
@@ -108,6 +112,32 @@ status_write() {
 
 verify() { echo "${CF_SHA256}  ${1}" | sha256sum -c --status; }
 
+# Pick the cloudflared asset + sha256 for this machine (uname -m = the
+# kernel's arch; cloudflared is a static Go binary, so a 64-bit kernel
+# runs the arm64 build even under a 32-bit userland). Covers the
+# declared armhf + amd64 and arm64; armv6 (Pi Zero/1, armhf userland)
+# takes the GOARM=5 "arm" build because "armhf" is GOARM=7. Anything
+# else returns 1: fail closed, never guess a binary.
+cf_select_asset() {
+  case "$(uname -m)" in
+    aarch64|arm64)
+      CF_ASSET="cloudflared-linux-arm64"
+      CF_SHA256="59816ce9b16db71f5bc2a86d59b3632a96c8c3ee934bde2bc8641ee83a6070eb" ;;
+    x86_64|amd64)
+      CF_ASSET="cloudflared-linux-amd64"
+      CF_SHA256="5861a10a438fe8ddcfebb3b830f83966cbf193edafce0fe2eeb198fbae1f7a22" ;;
+    armv7l|armv8l)
+      CF_ASSET="cloudflared-linux-armhf"
+      CF_SHA256="c742494eb1f90f6d43bbb07ef660e565e0baae15e49e4041626ac4d413d39072" ;;
+    armv6l)
+      CF_ASSET="cloudflared-linux-arm"
+      CF_SHA256="c07674eb6e13172d031e3ddc55c8817ed2a36ce00b0d42693e178c4317f9c1b8" ;;
+    *)
+      return 1 ;;
+  esac
+  CF_URL="https://github.com/cloudflare/cloudflared/releases/download/${CF_VERSION}/${CF_ASSET}"
+}
+
 b64url_decode() {
   local s="$1"
   case $(( ${#s} % 4 )) in
@@ -175,6 +205,11 @@ get_signed_challenge() {
 
 # -- 1. Ensure pinned cloudflared --------------------------------
 ensure_cloudflared() {
+  if ! cf_select_asset; then
+    log "ERROR: no pinned cloudflared for architecture '$(uname -m)' -- refusing to run"
+    status_write error "unsupported architecture $(uname -m)"
+    exit 0   # fail closed; a restart loop cannot fix the architecture
+  fi
   mkdir -p "$BIN_DIR"
   if [ -x "$CF_BIN" ] && verify "$CF_BIN"; then
     return 0
@@ -183,9 +218,9 @@ ensure_cloudflared() {
     log "cloudflared present but FAILS pin verification -- replacing"
     rm -f "$CF_BIN"
   fi
-  log "Downloading cloudflared ${CF_VERSION}..."
+  log "Downloading cloudflared ${CF_VERSION} (${CF_ASSET})..."
   local tmp="$BIN_DIR/.cf-download.$$"
-  curl -fsSL "$CF_URL" -o "$tmp"
+  curl -fsSL --connect-timeout "$HTTP_CONNECT_TIMEOUT" --max-time 600 "$CF_URL" -o "$tmp"
   if ! verify "$tmp"; then
     rm -f "$tmp"
     log "ERROR: downloaded binary fails sha256 pin -- refusing to run"

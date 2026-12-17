@@ -2,7 +2,7 @@
 # T72 harness for plugin/litgui-tunnel-wrapper.sh -- no device needed.
 #
 # Each case runs the REAL wrapper (sourced; main() called in a subshell)
-# against tests/plugin/stub-api.mjs, with tests/plugin/fake-cloudflared
+# against tests/plugin/stub-api.mjs, with tests/plugin/fake-cloudflared.sh
 # as the tunnel binary. Paths are redirected into a scratch dir; `sleep`
 # is shadowed with a short real sleep that advances bash's SECONDS by
 # the requested amount (virtual time), so 60 s confirmations and 15 min
@@ -41,7 +41,7 @@ setup() {
   BASE="http://127.0.0.1:$(cat "$T/stub/port")"
   echo "$BASE" > "$T/state/api-base"
   openssl genpkey -algorithm ed25519 -out "$T/state/device.key" 2>/dev/null
-  cp "$HERE/fake-cloudflared" "$T/state/bin/cloudflared"
+  cp "$HERE/fake-cloudflared.sh" "$T/state/bin/cloudflared"
   chmod 0755 "$T/state/bin/cloudflared"
   export FAKE_CF_LOG="$T/cf.log"
   : > "$FAKE_CF_LOG"
@@ -608,6 +608,97 @@ case_ra_fixed_deadline() {
   check "poll-to-poll stays ~300s despite ~12s HTTP (got $(poll_delta 4))" in_range "$(poll_delta 4)" 300 311
 }
 
+# -- cloudflared per-architecture pin ------------------------------------
+# Runs the REAL ensure_cloudflared with uname/curl shadowed; prints
+# "rc|asset|sha256|curl-url|status-state|status-detail".
+arch_run() {  # arch_run <uname -m> [preexisting-binary-content]
+  rm -f "$T/run/status.json" "$T/curl.log"
+  rm -rf "$T/state/bin"; mkdir -p "$T/state/bin"
+  [ -n "${2:-}" ] && { printf '%s' "$2" > "$T/state/bin/cloudflared"; chmod 0755 "$T/state/bin/cloudflared"; }
+  local rc
+  (
+    source "$WRAPPER"
+    STATE_DIR="$T/state"; RUN_DIR="$T/run"; BIN_DIR="$STATE_DIR/bin"; CF_BIN="$BIN_DIR/cloudflared"
+    uname() { [ "${1:-}" = "-m" ] && echo "$ARCH_UNDER_TEST"; }
+    # Download stand-in: records the URL, writes bytes that fail the pin.
+    curl() { local o="" u=""; while [ $# -gt 0 ]; do case "$1" in -o) o="$2"; shift ;; http*) u="$1" ;; esac; shift; done
+             echo "$u" >> "$T/curl.log"; printf 'not cloudflared' > "$o"; }
+    ensure_cloudflared
+    echo "ASSET=$CF_ASSET SHA=$CF_SHA256" > "$T/arch.out"
+  ) >> "$T/wrapper.log" 2>&1
+  rc=$?
+  local asset="" sha=""
+  [ -f "$T/arch.out" ] && { asset="$(sed -n 's/^ASSET=\([^ ]*\).*/\1/p' "$T/arch.out")"; sha="$(sed -n 's/.*SHA=\(.*\)/\1/p' "$T/arch.out")"; rm -f "$T/arch.out"; }
+  printf '%s|%s|%s|%s|%s|%s' "$rc" "$asset" "$sha" "$(cat "$T/curl.log" 2>/dev/null)" "$(status_get state)" "$(status_get detail)"
+}
+
+case_arch_table() {
+  local m want got
+  for m in aarch64:cloudflared-linux-arm64:59816ce9b16db71f5bc2a86d59b3632a96c8c3ee934bde2bc8641ee83a6070eb \
+           x86_64:cloudflared-linux-amd64:5861a10a438fe8ddcfebb3b830f83966cbf193edafce0fe2eeb198fbae1f7a22 \
+           armv7l:cloudflared-linux-armhf:c742494eb1f90f6d43bbb07ef660e565e0baae15e49e4041626ac4d413d39072 \
+           armv8l:cloudflared-linux-armhf:c742494eb1f90f6d43bbb07ef660e565e0baae15e49e4041626ac4d413d39072 \
+           armv6l:cloudflared-linux-arm:c07674eb6e13172d031e3ddc55c8817ed2a36ce00b0d42693e178c4317f9c1b8; do
+    IFS=: read -r ARCH_UNDER_TEST asset sha <<< "$m"
+    export ARCH_UNDER_TEST
+    # A binary that fails its pin forces a download of THIS arch's asset,
+    # whose (fake) bytes then fail the sha256 -> exit 1, nothing installed.
+    got="$(arch_run "$ARCH_UNDER_TEST" "stale binary")"
+    want="1|||https://github.com/cloudflare/cloudflared/releases/download/2026.6.1/$asset|<invalid>|<invalid>"
+    check "$ARCH_UNDER_TEST -> $asset download, pin rejects bad bytes" test "$got" = "$want"
+    check "$ARCH_UNDER_TEST: nothing installed" test ! -e "$T/state/bin/cloudflared" -a -z "$(ls -A "$T/state/bin")"
+    # The asset's sha256 is the one selected for this arch.
+    got="$(source "$WRAPPER"; uname() { echo "$ARCH_UNDER_TEST"; }; cf_select_asset; echo "$CF_ASSET $CF_SHA256")"
+    check "$ARCH_UNDER_TEST sha256 pin" test "$got" = "$asset $sha"
+  done
+}
+
+case_arch_unknown_fails_closed() {
+  local m got
+  for m in i686 riscv64 mips armv5tel ""; do
+    export ARCH_UNDER_TEST="$m"
+    got="$(arch_run "$m")"
+    check "unknown arch '$m': exit 0, no download, status error" \
+      test "$got" = "0||||error|unsupported architecture $m"
+  done
+}
+
+case_arch_existing_good_binary_kept() {
+  # A binary whose sha256 matches the selected pin is kept (no download).
+  export ARCH_UNDER_TEST=x86_64
+  # Shebang content: MSYS derives -x from the file's content.
+  local content=$'#!/bin/sh\necho pinned-test-binary' sum
+  sum="$(printf '%s' "$content" | sha256sum | cut -d' ' -f1)"
+  rm -f "$T/curl.log"; printf '%s' "$content" > "$T/state/bin/cloudflared"; chmod 0755 "$T/state/bin/cloudflared"
+  (
+    source "$WRAPPER"
+    STATE_DIR="$T/state"; RUN_DIR="$T/run"; BIN_DIR="$STATE_DIR/bin"; CF_BIN="$BIN_DIR/cloudflared"
+    uname() { echo "$ARCH_UNDER_TEST"; }
+    curl() { echo "called" >> "$T/curl.log"; return 1; }
+    eval "orig_$(declare -f cf_select_asset)"
+    cf_select_asset() { orig_cf_select_asset; CF_SHA256="$sum"; }
+    ensure_cloudflared
+  ) >> "$T/wrapper.log" 2>&1
+  check "verified binary kept, exit 0" test $? = 0
+  check "no download attempted" test ! -e "$T/curl.log"
+}
+
+case_arch_pins_match_release_digests() {
+  # Network check (skipped offline): every table sha256 equals GitHub's
+  # published asset digest for CF_VERSION.
+  local json
+  json="$(curl -fsS --max-time 20 "https://api.github.com/repos/cloudflare/cloudflared/releases/tags/2026.6.1" 2>/dev/null)" ||
+    { echo "  skip - GitHub API unreachable"; return; }
+  local m asset sha
+  for m in aarch64 x86_64 armv7l armv6l; do
+    read -r asset sha <<< "$(source "$WRAPPER"; uname() { echo "$m"; }; cf_select_asset; echo "$CF_ASSET $CF_SHA256")"
+    check "$asset digest matches GitHub" eval "printf '%s' \"\$json\" | node -e '
+      let s=\"\";process.stdin.on(\"data\",d=>s+=d).on(\"end\",()=>{
+        const a=JSON.parse(s).assets.find(x=>x.name===process.argv[1]);
+        process.exit(a && a.digest===\"sha256:\"+process.argv[2] ? 0 : 1)})' $asset $sha"
+  done
+}
+
 # ======================================================================
 ALL_CASES=(
   fresh_pair
@@ -644,6 +735,10 @@ ALL_CASES=(
   claim_not_evaluated_variants_keep_code
   claim_400_discards_code
   claim_kept_code_expires
+  arch_table
+  arch_unknown_fails_closed
+  arch_existing_good_binary_kept
+  arch_pins_match_release_digests
 )
 
 CASES=("$@")
