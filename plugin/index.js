@@ -37,6 +37,10 @@ var DEFAULT_PORT = 7777;
 
 var PAIR_DIR = '/var/lib/litgui-pair';
 var STATUS_FILE = '/run/litgui-tunnel/status.json';
+// T72: the tunnel service's API base (root-owned, written by install.sh).
+// A queued code is tagged with it so the service never sends a code to
+// a different API origin than the one it was entered for.
+var API_BASE_FILE = '/etc/litgui-tunnel/api-base';
 // Pairing drop file mode: owner volumio (writer) + group litgui-tunnel
 // (reader, via the setgid PAIR_DIR install.sh creates); nobody else.
 var PAIR_CODE_MODE = 416; // 0640
@@ -84,12 +88,14 @@ function hostAllowed(hostHeader) {
 // the service never reads a partial write.
 // Any failure after the temp file exists (write, fchmod, close, rename)
 // removes it, so a full volume can't accumulate .code.* files.
-function writePairCode(dir, code) {
+// Content: "origin <api-base>\n<code>\n" (the service discards a code
+// whose tag differs from its api-base, and any untagged drop).
+function writePairCode(dir, origin, code) {
   var tmp = path.join(dir, '.code.' + process.pid + '.' + crypto.randomBytes(6).toString('hex'));
   var fd = fs.openSync(tmp, 'wx', PAIR_CODE_MODE);
   try {
     try {
-      fs.writeSync(fd, code + '\n');
+      fs.writeSync(fd, 'origin ' + origin + '\n' + code + '\n');
       fs.fchmodSync(fd, PAIR_CODE_MODE);
     } finally {
       fs.closeSync(fd);
@@ -99,6 +105,18 @@ function writePairCode(dir, code) {
     try { fs.unlinkSync(tmp); } catch (e2) {}
     throw e;
   }
+}
+
+// The API base exactly as the service reads it (first line, whitespace
+// removed); null when missing or not an https origin (install.sh's rule).
+function readApiBase(file) {
+  var v;
+  try {
+    v = fs.readFileSync(file, 'utf8').slice(0, 512).split('\n')[0].replace(/[ \t\n\v\f\r]/g, '');
+  } catch (e) {
+    return null;
+  }
+  return /^https:\/\/[A-Za-z0-9.-]+(:[0-9]{1,5})?$/.test(v) ? v : null;
 }
 
 function ControllerLitGUI(context) {
@@ -114,6 +132,7 @@ function ControllerLitGUI(context) {
   // point them at fixtures).
   this.statusFile = STATUS_FILE;
   this.pairDir = PAIR_DIR;
+  this.apiBaseFile = API_BASE_FILE;
 }
 
 ControllerLitGUI.prototype.onVolumioStart = function () {
@@ -282,9 +301,13 @@ ControllerLitGUI.prototype._startExpress = function () {
     if (state !== 'idle' && state !== 'error') {
       return res.status(409).json({ error: 'pairing unavailable', state: state });
     }
+    var origin = readApiBase(self.apiBaseFile);
+    if (!origin) {
+      return res.status(409).json({ error: 'pairing unavailable', state: 'unavailable' });
+    }
 
     try {
-      writePairCode(self.pairDir, code);
+      writePairCode(self.pairDir, origin, code);
     } catch (e) {
       self.logger.warn(
         '[LitGUI] Could not write pairing code: ' + (e && e.message ? e.message : e)

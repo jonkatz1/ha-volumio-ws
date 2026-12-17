@@ -33,6 +33,7 @@ let controller;
 let port;
 let statusFile;
 let pairDir;
+let apiBaseFile;
 // The real drop file as this host resolves it (C:\var\lib\... on
 // Windows): must be no more present after the suite than before.
 const REAL_CODE_FILE = path.resolve("/var/lib/litgui-pair/code");
@@ -99,6 +100,9 @@ before(async () => {
   fs.mkdirSync(pairDir);
   controller.statusFile = statusFile;
   controller.pairDir = pairDir;
+  apiBaseFile = path.join(scratch, "fixture-api-base");
+  fs.writeFileSync(apiBaseFile, "https://preview.example \nignored\n");
+  controller.apiBaseFile = apiBaseFile;
   port = await freePort();
   controller.port = port;
   controller._startExpress();
@@ -285,19 +289,38 @@ test("pair: idle service -> 200, code written ONLY to the fixture dir, atomicall
     const r = await pair("localhost", "application/json", '{"code":"ab-cd 1234"}');
     assert.equal(r.status, 200, r.body);
     assert.deepEqual(pairDirEntries(), ["code"], "no temp file left behind");
-    assert.equal(fs.readFileSync(path.join(pairDir, "code"), "utf8"), "ABCD1234\n");
+    assert.equal(fs.readFileSync(path.join(pairDir, "code"), "utf8"), "origin https://preview.example\nABCD1234\n");
     if (process.platform !== "win32") {
       assert.equal(fs.statSync(path.join(pairDir, "code")).mode & 0o777, 0o640);
     }
     // A second code replaces the first (rename over), never appends.
     const r2 = await pair("localhost", "application/json", '{"code":"ZZZZ9999"}');
     assert.equal(r2.status, 200);
-    assert.equal(fs.readFileSync(path.join(pairDir, "code"), "utf8"), "ZZZZ9999\n");
+    assert.equal(fs.readFileSync(path.join(pairDir, "code"), "utf8"), "origin https://preview.example\nZZZZ9999\n");
   } finally {
     fs.rmSync(path.join(pairDir, "code"), { force: true });
     setStatus(null);
   }
 });
+
+// T72 round 7: the drop is tagged with the service's API base; without a
+// usable one there is nothing to tag it with.
+for (const [label, content] of [["missing", null], ["not https", "http://preview.example\n"], ["with a path", "https://preview.example/x\n"]]) {
+  test(`pair: api-base ${label} -> 409 unavailable, nothing written`, async () => {
+    setStatus("idle");
+    if (content === null) fs.rmSync(apiBaseFile, { force: true });
+    else fs.writeFileSync(apiBaseFile, content);
+    try {
+      const r = await pair("localhost");
+      assert.equal(r.status, 409, r.body);
+      assert.equal(JSON.parse(r.body).state, "unavailable");
+      assert.deepEqual(pairDirEntries(), []);
+    } finally {
+      fs.writeFileSync(apiBaseFile, "https://preview.example \nignored\n");
+      setStatus(null);
+    }
+  });
+}
 
 test("pair: a failed publish (rename blocked) -> 500 and no temp file left", async () => {
   setStatus("idle");

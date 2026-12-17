@@ -994,24 +994,35 @@ sleep_capped() {
 }
 
 # Read and consume the pairing-code drop file (never through a symlink).
+# T72: the drop is "origin <api-base>\n<code>\n" (index.js tags it with
+# the API base it was entered for). A tag other than API_BASE byte for
+# byte (CODE_DROP=origin) or no tag at all (CODE_DROP=untagged: a
+# pre-round-7 plugin, whose origin can't be established -- including a
+# publisher that renames its file in after an origin change) is
+# discarded, never sent. The file is read once.
 # Code normalisation (contract, shared with index.js and the server's
 # lookup, stored MAC and replay MAC): delete every character outside
 # ASCII [A-Za-z0-9], then ASCII-uppercase; valid iff 1-32 characters.
-# A drop file over 256 bytes is invalid (CODE_IN="").
+# A drop file over 512 bytes is invalid (CODE_IN="", CODE_DROP=invalid).
 take_code() {
-  local size
-  CODE_IN=""
+  local size content first
+  CODE_IN=""; CODE_DROP=""
   if [ -L "$PAIR_DIR/code" ]; then
     rm -f "$PAIR_DIR/code"
     return 1
   fi
   [ -f "$PAIR_DIR/code" ] || return 1
-  size="$(wc -c < "$PAIR_DIR/code")" || size=257
-  if [ "$size" -le 256 ]; then
-    CODE_IN="$(LC_ALL=C tr -cd 'A-Za-z0-9' < "$PAIR_DIR/code" | LC_ALL=C tr 'a-z' 'A-Z')" || CODE_IN=""
-    if [ "${#CODE_IN}" -gt 32 ]; then CODE_IN=""; fi
-  fi
+  size="$(wc -c < "$PAIR_DIR/code")" || size=513
+  content=""
+  if [ "$size" -le 512 ]; then content="$(head -c 512 "$PAIR_DIR/code" 2>/dev/null)" || content=""; fi
   rm -f "$PAIR_DIR/code"
+  if [ "$size" -gt 512 ]; then CODE_DROP=invalid; return 0; fi
+  first="${content%%$'\n'*}"
+  if [ "$first" = "$content" ] || [[ "$first" != "origin "* ]]; then CODE_DROP=untagged; return 0; fi
+  if [ "${first#origin }" != "$API_BASE" ]; then CODE_DROP=origin; return 0; fi
+  CODE_IN="$(printf '%s' "${content#*$'\n'}" | LC_ALL=C tr -cd 'A-Za-z0-9' | LC_ALL=C tr 'a-z' 'A-Z')" || CODE_IN=""
+  if [ "${#CODE_IN}" -gt 32 ]; then CODE_IN=""; fi
+  [ -n "$CODE_IN" ] || CODE_DROP=invalid
   return 0
 }
 
@@ -1085,10 +1096,19 @@ claim_gate() {
       code="$CODE_IN"
       mono_now
       code_at=$NOW
-      if [ -z "$code" ]; then
-        status_write error "claim prep failed (invalid code)"
-        continue
-      fi
+      case "$CODE_DROP" in
+        origin)
+          log "Discarded a pairing code queued for another API origin"
+          status_write error "pairing code was for another server -- enter it again"
+          continue ;;
+        untagged)
+          log "Discarded an untagged pairing code (queued by an older plugin)"
+          status_write error "enter the pairing code again"
+          continue ;;
+        invalid)
+          status_write error "claim prep failed (invalid code)"
+          continue ;;
+      esac
     elif [ -z "$code" ]; then
       sleep 5
       continue

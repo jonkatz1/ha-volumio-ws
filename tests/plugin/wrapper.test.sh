@@ -180,7 +180,13 @@ cf_none_running() {
 device_id() { head -n1 "$T/state/device-id" 2>/dev/null | tr -d '[:space:]'; }
 bound_ids() { ctl state | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(Object.keys(JSON.parse(s).bound).join(" ")))'; }
 log_has() { grep -q -- "$1" "$T/wrapper.log"; }
-drop_code() { printf '%s\n' "$1" > "$T/pair/code"; }
+# As index.js writes it: tagged with the API base it was entered for
+# (default: the current api-base). DROP_UNTAGGED=1: the pre-round-7
+# format, to run cases against an older wrapper (WRAPPER_UNDER_TEST).
+drop_code() {
+  if [ "${DROP_UNTAGGED:-0}" = 1 ]; then printf '%s\n' "$1" > "$T/pair/code"
+  else printf 'origin %s\n%s\n' "${2:-$(head -n1 "$T/conf/api-base")}" "$1" > "$T/pair/code"; fi
+}
 # Hand-seeded identity/record from a T72 install: its origin is recorded.
 seed_origin() { echo "$BASE" > "$T/state/api-origin"; }
 
@@ -1292,12 +1298,13 @@ case_r5_upgrade_legacy_differs_or_missing() {
 
 case_r5_take_code_normalisation() {
   local got
-  got="$(source "$WRAPPER"; eval "$WRAPPER_PATHS"; printf ' ab-cd 12\n' > "$PAIR_DIR/code"; take_code; printf '%s' "$CODE_IN")"
+  local tk='source "$WRAPPER"; eval "$WRAPPER_PATHS"; API_BASE="$BASE"'
+  got="$(eval "$tk"; printf 'origin %s\n ab-cd 12\n' "$BASE" > "$PAIR_DIR/code"; take_code; printf '%s' "$CODE_IN")"
   check "drop ' ab-cd 12' -> ABCD12" test "$got" = ABCD12
-  got="$(source "$WRAPPER"; eval "$WRAPPER_PATHS"; printf '%033d' 0 > "$PAIR_DIR/code"; take_code; printf '[%s]' "$CODE_IN")"
-  check "33 alphanumerics -> invalid" test "$got" = "[]"
-  got="$(source "$WRAPPER"; eval "$WRAPPER_PATHS"; { printf 'ABCD12'; head -c 300 /dev/zero | tr '\0' -; } > "$PAIR_DIR/code"; take_code; printf '[%s]' "$CODE_IN")"
-  check "drop over 256 bytes -> invalid (no truncation)" test "$got" = "[]"
+  got="$(eval "$tk"; printf 'origin %s\n%033d\n' "$BASE" 0 > "$PAIR_DIR/code"; take_code; printf '[%s|%s]' "$CODE_IN" "$CODE_DROP")"
+  check "33 alphanumerics -> invalid" test "$got" = "[|invalid]"
+  got="$(eval "$tk"; { printf 'origin %s\nABCD12' "$BASE"; head -c 500 /dev/zero | tr '\0' -; } > "$PAIR_DIR/code"; take_code; printf '[%s|%s]' "$CODE_IN" "$CODE_DROP")"
+  check "drop over 512 bytes -> invalid (no truncation)" test "$got" = "[|invalid]"
   check "same result as index.js / the stub for the same input" \
     test "$(node -e 'const n=s=>{const v=String(s).replace(/[^A-Za-z0-9]/g,"").toUpperCase();return v.length>=1&&v.length<=32?v:""};process.stdout.write(n(" ab-cd 12\n"))')" = ABCD12
 }
@@ -1544,6 +1551,46 @@ case_r7_legacy_migration_interrupted() {
     check "$p: restart keeps the identity and runs" wait_for 30 eval 'state_is running && identity_intact && ! log_has "starting unpaired"'
     check "$p: origin published, legacy record gone" eval '[ "$(cat "$T/state/api-origin")" = "$BASE" ] && [ ! -e "$T/state/api-base" ]'
   done
+}
+
+# -- Round 7: origin-tagged pairing drop (CombSecCodex1 F7) ------------------
+case_r7_drop_tag_checked() {
+  ctl code '{"code":"TAGG1234","name":"Den"}' > /dev/null
+  start_wrapper
+  check "idle" wait_for 20 state_is idle
+  drop_code TAGG1234 "https://other-origin.invalid"
+  check "tag for another origin: discarded, pairable error" wait_for 20 eval 'log_has "queued for another API origin" && state_is error && [ ! -e "$T/pair/code" ]'
+  printf 'TAGG1234\n' > "$T/pair/code"
+  check "untagged drop (older plugin): discarded" wait_for 20 eval 'log_has "untagged pairing code" && [ ! -e "$T/pair/code" ]'
+  check "nothing sent for either" test "$(total_reqs)" = 0
+  drop_code TAGG1234
+  check "tag naming this API base: pairs" wait_for 30 eval 'cf_starts_at_least 1 && state_is running'
+}
+
+case_r7_first_start_untagged_queued_code() {
+  # F7: an unpaired legacy install (no api-origin, no identity) with a
+  # queued untagged code starts against a different base: never sent.
+  echo "https://other-origin.invalid" > "$T/state/api-base"
+  printf 'QUEU5678\n' > "$T/pair/code"
+  ctl code '{"code":"QUEU5678","name":"Den"}' > /dev/null
+  start_wrapper
+  check "untagged queued code discarded at first start" wait_for 20 eval 'log_has "untagged pairing code" && state_is error && [ ! -e "$T/pair/code" ]'
+  command sleep 1
+  check "nothing sent" test "$(total_reqs)" = 0
+}
+
+case_r7_publisher_rename_after_origin_reset() {
+  # The publisher read the old status and the OLD api-base; the wrapper
+  # resets for the new base (discarding the queue); the publisher's
+  # rename then lands: its old-origin tag is rejected.
+  echo "https://old-origin.invalid" > "$T/state/api-origin"
+  ctl code '{"code":"LATE1234","name":"Den"}' > /dev/null
+  start_wrapper
+  check "origin reset to the new base" wait_for 20 eval 'log_has "API base changed" && state_is idle'
+  drop_code LATE1234 "https://old-origin.invalid"
+  check "late old-origin drop discarded" wait_for 20 eval 'log_has "queued for another API origin" && [ ! -e "$T/pair/code" ]'
+  command sleep 1
+  check "nothing sent" test "$(total_reqs)" = 0
 }
 
 # -- Round 2: clock, argv, epoch, TERM ----------------------------------------
@@ -2076,6 +2123,9 @@ ALL_CASES=(
   r6_tombstone_reentered_expired_code
   r6_unverified_owner_terminal
   r7_legacy_migration_interrupted
+  r7_drop_tag_checked
+  r7_first_start_untagged_queued_code
+  r7_publisher_rename_after_origin_reset
   backward_clock_step_ignored
   argv_has_no_secrets
   confirm_200_without_epoch_keeps_baseline
