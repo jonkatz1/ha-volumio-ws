@@ -504,21 +504,46 @@ bound_retry_wait() {
   fi
 }
 
-# Fresh single-use challenge (120s TTL) -> Ed25519 raw sig over the
-# DECODED bytes -> b64url no-pad. Sets CHALLENGE + SIGNATURE.
+# Fresh single-use challenge (120s TTL) for DEVICE_ID, signed for
+# <purpose> (sign_transcript). Sets CHALLENGE + SIGNATURE.
 get_signed_challenge() {
+  CHALLENGE=""; SIGNATURE=""
   api_post /api/devices/challenge "{\"deviceId\":\"$DEVICE_ID\"}"
   [ "$HTTP_CODE" = "200" ] || return 1
   json_parse "$HTTP_BODY" challenge || return 1
   CHALLENGE="$(json_str_raw challenge)"
   # (no {16,256}: interval counts above RE_DUP_MAX=255 make the ERE invalid)
   [[ "$CHALLENGE" =~ ^[A-Za-z0-9_-]+$ ]] && [ "${#CHALLENGE}" -ge 16 ] && [ "${#CHALLENGE}" -le 256 ] || return 1
-  local chbin sigbin
-  chbin="$(mktemp)"; sigbin="$(mktemp)"
-  b64url_decode "$CHALLENGE" > "$chbin"
-  openssl pkeyutl -sign -inkey "$KEY_FILE" -rawin -in "$chbin" -out "$sigbin"
-  SIGNATURE="$(basenc --base64url < "$sigbin" | tr -d '=' | tr -d '\n')"
-  rm -f "$chbin" "$sigbin"
+  sign_transcript "$1"
+}
+
+# T72 decision 10: signed transcript v1 (wire format: T72-DESIGN.md §14).
+# Ed25519 over
+#   "litgui-device-auth-v1" 0x00 origin 0x00 purpose 0x00 deviceId 0x00
+#   challenge-bytes
+# origin = API_BASE byte for byte (the api-origin value), purpose =
+# claim|token, deviceId = DEVICE_ID as sent in the body, challenge-bytes
+# = the decoded CHALLENGE. A proof names the origin it was made for, so
+# a server at another origin (preview -> prod relay) rejects it. The
+# message is built straight into a private temp file -- NUL bytes never
+# pass through a shell variable -- with the same install-time key.
+# Requests carry "sig":"v1"; there is no v0 fallback. SIGNATURE is b64url
+# no-pad; 1 (and SIGNATURE "") on any failure.
+sign_transcript() {
+  SIGNATURE=""
+  case "$1" in claim|token) ;; *) return 1 ;; esac
+  local tdir rc=0
+  tdir="$(mktemp -d "$RUN_DIR/.sig.XXXXXX")" || return 1
+  {
+    printf 'litgui-device-auth-v1\000%s\000%s\000%s\000' "$API_BASE" "$1" "$DEVICE_ID" &&
+      b64url_decode "$CHALLENGE"
+  } > "$tdir/m" &&
+    openssl pkeyutl -sign -inkey "$KEY_FILE" -rawin -in "$tdir/m" -out "$tdir/s" 2>/dev/null &&
+    [ "$(wc -c < "$tdir/s")" -eq 64 ] &&
+    SIGNATURE="$(basenc --base64url < "$tdir/s" | tr -d '=\n')" || rc=1
+  rm -rf -- "$tdir"
+  if [ "$rc" != 0 ] || [ "${#SIGNATURE}" != 86 ]; then SIGNATURE=""; return 1; fi
+  return 0
 }
 
 # -- 1. Ensure pinned cloudflared --------------------------------
@@ -854,7 +879,7 @@ pending_begin() {
 claim_attempt() {
   DEVICE_ID="$CL_ID"
   CLAIM_STAGE=challenge
-  if ! get_signed_challenge; then
+  if ! get_signed_challenge claim; then
     CLAIM_OUTCOME=retry
     return 0
   fi
@@ -866,7 +891,7 @@ claim_attempt() {
   fi
   CLAIM_STAGE=claim
   api_post /api/devices/claim \
-    "{\"code\":\"$CL_CODE\",\"deviceId\":\"$CL_ID\",\"challenge\":\"$CHALLENGE\",\"signature\":\"$SIGNATURE\"}"
+    "{\"code\":\"$CL_CODE\",\"deviceId\":\"$CL_ID\",\"challenge\":\"$CHALLENGE\",\"signature\":\"$SIGNATURE\",\"sig\":\"v1\"}"
   local err=""
   if [ "$HTTP_CODE" != 200 ] && json_parse "$HTTP_BODY" error; then
     if json_str_is error code_invalid; then err=code_invalid
@@ -1141,12 +1166,12 @@ handle_token_response() {
 
 # Fresh challenge -> signed token request -> handle_token_response.
 fetch_token() {
-  if ! get_signed_challenge; then
+  if ! get_signed_challenge token; then
     TOKEN_RESULT=nochallenge
     return 0
   fi
   api_post /api/devices/token \
-    "{\"deviceId\":\"$DEVICE_ID\",\"challenge\":\"$CHALLENGE\",\"signature\":\"$SIGNATURE\"}"
+    "{\"deviceId\":\"$DEVICE_ID\",\"challenge\":\"$CHALLENGE\",\"signature\":\"$SIGNATURE\",\"sig\":\"v1\"}"
   handle_token_response
 }
 
@@ -1438,8 +1463,8 @@ main() {
   # restarts, so a stale idle/error must not let /api/pair accept a code
   # before a pending claim is resumed).
   status_write starting "service starting"
-  # Response temp dirs left by a run that was killed mid-request.
-  rm -rf -- "$RUN_DIR"/.http.* 2>/dev/null || true
+  # Response / signing temp dirs left by a run killed mid-request.
+  rm -rf -- "$RUN_DIR"/.http.* "$RUN_DIR"/.sig.* 2>/dev/null || true
   ensure_cloudflared
   load_api_base
   check_origin

@@ -5,7 +5,14 @@
 // server):
 //   register  {publicKey}  -> 200 {deviceId} (server-minted UUID; staged key)
 //   challenge {deviceId}   -> 200 {challenge} (32 B b64url, single use, TTL)
-//   claim     {code,deviceId,challenge,signature}
+//   Signatures (decision 10, T72-DESIGN.md §14): "sig":"v1" -> Ed25519 over
+//     "litgui-device-auth-v1" 0x00 origin 0x00 purpose 0x00 deviceId 0x00
+//     challenge-bytes, origin = this server's CONFIGURED origin (default
+//     http://127.0.0.1:<port>, never the request's Host), purpose = the
+//     endpoint (claim|token), deviceId = the body's; sig absent -> v0 (raw
+//     challenge bytes) only while v0 is accepted (env STUB_ACCEPT_V0=1 or
+//     /__ctl/auth); any other sig value -> auth failure.
+//   claim     {code,deviceId,challenge,signature,sig}
 //     auth first: signature over a fresh, unexpired challenge, verified
 //     against the BOUND key if the device is bound, else the STAGED key
 //       fail -> 400 {"error":"auth_failed"}                (C2, retryable)
@@ -34,6 +41,7 @@
 //   /__ctl/code    {code, name, ttlMs?, unverified?}  issue a code (reissue: same text again)
 //   /__ctl/verify  {code}                     mark the code's owner verified
 //   /__ctl/sweep-codes                        delete every consumed code row
+//   /__ctl/auth    {origin?, v0?}             configured device-auth origin; v0 accepted
 //   /__ctl/script  {endpoint, responses:[...], replace?} queue overrides (replace: drop the
 //                                              queued ones first); entries:
 //                    {status, body, headers?}  canned reply (body object or raw string)
@@ -94,6 +102,8 @@ let challengeTtlMs = 120000;
 let consumeFaults = 0;
 let contractBound = true;
 let contractClaim = true;
+let authOrigin = ""; // set once listening: http://127.0.0.1:<port>
+let acceptV0 = process.env.STUB_ACCEPT_V0 === "1";
 
 const LEGACY_400 = { error: "Invalid or expired pairing code" };
 const CODE_INVALID = { error: "code_invalid" };
@@ -107,13 +117,26 @@ const b64u = (buf) => buf.toString("base64url");
 const fromB64u = (s) => Buffer.from(s, "base64url");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-function verifySig(pub, challenge, signature) {
+// The signed bytes for this request and endpoint purpose, or null (no
+// acceptable signature version). v1 is the transcript; v0 the bare
+// challenge bytes, only while v0 is accepted.
+function signedMessage(body, purpose) {
+  if (typeof body.challenge !== "string" || typeof body.deviceId !== "string") return null;
+  const ch = fromB64u(body.challenge);
+  if (body.sig === undefined) return acceptV0 ? ch : null;
+  if (body.sig !== "v1") return null;
+  return Buffer.concat([Buffer.from(`litgui-device-auth-v1\0${authOrigin}\0${purpose}\0${body.deviceId}\0`, "utf8"), ch]);
+}
+
+function verifySig(pub, body, purpose) {
   try {
+    const msg = signedMessage(body, purpose);
+    if (!msg) return false;
     const raw = fromB64u(pub);
-    const sig = fromB64u(signature);
+    const sig = fromB64u(body.signature);
     if (raw.length !== 32 || sig.length !== 64) return false;
     const key = crypto.createPublicKey({ key: Buffer.concat([SPKI_PREFIX, raw]), format: "der", type: "spki" });
-    return crypto.verify(null, fromB64u(challenge), key, sig);
+    return crypto.verify(null, msg, key, sig);
   } catch {
     return false;
   }
@@ -137,7 +160,7 @@ function consume(deviceId, challenge) {
 function authenticate(id, body) {
   const dev = bound.get(id);
   const pub = dev ? dev.pub : staged.get(id);
-  if (!pub || !verifySig(pub, body.challenge, body.signature)) return null;
+  if (!pub || !verifySig(pub, body, "claim")) return null;
   if (!consume(id, body.challenge)) return null;
   return dev ? "bound" : "staged";
 }
@@ -170,7 +193,7 @@ function real(endpoint, body, entry) {
     case "token": {
       const dev = bound.get(body.deviceId);
       if (!dev) return [401, { error: "Unauthorized" }];
-      if (!verifySig(dev.pub, body.challenge, body.signature)) return [401, { error: "Unauthorized" }];
+      if (!verifySig(dev.pub, body, "token")) return [401, { error: "Unauthorized" }];
       if (!consume(body.deviceId, body.challenge)) return [401, { error: "Unauthorized" }];
       if (!dev.token) {
         // C3: provisioning attempt only when the per-device limit allows.
@@ -211,7 +234,7 @@ function claimCheck(body) {
   if (!contractClaim) {
     // Today's server: staged key only, uniform 400, no replay.
     const pub = staged.get(id);
-    const ok = !!pub && verifySig(pub, body.challenge, body.signature) && consume(id, body.challenge);
+    const ok = !!pub && verifySig(pub, body, "claim") && consume(id, body.challenge);
     const c = codes.get(code);
     if (!ok || !c || !usable(c)) return { reply: [400, LEGACY_400] };
     return { held: { code, id, pub, row: c, legacy: true } };
@@ -366,6 +389,10 @@ const server = http.createServer((req, res) => {
       } else if (op === "provisioning") {
         provisioning.set(body.deviceId, { left: Number(body.afterAttempts) || 1, intervalMs: Number(body.intervalMs) || 0, last: 0 });
       } else if (op === "challenge-ttl") challengeTtlMs = Number(body.ms) || 120000;
+      else if (op === "auth") {
+        if ("origin" in body) authOrigin = String(body.origin);
+        if ("v0" in body) acceptV0 = body.v0 === true;
+      }
       else if (op === "fault") {
         consumeFaults = Number(body.consume) || 0;
         batchFaults = Number(body.batch) || 0;
@@ -390,5 +417,6 @@ const server = http.createServer((req, res) => {
 });
 
 server.listen(0, "127.0.0.1", () => {
+  authOrigin = `http://127.0.0.1:${server.address().port}`;
   fs.writeFileSync(path.join(dir, "port"), String(server.address().port));
 });

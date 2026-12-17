@@ -1009,21 +1009,39 @@ case_r4_api_base_flip_paired_device() {
 
 # Direct contract checks against the stub (no wrapper loop): sign with
 # the wrapper's own functions.
+# SESSION_BASE: the API base (= v1 origin) the session uses (default the stub).
 stub_session() {  # stub_session <script> ; runs in a sourced subshell, prints label=value lines
   (
-    source "$WRAPPER"; eval "$WRAPPER_PATHS"; API_BASE="$BASE"; set +eu +o pipefail
+    source "$WRAPPER"; eval "$WRAPPER_PATHS"; API_BASE="${SESSION_BASE:-$BASE}"; set +eu +o pipefail
     CHALLENGE=""; SIGNATURE=""
-    claim() {  # claim <deviceId> <code> [keyfile]
-      DEVICE_ID="$1"; local kf="${3:-$KEY_FILE}" k0="$KEY_FILE"
-      KEY_FILE="$kf"; get_signed_challenge; KEY_FILE="$k0"
-      api_post /api/devices/claim "{\"code\":\"$2\",\"deviceId\":\"$1\",\"challenge\":\"$CHALLENGE\",\"signature\":\"$SIGNATURE\"}"
+    # send_claim <deviceId> <code> [sig member]: POST the held CHALLENGE +
+    # SIGNATURE; the third argument replaces ,"sig":"v1" ("" = no member).
+    send_claim() {
+      api_post /api/devices/claim "{\"code\":\"$2\",\"deviceId\":\"$1\",\"challenge\":\"$CHALLENGE\",\"signature\":\"$SIGNATURE\"${3-,\"sig\":\"v1\"}}"
       printf '%s %s' "$HTTP_CODE" "$HTTP_BODY"
+    }
+    send_token() {  # send_token <deviceId> [sig member] -> HTTP status
+      api_post /api/devices/token "{\"deviceId\":\"$1\",\"challenge\":\"$CHALLENGE\",\"signature\":\"$SIGNATURE\"${2-,\"sig\":\"v1\"}}"
+      printf '%s' "$HTTP_CODE"
+    }
+    challenge_for() { DEVICE_ID="$1"; get_signed_challenge "${2:-claim}"; }  # <deviceId> [purpose]
+    claim() {  # claim <deviceId> <code> [keyfile]
+      local kf="${3:-$KEY_FILE}" k0="$KEY_FILE"
+      KEY_FILE="$kf"; challenge_for "$1" claim; KEY_FILE="$k0"
+      send_claim "$1" "$2"
+    }
+    claim_v0() {  # claim_v0 <deviceId> <code>: v0 proof (bare challenge bytes, no sig member)
+      challenge_for "$1" claim
+      local d; d="$(mktemp -d)"
+      b64url_decode "$CHALLENGE" > "$d/m"
+      openssl pkeyutl -sign -inkey "$KEY_FILE" -rawin -in "$d/m" -out "$d/s"
+      SIGNATURE="$(basenc --base64url < "$d/s" | tr -d '=\n')"; rm -rf "$d"
+      send_claim "$1" "$2" ""
     }
     register() { api_post /api/devices/register "{\"publicKey\":\"$(public_key_b64url)\"}"; json_parse "$HTTP_BODY" deviceId; json_str_raw deviceId; }
     claim_late() {  # claim_late <deviceId> <code>: sign, wait past the challenge TTL, claim
-      DEVICE_ID="$1"; get_signed_challenge; command sleep 0.1
-      api_post /api/devices/claim "{\"code\":\"$2\",\"deviceId\":\"$1\",\"challenge\":\"$CHALLENGE\",\"signature\":\"$SIGNATURE\"}"
-      printf '%s %s' "$HTTP_CODE" "$HTTP_BODY"
+      challenge_for "$1" claim; command sleep 0.1
+      send_claim "$1" "$2"
     }
     eval "$1"
   )
@@ -1298,6 +1316,119 @@ case_r5_stub_delayed_claim_bound_to_issuance() {
   wait "$held"
   check "the held request does NOT bind (issuance 1 is gone)" test "$(cat "$T/held.out")" = "400 $CI"
   check "no binding, reissued code untouched" eval '[ "$(bound_mac "$id")" = none ] && [ "$(code_claimed DLAY01)" = false ] && [ "$(commits_for "$id")" = 0 ]'
+}
+
+# -- Round 6: signed transcript v1 (decision 10) -----------------------------
+# The wrapper's own signer against a transcript built independently in
+# node: pins the byte layout, NUL separators and NUL bytes inside the
+# challenge.
+case_r6_v1_transcript_bytes() {
+  local pub ch="AAEAAgADAAQABQAGAAcACAAJAAoACwAMAA0ADgAPABA" id="0b9a3c1e-2f4d-4a6b-8c7d-9e0f1a2b3c4d" origin="https://preview.example" sig
+  pub="$(openssl pkey -in "$T/state/device.key" -pubout -outform DER | tail -c 32 | basenc --base64url | tr -d '=')"
+  sig="$(source "$WRAPPER"; eval "$WRAPPER_PATHS"; API_BASE="$origin"; DEVICE_ID="$id"; CHALLENGE="$ch"; sign_transcript claim && printf '%s' "$SIGNATURE")"
+  check "a 64-byte signature (86 b64url chars)" test "${#sig}" = 86
+  local verify='const c=require("crypto"),[pub,sig,origin,purpose,id,ch]=process.argv.slice(1);
+    const key=c.createPublicKey({key:Buffer.concat([Buffer.from("302a300506032b6570032100","hex"),Buffer.from(pub,"base64url")]),format:"der",type:"spki"});
+    const m=Buffer.concat([Buffer.from("litgui-device-auth-v1\0"+origin+"\0"+purpose+"\0"+id+"\0"),Buffer.from(ch,"base64url")]);
+    process.stdout.write(String(c.verify(null,m,key,Buffer.from(sig,"base64url"))))'
+  check "verifies over label 0 origin 0 claim 0 deviceId 0 challenge-bytes (NULs intact)" test "$(node -e "$verify" "$pub" "$sig" "$origin" claim "$id" "$ch")" = true
+  check "does not verify for purpose token" test "$(node -e "$verify" "$pub" "$sig" "$origin" token "$id" "$ch")" = false
+  check "does not verify for origin + trailing slash" test "$(node -e "$verify" "$pub" "$sig" "$origin/" claim "$id" "$ch")" = false
+  check "does not verify for another deviceId" test "$(node -e "$verify" "$pub" "$sig" "$origin" claim "${id%?}5" "$ch")" = false
+  check "does not verify as v0 (bare challenge)" test "$(node -e 'const c=require("crypto"),[pub,sig,ch]=process.argv.slice(1);const key=c.createPublicKey({key:Buffer.concat([Buffer.from("302a300506032b6570032100","hex"),Buffer.from(pub,"base64url")]),format:"der",type:"spki"});process.stdout.write(String(c.verify(null,Buffer.from(ch,"base64url"),key,Buffer.from(sig,"base64url"))))' "$pub" "$sig" "$ch")" = false
+  local got
+  got="$(source "$WRAPPER"; eval "$WRAPPER_PATHS"; API_BASE="$origin"; DEVICE_ID="$id"; CHALLENGE="$ch"; r=0; sign_transcript register || r=$?; printf '%s|%s' "$r" "$SIGNATURE")"
+  check "unknown purpose: no signature" test "$got" = "1|"
+  check "no signing temp dir left behind" eval '! ls -A "$T/run" | grep -q "^\.sig\."'
+}
+
+case_r6_v1_wrapper_pairs() {
+  # Default stub: v1 only (v0 refused).
+  check "pairs and runs against a v1-only server" pair_running
+  check "a recheck happened" wait_for 30 reqs_at_least token 2 200
+  check "every claim and token request carried sig v1" \
+    eval '[ "$(grep -c "\"ep\":\"\(claim\|token\)\"" "$T/stub/requests.jsonl")" = "$(grep "\"ep\":\"\(claim\|token\)\"" "$T/stub/requests.jsonl" | grep -c "\"sig\":\"v1\"")" ]'
+  check "register and challenge bodies unchanged (no sig)" eval '! grep "\"ep\":\"\(register\|challenge\)\"" "$T/stub/requests.jsonl" | grep -q "\"sig\""'
+}
+
+case_r6_v1_rejections() {
+  local CI='{"error":"code_invalid"}' AF='{"error":"auth_failed"}' id1 id2 out
+  id1="$(stub_session 'register')"; id2="$(stub_session 'register')"
+  ctl code '{"code":"VONE0001","name":"Den"}' > /dev/null
+  # Wrong origin: the server's configured origin differs from the device's base.
+  for o in "$BASE/" "https://litgui.com" "${BASE^^}"; do
+    ctl auth "{\"origin\":\"$o\"}" > /dev/null
+    out="$(stub_session "claim $id1 VONE0001")"
+    check "server origin '$o' != device base: 400 auth_failed" test "$out" = "400 $AF"
+  done
+  ctl auth "{\"origin\":\"$BASE\"}" > /dev/null
+  # Wrong purpose: a token-purpose proof on claim.
+  out="$(stub_session "challenge_for $id1 token; send_claim $id1 VONE0001")"
+  check "token-purpose proof on claim: 400 auth_failed" test "$out" = "400 $AF"
+  # Wrong deviceId: a challenge issued for id2, transcript naming id1 (same key).
+  out="$(stub_session "challenge_for $id2 claim; DEVICE_ID=$id1; sign_transcript claim; send_claim $id2 VONE0001")"
+  check "transcript for another deviceId: 400 auth_failed" test "$out" = "400 $AF"
+  # Unknown / absent sig while v0 is refused.
+  out="$(stub_session "challenge_for $id1 claim; send_claim $id1 VONE0001 ',\"sig\":\"v2\"'")"
+  check "sig v2: 400 auth_failed" test "$out" = "400 $AF"
+  out="$(stub_session "challenge_for $id1 claim; send_claim $id1 VONE0001 ',\"sig\":\"v0\"'")"
+  check "sig \"v0\" (explicit): 400 auth_failed" test "$out" = "400 $AF"
+  out="$(stub_session "claim_v0 $id1 VONE0001")"
+  check "v0 proof while v0 is refused: 400 auth_failed" test "$out" = "400 $AF"
+  check "nothing committed by any rejected proof" test "$(commits_for "$id1")$(commits_for "$id2")" = 00
+  # v1 accepted.
+  out="$(stub_session "claim $id1 VONE0001")"
+  check "v1 claim accepted: 200" eval '[ "${out%% *}" = 200 ] && [ "$(commits_for "$id1")" = 1 ]'
+  out="$(stub_session "challenge_for $id1 token; send_token $id1")"
+  check "v1 token accepted: 200" test "$out" = 200
+  out="$(stub_session "challenge_for $id1 claim; send_token $id1")"
+  check "claim-purpose proof on token: 401" test "$out" = 401
+  ctl auth '{"origin":"https://litgui.com"}' > /dev/null
+  out="$(stub_session "challenge_for $id1 token; send_token $id1")"
+  check "token proof for another origin: 401" test "$out" = 401
+  ctl auth "{\"origin\":\"$BASE\"}" > /dev/null
+  # v0 still accepted when configured (rollout).
+  ctl auth '{"v0":true}' > /dev/null
+  ctl code '{"code":"VZER0001","name":"Den"}' > /dev/null
+  out="$(stub_session "claim_v0 $id2 VZER0001")"
+  check "v0 proof accepted while the server accepts v0: 200" test "${out%% *}" = 200
+}
+
+case_r6_v1_relay_preview_to_prod() {
+  # $BASE plays a hostile preview origin the device trusts; stub2 plays
+  # prod (v0 still accepted there, as during rollout). Preview relays a
+  # prod-issued challenge to the device and replays its proof to prod.
+  mkdir -p "$T/stub2"; : > "$T/stub2/requests.jsonl"
+  node "$HERE/stub-api.mjs" "$T/stub2" &
+  local stub2=$! i
+  for (( i=0; i<100; i++ )); do [ -s "$T/stub2/port" ] && break; command sleep 0.05; done
+  local prod="http://127.0.0.1:$(cat "$T/stub2/port")" AF='{"error":"auth_failed"}' id out pch
+  pctl() { printf '%s' "$2" | curl -s -X POST "$prod/__ctl/$1" -H 'Content-Type: application/json' --data-binary @-; }
+  pctl auth '{"v0":true}' > /dev/null
+  pctl code '{"code":"PROD0001","name":"Den"}' > /dev/null
+  id="$(SESSION_BASE="$prod" stub_session 'register')"
+  relay() {  # relay <purpose>: preview hands the device a fresh prod challenge
+    pch="$(curl -s -X POST "$prod/api/devices/challenge" -H 'Content-Type: application/json' -d "{\"deviceId\":\"$id\"}" | sed -n 's/.*"challenge":"\([^"]*\)".*/\1/p')"
+    ctl script "{\"endpoint\":\"challenge\",\"responses\":[{\"status\":200,\"body\":{\"challenge\":\"$pch\"}}]}" > /dev/null
+  }
+  relay claim
+  out="$(stub_session "challenge_for $id claim; API_BASE=$prod; send_claim $id PROD0001")"
+  check "preview-signed v1 claim proof replayed to prod: 400 auth_failed" test "$out" = "400 $AF"
+  relay claim
+  out="$(stub_session "challenge_for $id claim; API_BASE=$prod; send_claim $id PROD0001 ''")"
+  check "same proof relabelled v0 (prod accepts v0): 400 auth_failed" test "$out" = "400 $AF"
+  check "prod never committed" eval '! grep -q "\"ep\":\"commit\"" "$T/stub2/requests.jsonl"'
+  out="$(SESSION_BASE="$prod" stub_session "claim $id PROD0001")"
+  check "control: the device's own prod-origin proof pairs" test "${out%% *}" = 200
+  relay token
+  out="$(stub_session "challenge_for $id token; API_BASE=$prod; send_token $id")"
+  check "preview-signed v1 token proof replayed to prod: 401" test "$out" = 401
+  relay token
+  out="$(stub_session "challenge_for $id token; API_BASE=$prod; send_token $id ''")"
+  check "relabelled v0 token proof: 401" test "$out" = 401
+  out="$(SESSION_BASE="$prod" stub_session "challenge_for $id token; send_token $id")"
+  check "control: prod-origin token proof: 200" test "$out" = 200
+  kill "$stub2" 2>/dev/null || true; wait "$stub2" 2>/dev/null || true
 }
 
 case_r5_stub_expiry_in_burn() {
@@ -1859,6 +1990,10 @@ ALL_CASES=(
   r5_stub_expiry_in_burn
   r5_stub_reread_requires_binding
   r5_stub_batch_fault
+  r6_v1_transcript_bytes
+  r6_v1_wrapper_pairs
+  r6_v1_rejections
+  r6_v1_relay_preview_to_prod
   backward_clock_step_ignored
   argv_has_no_secrets
   confirm_200_without_epoch_keeps_baseline
