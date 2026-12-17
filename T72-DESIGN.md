@@ -668,3 +668,45 @@ Base `974aae8`. Jon's `.26` test uses a frozen round-7 copy (`C:\dev\t26-drop-r7
   - `r8_store_absent_pre_round5_server`: 3;
   - `r8_legacy_identity_adopts_store`: 2.
 - **P-1 against `974aae8`'s `index.js`.** The round-8 suite fails 6 tests.
+
+## 17. Round 9: combined-review-3 fixes (2026-12-17; CombReview3, CombSecCodex3, CombSecGLM3)
+Base `6f926b8`. The orchestrator defined the contract change below; it is final and needs no relay (T69 round 6 builds the server side).
+
+**Store echo on claim and token (FINAL)**
+- **Request.** Claim and token request bodies gain one top-level JSON string member, `"store"`: the store value from the challenge 200 the proof was signed against. For an armed identity that equals the recorded store, by the round-8 rule. It is not signed, and member order is not significant.
+- **Server rule.** If `store` is present and malformed (`^[A-Za-z0-9_-]{16,128}$`) or differs byte for byte from the server's own `meta('store_id')`, the answer is the generic 503 `{"error":"Service temporarily unavailable"}` + `Retry-After: 5`. That happens BEFORE signature verification, challenge consumption or any 400/401. If `store` is absent (older wrappers), behaviour is unchanged.
+- **Wrapper.** Round 9 always sends it.
+- **Effect.** A token request routed to a different database than its challenge (split routing; CombReview3 P2, CombSecCodex3 Medium) gets a 503 (an inconclusive retry) and never a 401, so it can no longer clear an identity.
+- **Residual: a restored database.** A database restored with the same store id that has lost a binding still answers same-store 401s. That is correct behaviour for a deleted device; the restore procedure (T69 §R6) keeps revocation in mind.
+
+**Wrapper (built)**
+- **Store echo.** Claim and token bodies carry `"store":"<CHALLENGE_STORE>"`.
+- **Store in the claim record (CombReview3 P2, CombSecCodex3 Low).**
+  - The record format is now `v3 … <inflight> <store>` (`-` before any attempt).
+  - `claim_attempt` sets `CL_STORE` and persists it with `inflight=1` before the claim is sent; `final` keeps it; `claim_load` restores it.
+  - So a finalisation finished after a restart still writes the store file and the identity stays pinned.
+  - A v2 record (rounds 4-8) still loads, with the store unknown and adopted on the first token 200. A v3 record with a malformed store is discarded as unreadable.
+  - A new code clears `CL_STORE`; re-entering the same expired code keeps it.
+- **Store unknown (GLM).** `acquire_token` logs "Server data store unknown for this identity -- will adopt it on the first token 200" once per identity pass when no store is recorded.
+
+**Stub.**
+- Implements the echo rule on claim and token: a malformed or different `store` gives the generic 503 before auth or consumption; an absent one is unchanged.
+- `/__ctl/auth {"verifierStore":"<id>"}` makes claim and token compare against another store, modelling split routing.
+
+**Tests added**
+- `r9_store_echo_sent`: every claim and token echoes the store, and the record holds it at dispatch.
+- `r9_split_routing_token_never_401`: the token is routed to a database that doesn't know the device, giving 503s, never 401, identity kept.
+- `r9_final_record_pins_store`: a `final` v3 record with no store file pins the store, and a wrong store before the first token 200 gives `server_mismatch`. A malformed v3 store record is discarded.
+- `r9_store_unknown_logged_once`.
+- `r9_stub_store_echo`: a wrong store on claim gives 503 + `Retry-After: 5` before auth, and the same proof then succeeds; a malformed store on token gives 503, not 401; no store member is unchanged.
+
+**Results (local, Git Bash on Windows; real fsync, mawk and curl 7.64 unverified)**
+- **Wrapper harness: 580/580** (round 8: 565). Install: 41/41. P-1: 57/57.
+- **Per-commit check.** Each intermediate commit was exported and its own cases run (item 1: 20/20, item 2: 21/21).
+- **Against `6f926b8` (`WRAPPER_UNDER_TEST`).** The new wrapper cases fail 8 checks:
+  - `r9_store_echo_sent`: 2;
+  - `r9_split_routing_token_never_401`: 2. Round 8 gets the 401s and the confirmed revoke clears the identity.
+  - `r9_final_record_pins_store`: 3. The v3 record is unreadable, so the device is left unpaired.
+  - `r9_store_unknown_logged_once`: 1.
+- **Against `6f926b8`'s stub.** `r9_stub_store_echo` fails 2 of 3 checks.
+- **One flake.** In a targeted run, `r5_final_record_no_network` failed once at "setup pair" (the pairing wait timed out under load). It passed on an immediate re-run and in the full run.
