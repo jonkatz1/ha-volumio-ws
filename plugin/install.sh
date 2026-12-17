@@ -41,8 +41,9 @@ KEY_FILE="$STATE_DIR/device.key"
 STAGING_PARENT="/var/lib"
 CONF_DIR="/etc/litgui-tunnel"
 API_BASE_FILE="$CONF_DIR/api-base"
-# Pre-T72 location (inside the service-writable state dir): migrated
-# once, then removed.
+# Pre-T72 location (inside the service-writable state dir). Never read
+# by root -- its content could have been chosen by the service UID --
+# only unlinked, best effort.
 LEGACY_API_BASE_FILE="$STATE_DIR/api-base"
 DEFAULT_API_BASE="https://litgui.com"
 PAIR_DIR="/var/lib/litgui-pair"
@@ -73,8 +74,10 @@ valid_api_base() {
 }
 
 # First 200 bytes of a regular, non-symlink file, whitespace stripped.
-# The -L/-f checks plus valid_api_base bound what a swap race can leak;
-# timeout bounds a FIFO swapped in after the check.
+# Only used for the install-time override in the plugin dir (written by
+# the installing administrator; volumio-owned, and volumio is
+# root-equivalent anyway, H-1). The -L/-f checks plus valid_api_base
+# bound what a swap race can leak; timeout bounds a FIFO.
 read_small_file() {
   if [ -L "$1" ] || [ ! -f "$1" ]; then return 1; fi
   timeout 5 head -c 200 "$1" 2>/dev/null | tr -d '[:space:]'
@@ -127,16 +130,14 @@ setup_key() {
 # volumio point the service at a hostile API. Install-time override:
 # a one-line 'api-base' file dropped next to the plugin before
 # install, read ONCE here as root (install-time trust, same as this
-# script). Absent -> prod default, re-asserted every install, except
-# the ONE-TIME T72 migration: a pre-T72 install's value is carried over
-# from the legacy location when the new file doesn't exist yet.
+# script). Absent -> prod default, re-asserted every install. (T72: no
+# migration from the legacy state-dir file -- a device that must keep a
+# non-prod API base keeps its override file in the plugin dir.)
 setup_api_base() {
   ensure_dir "$CONF_DIR" 0755 root:root
   value=""
   if value="$(read_small_file "$PLUGIN_DIR/api-base")" && [ -n "$value" ]; then
     source_name="override"
-  elif [ ! -e "$API_BASE_FILE" ] && value="$(read_small_file "$LEGACY_API_BASE_FILE")" && [ -n "$value" ]; then
-    source_name="pre-T72 install (migrated)"
   else
     value="$DEFAULT_API_BASE"
     source_name="default"
@@ -151,8 +152,9 @@ setup_api_base() {
   printf '%s\n' "$value" > "$tmp"
   chmod 0644 "$tmp"
   mv -f "$tmp" "$API_BASE_FILE"
-  # unlink only removes the entry (never follows a symlink).
-  rm -f "$LEGACY_API_BASE_FILE"
+  # Best effort: unlink never follows a symlink; a directory planted at
+  # that name is left alone instead of aborting the install.
+  rm -f "$LEGACY_API_BASE_FILE" 2>/dev/null || true
 }
 
 # -- 4. Tunnel wrapper (root-owned launcher) ---------------------

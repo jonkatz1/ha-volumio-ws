@@ -102,7 +102,7 @@ case_legacy_api_base_symlink_to_secret() {
   ln -s "$R/victims/shadow" "$R/var/lib/litgui-tunnel/api-base"
   run_install setup_api_base
   check "exit 0" test $? = 0
-  check "api-base = default (symlink refused)" test "$(api_base)" = "https://litgui.com"
+  check "api-base = default (legacy never read)" test "$(api_base)" = "https://litgui.com"
   check "secret never copied or printed" secret_nowhere
   check "victim untouched" victims_intact
   check "planted symlink removed (unlinked, not followed)" test ! -e "$R/var/lib/litgui-tunnel/api-base" -a ! -L "$R/var/lib/litgui-tunnel/api-base"
@@ -116,14 +116,37 @@ case_legacy_api_base_symlink_to_valid_url() {
   check "victim untouched" victims_intact
 }
 
-case_legacy_migration_once() {
+case_legacy_file_never_migrated() {
+  # The legacy file sits in a dir the service UID controls: its content
+  # is never promoted to root-trusted config.
   mkdir -p "$R/var/lib/litgui-tunnel"
-  printf 'https://feat-t57-website.litgui-site.pages.dev\n' > "$R/var/lib/litgui-tunnel/api-base"
+  printf 'https://attacker.example\n' > "$R/var/lib/litgui-tunnel/api-base"
   run_install setup_api_base
-  check "pre-T72 value migrated" test "$(api_base)" = "https://feat-t57-website.litgui-site.pages.dev"
+  check "exit 0" test $? = 0
+  check "legacy value ignored -> prod default" test "$(api_base)" = "https://litgui.com"
   check "legacy file removed" test ! -e "$R/var/lib/litgui-tunnel/api-base"
+  check "legacy content never printed" eval '! grep -q attacker "$R/out.log"'
+}
+
+case_override_kept_across_reinstall() {
+  # A non-prod device keeps its plugin-dir override file (e.g. .26).
+  printf 'https://feat-t57-website.litgui-site.pages.dev\n' > "$R/plugin/api-base"
   run_install setup_api_base
-  check "next reinstall without override -> default (pre-T72 semantics)" test "$(api_base)" = "https://litgui.com"
+  run_install setup_api_base
+  check "override applied on every install" test "$(api_base)" = "https://feat-t57-website.litgui-site.pages.dev"
+  rm -f "$R/plugin/api-base"
+  run_install setup_api_base
+  check "override removed -> prod default" test "$(api_base)" = "https://litgui.com"
+}
+
+case_legacy_directory_planted() {
+  mkdir -p "$R/var/lib/litgui-tunnel/api-base/inner"
+  echo keep > "$R/var/lib/litgui-tunnel/api-base/inner/file"
+  run_install setup_api_base setup_pair_dir
+  check "install continues (exit 0) past a directory at the legacy path" test $? = 0
+  check "api-base written" test "$(api_base)" = "https://litgui.com"
+  check "later steps ran (pairing dir set up)" grep -q "^chmod 2770 $R/var/lib/litgui-pair$" "$R/ops.log"
+  check "planted directory left alone" test "$(cat "$R/var/lib/litgui-tunnel/api-base/inner/file")" = keep
 }
 
 case_override_rules() {
@@ -181,7 +204,9 @@ ALL_CASES=(
   key_symlink_attack
   legacy_api_base_symlink_to_secret
   legacy_api_base_symlink_to_valid_url
-  legacy_migration_once
+  legacy_file_never_migrated
+  override_kept_across_reinstall
+  legacy_directory_planted
   override_rules
   api_base_recreated_not_reused
   state_dir_symlink_refused
