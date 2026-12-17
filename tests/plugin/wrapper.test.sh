@@ -83,13 +83,30 @@ mono_now() { local up rest; read -r up rest < /proc/uptime; NOW=$(( ${up%.*} + V
 sleep() { command sleep 0.05; VOFF=$(( VOFF + ${1%%.*} )); echo "$VOFF" > "$T/voff"; }
 wall_now() { WALL=$(( $(date +%s) + VOFF + $(cat "$T/woff" 2>/dev/null || echo 0) )); }'
 
+# fsync shim. MSYS cannot fsync a file through the read-only descriptor
+# coreutils `sync FILE` opens (Linux can), so sync "succeeds" here unless
+# a fault is injected: $T/fault.sync holds how many calls must fail.
+# $T/fault.sync.match (optional) limits the fault to paths containing it.
+SYNC_SHIM='sync() {
+  local n=0 m=""
+  [ -s "$T/fault.sync" ] && n="$(cat "$T/fault.sync")"
+  [ -s "$T/fault.sync.match" ] && m="$(cat "$T/fault.sync.match")"
+  if [ "$n" -gt 0 ] && { [ -z "$m" ] || [[ "$*" == *"$m"* ]]; }; then
+    echo $(( n - 1 )) > "$T/fault.sync"; echo "sync FAILED $*" >> "$T/sync.log"; return 1
+  fi
+  echo "sync $*" >> "$T/sync.log"; return 0
+}'
+# Record, at each /claim dispatch, the device-id file and the claim
+# record exactly as they are on disk at that moment.
+CLAIM_DISPATCH_TRACE='eval "origd_$(declare -f api_post)"; api_post() { if [ "$1" = /api/devices/claim ]; then echo "$(cat "$DEVICE_ID_FILE" 2>/dev/null) | $(cat "$CLAIM_FILE" 2>/dev/null)" >> "$T/dispatch.log"; fi; origd_api_post "$@"; }'
+
 # Point a sourced wrapper at the scratch dir.
 WRAPPER_PATHS='STATE_DIR="$T/state"; PAIR_DIR="$T/pair"; RUN_DIR="$T/run"
 BIN_DIR="$STATE_DIR/bin"; CF_BIN="$BIN_DIR/cloudflared"; CF_SHA256="$FAKE_SHA"
 API_BASE_FILE="$T/conf/api-base"; DEVICE_ID_FILE="$STATE_DIR/device-id"
 KEY_FILE="$STATE_DIR/device.key"; CLAIMED_FLAG="$STATE_DIR/claimed"
-FETCHED_FLAG="$STATE_DIR/has-fetched"; CLAIM_PENDING_FILE="$STATE_DIR/claim-pending"
-CLAIM_EXPIRED_FILE="$STATE_DIR/claim-expired"; BOOT_ID_FILE="$T/boot_id"'
+FETCHED_FLAG="$STATE_DIR/has-fetched"; CLAIM_FILE="$STATE_DIR/claim"
+ORIGIN_FILE="$STATE_DIR/api-origin"; BOOT_ID_FILE="$T/boot_id"'
 
 # WRAPPER_EXTRA: shell code evaluated after sourcing (per-case overrides).
 start_wrapper() {
@@ -100,6 +117,7 @@ start_wrapper() {
     RECHECK_INTERVAL=20
     ensure_cloudflared() { :; }
     eval "$VCLOCK"
+    eval "$SYNC_SHIM"
     eval "$WRAPPER_EXTRA"
     if [ "${WTRACE:-0}" = 1 ]; then set -x; fi
     main
@@ -405,7 +423,7 @@ case_claim_503_keeps_code() {
 TIMED_TRACE='eval "origt_$(declare -f status_write)"; status_write() { mono_now; echo "$NOW|$1|${2:-}" >> "$T/status.timed"; origt_status_write "$@"; }'
 FETCH_TRACE='eval "origa_$(declare -f api_post)"; api_post() { echo "$1 $([ -f "$FETCHED_FLAG" ] && echo fetched || echo -)" >> "$T/api.trace"; origa_api_post "$@"; }'
 ev_time() { grep "\"ep\":\"$1\"" "$T/stub/requests.jsonl" | head -n1 | sed -n 's/.*"t":\([0-9]*\).*/\1/p'; }
-pending_field() { awk -v f="$1" '{print $f}' "$T/state/claim-pending" 2>/dev/null; }
+claim_field() { awk -v f="$1" '{print $f}' "$T/state/claim" 2>/dev/null; }
 timed_first() { grep -F -- "|$1" "$T/status.timed" | head -n1 | cut -d'|' -f1; }
 virt() { cat "$T/voff" 2>/dev/null || echo 0; }
 virt_at_least() { [ "$(virt)" -ge "$1" ]; }
@@ -414,8 +432,8 @@ mono_harness() { local up rest; read -r up rest < /proc/uptime; echo $(( ${up%.*
 case_inflight_commit_after_client_timeout() {
   # The server commits 4 s after the claim ARRIVES; the client gives up
   # at 2 s. A token probe at that moment would have said 401. The retry
-  # (same id + code) waits behind the in-flight claim, then gets the C1
-  # replay 200.
+  # (same id + code) commits or replays (C1); the late original then
+  # replays read-only. Either way: one binding, ours.
   WRAPPER_EXTRA="HTTP_MAX_TIME=2; $D1_TRACE"
   ctl code '{"code":"INFL1234","name":"Den"}' > /dev/null
   ctl script '{"endpoint":"claim","responses":[{"real":true,"commitDelayMs":4000}]}' > /dev/null
@@ -428,7 +446,7 @@ case_inflight_commit_after_client_timeout() {
   check "one register; every claim used the same deviceId" eval '[ "$(reqs register)" = 1 ] && [ "$(grep "\"ep\":\"claim\"" "$T/stub/requests.jsonl" | grep -c "\"deviceId\":\"$(device_id)\"")" = "$(reqs claim)" ]'
   check "the replay was answered 200 (C1)" eval '[ "$(reqs claim 200)" -ge 1 ]'
   check "exactly one binding, ours" test "$(bound_ids)" = "$(device_id)"
-  check "pending record cleared, claimed durable" test ! -e "$T/state/claim-pending" -a -f "$T/state/claimed"
+  check "pending record cleared, claimed durable" test ! -e "$T/state/claim" -a -f "$T/state/claimed"
 }
 
 case_code_invalid_is_terminal_after_ambiguity() {
@@ -439,7 +457,7 @@ case_code_invalid_is_terminal_after_ambiguity() {
   drop_code TERM1234
   check "auth_failed after ambiguity retried, code_invalid ended it" wait_for 30 eval 'state_is error && [ "$(reqs claim)" = 3 ]'
   check "error names the HTTP status" test "$(status_get detail)" = "claim failed HTTP 400"
-  check "pending record dropped" test ! -e "$T/state/claim-pending"
+  check "pending record dropped" test ! -e "$T/state/claim"
   command sleep 1
   check "no further claims" test "$(reqs claim)" = 3
   ctl code '{"code":"NEXT1234","name":"Den"}' > /dev/null
@@ -471,7 +489,7 @@ case_pre_contract_server_then_same_code() {
     wait_for 60 eval 'state_is error && [ "$(status_get detail)" = "pairing not confirmed -- enter the code again or a new one" ]'
   check "never minted a second deviceId" test "$(reqs register)" = 1
   check "retries got the uniform 400" eval '[ "$(reqs claim 400)" -ge 2 ]'
-  check "expired claim remembered" test -f "$T/state/claim-expired"
+  check "expired claim remembered (same record, state expired)" test "$(claim_field 2)" = expired
   local id; id="$(device_id)"
   ctl contract '{"claim":true}' > /dev/null
   drop_code SAME1234
@@ -485,14 +503,14 @@ case_restart_near_deadline() {
   ctl script '{"endpoint":"claim","responses":['"$(printf '{"status":503,"body":{}},%.0s' {1..30})"'{"status":503,"body":{}}]}' > /dev/null
   start_wrapper
   drop_code NEAR1234
-  check "retrying for 60+ virtual seconds" wait_for 40 eval 'virt_at_least 60 && [ -f "$T/state/claim-pending" ]'
+  check "retrying for 60+ virtual seconds" wait_for 40 eval 'virt_at_least 60 && [ "$(claim_field 2)" = pending ]'
   local dl_before t0
-  dl_before="$(pending_field 5)"
+  dl_before="$(claim_field 7)"
   t0="$(timed_first "claiming|code received")"
   stop_wrapper
   rm -f "$T/run/status.json"
   start_wrapper
-  check "resumed, deadline unchanged by the restart" wait_for 10 eval '[ "$(pending_field 5)" = "$dl_before" ] && log_has "Resuming the pending claim"'
+  check "resumed, deadline unchanged by the restart" wait_for 10 eval '[ "$(claim_field 7)" = "$dl_before" ] && log_has "Resuming the pending claim"'
   check "gives up at the ORIGINAL deadline" wait_for 40 eval 'state_is error && [ "$(status_get detail)" = "pairing not confirmed -- enter the code again or a new one" ]'
   local t_err; t_err="$(timed_first "error|pairing not confirmed")"
   check "error ~100 s after the code, not after the restart (got $(( t_err - t0 )))" in_range "$(( t_err - t0 ))" 100 111
@@ -507,23 +525,23 @@ case_reboot_uses_wall_clock() {
   ctl script '{"endpoint":"claim","responses":['"$(printf '{"status":503,"body":{}},%.0s' {1..40})"'{"status":503,"body":{}}]}' > /dev/null
   start_wrapper
   drop_code BOOT1234
-  check "pending" wait_for 30 eval 'virt_at_least 40 && [ -f "$T/state/claim-pending" ]'
+  check "pending" wait_for 30 eval 'virt_at_least 40 && [ "$(claim_field 2)" = pending ]'
   stop_wrapper
   local wdl dl_new expect
-  wdl="$(pending_field 6)"
+  wdl="$(claim_field 8)"
   # Reboot: new boot id, wall clock advanced 100 s while down.
   echo boot-2 > "$T/boot_id"; echo 100 > "$T/woff"
   start_wrapper
-  check "record rebased onto the new boot" wait_for 10 eval '[ "$(pending_field 4)" = boot-2 ]'
-  dl_new="$(pending_field 5)"
+  check "record rebased onto the new boot" wait_for 10 eval '[ "$(claim_field 6)" = boot-2 ]'
+  dl_new="$(claim_field 7)"
   expect=$(( $(mono_harness) + wdl - ( $(date +%s) + $(virt) + 100 ) ))
   check "remaining time taken from the wall clock (dl=$dl_new expect~$expect)" in_range "$dl_new" $(( expect - 4 )) $(( expect + 4 ))
   stop_wrapper
   # Reboot with the clock an hour BEHIND (no RTC): clamp to the TTL.
   echo boot-3 > "$T/boot_id"; echo -3600 > "$T/woff"
   start_wrapper
-  check "rebased again" wait_for 10 eval '[ "$(pending_field 4)" = boot-3 ]'
-  dl_new="$(pending_field 5)"
+  check "rebased again" wait_for 10 eval '[ "$(claim_field 6)" = boot-3 ]'
+  dl_new="$(claim_field 7)"
   expect=$(( $(mono_harness) + 300 ))
   check "a backward wall clock is clamped to PAIR_CODE_TTL (dl=$dl_new expect~$expect)" in_range "$dl_new" $(( expect - 4 )) $(( expect + 4 ))
 }
@@ -535,7 +553,7 @@ case_startup_pending_before_pairable_status() {
   id="$(curl -s -X POST "$BASE/api/devices/register" -H 'Content-Type: application/json' -d "{\"publicKey\":\"$pub\"}" | sed -n 's/.*"deviceId":"\([^"]*\)".*/\1/p')"
   ctl code '{"code":"BOOTPEND","name":"Den"}' > /dev/null
   echo "$id" > "$T/state/device-id"
-  printf 'v1 %s BOOTPEND boot-1 %s %s 1\n' "$id" $(( $(mono_harness) + 300 )) $(( $(date +%s) + 300 )) > "$T/state/claim-pending"
+  printf 'v2 pending %s %s BOOTPEND boot-1 %s %s 1 0\n' "$BASE" "$id" $(( $(mono_harness) + 300 )) $(( $(date +%s) + 300 )) > "$T/state/claim"
   printf '{"state":"idle","detail":"stale from last run","deviceId":"","name":""}\n' > "$T/run/status.json"
   start_wrapper
   check "resumed and paired" wait_for 30 eval 'cf_starts_at_least 1 && state_is running'
@@ -567,33 +585,420 @@ case_bound_wait_then_resolves() {
   check "claimed; waiting for the tunnel" wait_for 30 eval '[ -f "$T/state/claimed" ] && traced "waiting-tunnel|tunnel not provisioned"'
   check "several bound 503s" wait_for 30 eval '[ "$(reqs token 503)" -ge 3 ]'
   check "a bound 503 never sets has-fetched" test ! -e "$T/state/has-fetched"
-  ctl reprovision "{\"deviceId\":\"$(device_id)\",\"afterFetches\":2}" > /dev/null
+  ctl provisioning "{\"deviceId\":\"$(device_id)\",\"afterAttempts\":2,\"intervalMs\":0}" > /dev/null
   check "re-provisioned (C3) -> running with the new token" wait_for 40 eval 'cf_starts_at_least 1 && [ "$(cf_last_token)" = "tok-$(device_id)-reprov" ]'
   check "identity kept throughout; has-fetched now set" \
     eval '[ -f "$T/state/claimed" ] && [ -f "$T/state/has-fetched" ] && ! sed -n "/^waiting-tunnel|/,\$p" "$T/status.trace" | grep -q -e "^idle|" -e "^revoked|"'
 }
 
-case_json_top_unit() {
-  local b want got
-  while IFS='	' read -r b want; do
-    got="$(source "$WRAPPER"; printf '%s' "$b" | json_top bound)"
-    check "json_top bound <$b> = <$want>" test "$got" = "$want"
-  done <<'EOF'
-{"error":"Tunnel not provisioned","bound":true}	true
-{ "bound" : true }	true
-{"bound":true,"x":1}	true
-{"bound":false}	false
-{"bound":"true"}	"true"
-{"x":{"bound":true}}	
-{"bound":true,"bound":true}	
-{"error":"\"bound\":true"}	
-{"a":"x\\","bound":true}	true
-[{"bound":true}]	
-{"bound":true}x	
-{"bound":true	
-EOF
-  got="$(source "$WRAPPER"; printf '%s' '{"error":"code_invalid"}' | json_top error)"
-  check 'json_top error = "code_invalid"' test "$got" = '"code_invalid"'
+# Strict JSON decoder (json_parse). Each case: body | expected, where the
+# expectation is INVALID, ABSENT, or "<type>|<raw>|<decoded>" for "bound"
+# (or the key given after a second |, see json_case).
+json_case() {  # json_case <body> <key> <expected>
+  local got
+  got="$(source "$WRAPPER"; if json_parse "$1" "$2"; then
+           if [ -n "${JT[$2]+x}" ]; then printf '%s|%s|%s' "${JT[$2]}" "${JR[$2]}" "${JD[$2]}"; else printf ABSENT; fi
+         else printf INVALID; fi)"
+  check "json_parse $(printf '%q' "$1" | cut -c1-60) [$2] = $3" test "$got" = "$3"
+}
+
+case_json_parse_unit() {
+  json_case '{"error":"Tunnel not provisioned","bound":true}' bound 'true|true|true'
+  json_case ' { "bound" : true } ' bound 'true|true|true'
+  json_case '{"bound":false}' bound 'false|false|false'
+  json_case '{"bound":"true"}' bound 'string|true|true'
+  json_case '{"x":{"bound":true}}' bound ABSENT
+  json_case '{"error":"\"bound\":true"}' bound ABSENT
+  json_case '{"a":"x\\","bound":true}' bound 'true|true|true'
+  json_case '{"error":"code_invalid"}' error 'string|code_invalid|code_invalid'
+  json_case '{"error":"\u0063ode_invalid"}' error 'string|\u0063ode_invalid|code_invalid'
+  json_case '{"name":"Living \"Room\" caf\u00e9 \ud83c\udfb5"}' name 'string|Living \"Room\" caf\u00e9 \ud83c\udfb5|Living "Room" caf?? ????'
+  json_case '{"connEpoch":12,"n":-1.5e3,"z":null,"a":[1,{"b":[]}]}' connEpoch 'number|12|12'
+  json_case '{"a":[1,{"b":[]}]}' a 'array|-|'
+  json_case '{}' bound ABSENT
+  # Rejected: malformed / ambiguous bodies.
+  json_case '{"error":"code_invalid",}' error INVALID
+  json_case '{"error":"code_invalid","\u0065rror":"code_invalid"}' error INVALID
+  json_case '{"error":"code_invalid","error":"code_invalid"}' error INVALID
+  json_case '{"a":{"x":1,"x":2},"error":"code_invalid"}' error INVALID
+  json_case '{"a":[},"bound":true}' bound INVALID
+  json_case '{"bound":true}x' bound INVALID
+  json_case '{"bound":true} {}' bound INVALID
+  json_case '{"bound":true' bound INVALID
+  json_case '[{"bound":true}]' bound INVALID
+  json_case '"bound"' bound INVALID
+  json_case '' bound INVALID
+  json_case "$(printf '\001{"bound":true}')" bound INVALID
+  json_case "$(printf '{"bound":true}\001')" bound INVALID
+  json_case "$(printf '{"name":"a\tb"}')" name INVALID
+  json_case '{"name":"bad\x01"}' name INVALID
+  json_case '{"name":"\ud83c"}' name INVALID
+  json_case '{"name":"\udfb5"}' name INVALID
+  json_case "$(printf '{"name":"\xc3\x28"}')" name INVALID
+  json_case "$(printf '{"name":"\xe0\x80\xaf"}')" name INVALID
+  json_case '{"n":01}' n INVALID
+  json_case '{"n":1.}' n INVALID
+  json_case '{"n":+1}' n INVALID
+  json_case '{"t":tru}' t INVALID
+  json_case '{"a" "b"}' a INVALID
+  json_case "{'a':1}" a INVALID
+  local deep; deep="$(printf '{"a":%.0s' {1..40})1$(printf '}%.0s' {1..40})"
+  json_case "$deep" a INVALID
+}
+
+case_json_parse_matches_node() {
+  # Validity must agree with node's JSON.parse on every case where node
+  # sees no duplicate key (node silently keeps the last duplicate).
+  local bodies=(
+    '{"a":1}' '{"a":[1,2,{"b":null}],"c":"\u00e9"}' '{"a":1,}' '{"a":[1,]}' '{"a":01}'
+    '{"a":"\u12"}' '{"a":"x"} ' ' {"a":true}' '{"a":tRue}' '{"a":-0}' '{"a":-}' '{"a":1e5}'
+    '{"a":1E+5}' '{"a":.5}' '{"a":"\/"}' '{"a":"\q"}' '{"":1}' '{"a":[[[]]]}' '{"a":{}}'
+    '{"a":[}' '{"a":]}' '{,}' '{"a":1 "b":2}' '{"a":"\ud83c\udfb5"}' '{"a":[1 2]}'
+  )
+  local b ours theirs
+  for b in "${bodies[@]}"; do
+    ours="$(source "$WRAPPER"; json_parse "$b" a && echo valid || echo invalid)"
+    theirs="$(node -e 'try{const v=JSON.parse(process.argv[1]);console.log(v&&typeof v==="object"&&!Array.isArray(v)?"valid":"invalid")}catch{console.log("invalid")}' "$b")"
+    check "$(printf '%q' "$b") agrees with JSON.parse ($theirs)" test "$ours" = "$theirs"
+  done
+}
+
+# -- Round 4: claim durability, ambiguity, strict JSON, origin, C1-C4 --------
+legacy_400='{"status":400,"body":{"error":"Invalid or expired pairing code"}}'
+n503() { printf '{"status":503,"body":{}},%.0s' $(seq 1 "$1") | sed 's/,$//'; }
+
+case_r4_inflight_persisted_before_dispatch() {
+  WRAPPER_EXTRA="$CLAIM_DISPATCH_TRACE"
+  ctl code '{"code":"FLY12345","name":"Den"}' > /dev/null
+  ctl script '{"endpoint":"claim","responses":[{"status":429,"body":{}}]}' > /dev/null
+  start_wrapper
+  drop_code FLY12345
+  check "paired after the 429" wait_for 30 eval 'cf_starts_at_least 1 && state_is running'
+  check "every dispatch saw the durable device-id and an inflight=1 record" \
+    eval 'awk -F" [|] " '"'"'{ split($2, f, " "); if (f[4] != $1 || f[10] != 1) bad=1 } END { exit bad }'"'"' "$T/dispatch.log" && [ "$(wc -l < "$T/dispatch.log")" = 2 ]'
+  check "the 429 left the claim unambiguous (ambig 0 at the second dispatch)" \
+    test "$(sed -n 2p "$T/dispatch.log" | awk -F' [|] ' '{split($2,f," "); print f[9]}')" = 0
+  check "device-id and claim record were fsynced" eval 'grep -q "device-id.tmp" "$T/sync.log" && grep -q "/claim.tmp" "$T/sync.log"'
+}
+
+case_r4_429_only_then_restart() {
+  # 429 = known not committed; challenge failures = nothing sent. After a
+  # restart the claim is still unambiguous, so an ordinary 400 ends it.
+  ctl code '{"code":"RATE1234","name":"Den"}' > /dev/null
+  ctl script '{"endpoint":"claim","responses":[{"status":429,"body":{}},'"$legacy_400"']}' > /dev/null
+  ctl script '{"endpoint":"challenge","responses":[{"real":true},'"$(n503 12)"']}' > /dev/null
+  start_wrapper
+  drop_code RATE1234
+  check "one claim (429), then challenge failures" wait_for 30 eval '[ "$(reqs claim)" = 1 ] && [ "$(reqs challenge 503)" -ge 2 ]'
+  stop_wrapper
+  check "record on disk: pending, ambiguous 0, inflight 0" eval '[ "$(claim_field 2)" = pending ] && [ "$(claim_field 9)" = 0 ] && [ "$(claim_field 10)" = 0 ]'
+  start_wrapper
+  check "after restart the ordinary 400 is terminal" wait_for 60 eval 'state_is error && [ "$(reqs claim)" = 2 ]'
+  check "record removed" test ! -e "$T/state/claim"
+}
+
+case_r4_stop_mid_claim_is_ambiguous() {
+  # Stop while a claim is out: on reload inflight=1 becomes ambiguous,
+  # so the next ordinary 400 is NOT terminal.
+  WRAPPER_EXTRA="HTTP_MAX_TIME=20"
+  ctl code '{"code":"MIDC1234","name":"Den"}' > /dev/null
+  ctl script '{"endpoint":"claim","responses":[{"hangMs":15000},'"$legacy_400"']}' > /dev/null
+  start_wrapper
+  drop_code MIDC1234
+  check "claim in flight (record inflight=1)" wait_for 20 eval '[ "$(claim_field 10)" = 1 ]'
+  stop_wrapper
+  start_wrapper
+  check "reloaded as ambiguous" wait_for 10 eval '[ "$(claim_field 9)" = 1 ] && [ "$(claim_field 10)" = 0 ]'
+  check "the ordinary 400 after an unknown outcome is retried, then pairs" wait_for 60 eval 'cf_starts_at_least 1 && state_is running'
+}
+
+case_r4_ambiguity_through_expiry_and_reentry() {
+  # Ambiguous claim -> expires -> STOP -> restart -> same code again:
+  # the same id, still ambiguous, so the uniform 400 keeps it retrying.
+  WRAPPER_EXTRA="PAIR_CODE_TTL=40"
+  ctl code '{"code":"AMBX1234","name":"Den"}' > /dev/null
+  ctl script '{"endpoint":"claim","responses":['"$(n503 12)"']}' > /dev/null
+  start_wrapper
+  drop_code AMBX1234
+  check "expired, ambiguous" wait_for 40 eval '[ "$(claim_field 2)" = expired ] && [ "$(claim_field 9)" = 1 ]'
+  local id; id="$(claim_field 4)"
+  stop_wrapper
+  start_wrapper
+  check "restart shows the pairable error, record kept" wait_for 10 eval 'state_is error && [ "$(claim_field 2)" = expired ]'
+  ctl script '{"endpoint":"claim","replace":true,"responses":['"$legacy_400"']}' > /dev/null
+  drop_code AMBX1234
+  check "same code -> same id, ambiguity carried" wait_for 20 eval '[ "$(claim_field 2)" = pending ] && [ "$(claim_field 4)" = "$id" ] && [ "$(claim_field 9)" = 1 ]'
+  check "uniform 400 retried, then the real claim pairs" wait_for 40 eval 'cf_starts_at_least 1 && state_is running'
+  check "one register" test "$(reqs register)" = 1
+}
+
+case_r4_unambiguous_expiry_then_reentry() {
+  WRAPPER_EXTRA="PAIR_CODE_TTL=40"
+  ctl code '{"code":"UNAM1234","name":"Den"}' > /dev/null
+  ctl script '{"endpoint":"claim","responses":['"$(printf '{"status":429,"body":{}},%.0s' {1..11})"'{"status":429,"body":{}}]}' > /dev/null
+  start_wrapper
+  drop_code UNAM1234
+  check "expired, not ambiguous" wait_for 40 eval '[ "$(claim_field 2)" = expired ] && [ "$(claim_field 9)" = 0 ]'
+  stop_wrapper
+  start_wrapper
+  ctl script '{"endpoint":"claim","replace":true,"responses":['"$legacy_400"']}' > /dev/null
+  local n; n="$(reqs claim)"
+  drop_code UNAM1234
+  check "same code, then an ordinary 400 is terminal at once" wait_for 30 eval 'state_is error && [ "$(status_get detail)" = "claim failed HTTP 400" ] && [ "$(reqs claim)" = $(( n + 1 )) ]'
+}
+
+case_r4_403_409_code_invalid_not_terminal_after_ambiguity() {
+  ctl code '{"code":"CODE4039","name":"Den"}' > /dev/null
+  ctl script '{"endpoint":"claim","responses":[{"status":503,"body":{}},{"status":403,"body":{"error":"code_invalid"}},{"status":409,"body":{"error":"code_invalid"}}]}' > /dev/null
+  start_wrapper
+  drop_code CODE4039
+  check "403/409 code_invalid retried; the real claim pairs" wait_for 40 eval 'cf_starts_at_least 1 && state_is running'
+  check "one register, four claims" test "$(reqs register)$(reqs claim)" = 14
+}
+
+case_r4_auth_failed_retryable_before_ambiguity() {
+  ctl code '{"code":"AUTH1234","name":"Den"}' > /dev/null
+  ctl script '{"endpoint":"claim","responses":[{"status":400,"body":{"error":"auth_failed"}}]}' > /dev/null
+  start_wrapper
+  drop_code AUTH1234
+  check "first-attempt auth_failed is retried (C2) and pairs" wait_for 30 eval 'cf_starts_at_least 1 && state_is running'
+  check "one register, two claims" test "$(reqs register)$(reqs claim)" = 12
+}
+
+case_r4_strict_json_terminal_only_when_valid() {
+  ctl code '{"code":"JSON1234","name":"Den"}' > /dev/null
+  ctl script '{"endpoint":"claim","responses":[{"status":503,"body":{}},{"status":400,"body":"{\"error\":\"code_invalid\",}"},{"status":400,"body":"{\"error\":\"code_invalid\",\"\\u0065rror\":\"code_invalid\"}"}]}' > /dev/null
+  start_wrapper
+  drop_code JSON1234
+  check "trailing comma / escaped duplicate key are not code_invalid; pairs" wait_for 40 eval 'cf_starts_at_least 1 && state_is running'
+  check "one register" test "$(reqs register)" = 1
+}
+
+case_r4_malformed_token_200() {
+  ctl code '{"code":"BADT1234","name":"Den"}' > /dev/null
+  ctl script '{"endpoint":"token","responses":[{"status":200,"body":"{\"tunnelToken\":\"tok-x\",\"name\":\"Den\",}"}]}' > /dev/null
+  start_wrapper
+  drop_code BADT1234
+  check "a token 200 that is not strict JSON is malformed: exit 1, no tunnel" wait_for 30 wrapper_exited
+  check "exit 1" test "$(exit_code)" = 1
+  check "no cloudflared started" test "$(cf_starts)" = 0
+}
+
+case_r4_clock_behind_then_sync_then_reboot() {
+  WRAPPER_EXTRA="PAIR_CODE_TTL=300"
+  ctl code '{"code":"CLCK1234","name":"Den"}' > /dev/null
+  ctl script '{"endpoint":"claim","responses":['"$(n503 40)"']}' > /dev/null
+  start_wrapper
+  drop_code CLCK1234
+  check "pending" wait_for 30 eval 'virt_at_least 30 && [ "$(claim_field 2)" = pending ]'
+  stop_wrapper
+  local wdl; wdl="$(claim_field 8)"
+  echo boot-2 > "$T/boot_id"; echo -3600 > "$T/woff"
+  start_wrapper
+  check "reboot with the clock an hour behind: rebased, clamped" wait_for 10 eval '[ "$(claim_field 6)" = boot-2 ]'
+  check "the ORIGINAL wall deadline is kept" test "$(claim_field 8)" = "$wdl"
+  stop_wrapper
+  echo boot-3 > "$T/boot_id"; echo 0 > "$T/woff"
+  start_wrapper
+  check "clock synced, reboot again: rebased from the original wall deadline" wait_for 10 eval '[ "$(claim_field 6)" = boot-3 ]'
+  local expect; expect=$(( $(mono_harness) + wdl - ( $(date +%s) + $(virt) ) ))
+  check "deadline from the original wall time (dl=$(claim_field 7) expect~$expect)" in_range "$(claim_field 7)" $(( expect - 4 )) $(( expect + 4 ))
+  check "still confirming, not expired" eval 'state_is claiming && [ "$(claim_field 2)" = pending ]'
+}
+
+case_r4_bounded_decimals() {
+  local pub id
+  pub="$(openssl pkey -in "$T/state/device.key" -pubout -outform DER | tail -c 32 | basenc --base64url | tr -d '=')"
+  id="$(curl -s -X POST "$BASE/api/devices/register" -H 'Content-Type: application/json' -d "{\"publicKey\":\"$pub\"}" | sed -n 's/.*"deviceId":"\([^"]*\)".*/\1/p')"
+  local rec
+  for rec in "v2 pending $BASE $id CODE1 boot-1 0123 456 0 0" \
+             "v2 pending $BASE $id CODE1 boot-1 1234567890123 456 0 0" \
+             "v2 pending $BASE $id CODE1 boot-1 12 -5 0 0" \
+             "v2 pending $BASE $id CODE1 boot-1 12 34 2 0" \
+             "v2 pending $BASE $id CODE1 boot-1 12 34 0 0 extra"; do
+    printf '%s\n' "$rec" > "$T/state/claim"
+    : > "$T/wrapper.log"
+    start_wrapper
+    check "rejected: $(printf '%s' "$rec" | cut -d' ' -f7-)" wait_for 10 eval 'log_has "Unreadable claim record" && state_is idle && [ ! -e "$T/state/claim" ]'
+    stop_wrapper
+  done
+}
+
+case_r4_device_id_write_fails() {
+  # A directory at the device-id path: the identity cannot be published,
+  # so NO claim is sent and the code is kept; once fixed, it pairs.
+  WRAPPER_EXTRA="$D1_TRACE"
+  mkdir -p "$T/state/device-id"
+  ctl code '{"code":"FULL1234","name":"Den"}' > /dev/null
+  start_wrapper
+  drop_code FULL1234
+  check "storage error reported, nothing sent" wait_for 20 eval 'traced "claiming|local storage error -- retrying" && [ "$(reqs claim)" = 0 ]'
+  rmdir "$T/state/device-id"
+  check "code kept: pairs once storage works" wait_for 40 eval 'cf_starts_at_least 1 && state_is running'
+}
+
+case_r4_failed_fsync_at_pending_begin() {
+  WRAPPER_EXTRA="$D1_TRACE"
+  echo 3 > "$T/fault.sync"; echo "/claim" > "$T/fault.sync.match"
+  ctl code '{"code":"SYNC1234","name":"Den"}' > /dev/null
+  start_wrapper
+  drop_code SYNC1234
+  check "fsync failures on the claim record: nothing sent" wait_for 20 eval 'grep -q "sync FAILED" "$T/sync.log" && traced "claiming|local storage error -- retrying" && [ "$(reqs claim)" = 0 ]'
+  check "pairs once fsync works again" wait_for 60 eval 'cf_starts_at_least 1 && state_is running'
+}
+
+case_r4_failed_fsync_has_fetched() {
+  echo 1 > "$T/fault.sync"; echo "has-fetched" > "$T/fault.sync.match"
+  ctl code '{"code":"HFET1234","name":"Den"}' > /dev/null
+  start_wrapper
+  drop_code HFET1234
+  check "has-fetched could not be made durable: exit 1, no tunnel" wait_for 30 wrapper_exited
+  check "exit 1" test "$(exit_code)" = 1
+  check "no cloudflared started" test "$(cf_starts)" = 0
+}
+
+case_r4_retry_after_honoured() {
+  WRAPPER_EXTRA="$POLL_TRACE"
+  ctl code '{"code":"RTRA1234","name":"Den"}' > /dev/null
+  ctl script '{"endpoint":"token","responses":[{"status":503,"body":{"error":"Tunnel not provisioned","bound":true},"headers":{"Retry-After":"37"}},{"status":503,"body":{"error":"Tunnel not provisioned","bound":true},"headers":{"Retry-After":"99999"}},{"status":503,"body":{"error":"x"},"headers":{"Retry-After":"99999"}}]}' > /dev/null
+  start_wrapper
+  drop_code RTRA1234
+  check "four token fetches" wait_for 60 polls_at_least 4
+  check "bound 503 Retry-After 37 honoured (got $(poll_delta 2))" in_range "$(poll_delta 2)" 37 43
+  check "Retry-After capped at 600 (got $(poll_delta 3))" in_range "$(poll_delta 3)" 600 606
+  check "non-bound 503 ignores Retry-After (got $(poll_delta 4))" in_range "$(poll_delta 4)" 5 30
+}
+
+case_r4_provisioning_rate_limited() {
+  ctl code '{"code":"PROV5678","name":"Den"}' > /dev/null
+  ctl script '{"endpoint":"claim","responses":[{"real":true,"provision":false}]}' > /dev/null
+  start_wrapper
+  drop_code PROV5678
+  check "claimed, waiting" wait_for 30 test -f "$T/state/claimed"
+  ctl provisioning "{\"deviceId\":\"$(device_id)\",\"afterAttempts\":2,\"intervalMs\":4000}" > /dev/null
+  check "resolves" wait_for 60 eval 'cf_starts_at_least 1 && state_is running'
+  check "exactly 2 provisioning attempts despite more fetches" eval '[ "$(grep -c "\"ep\":\"provision-attempt\"" "$T/stub/requests.jsonl")" = 2 ] && [ "$(reqs token 503)" -gt 2 ]'
+}
+
+case_r4_c4_fault_keeps_identity() {
+  pair_running || { bad "setup pair"; return; }
+  ctl fault '{"consume":2}' > /dev/null
+  check "two rechecks hit the challenge-store fault (503)" wait_for 40 eval '[ "$(reqs token 503)" -ge 2 ]'
+  check "identity kept, tunnel untouched, no revoke flow" \
+    eval 'identity_intact && [ "$(cf_starts)" = 1 ] && cf_running && ! log_has "REVOKED"'
+}
+
+case_r4_api_base_flip_with_pending_claim() {
+  # A second stub plays the new origin.
+  mkdir -p "$T/stub2"; : > "$T/stub2/requests.jsonl"
+  node "$HERE/stub-api.mjs" "$T/stub2" &
+  local stub2=$! i
+  for (( i=0; i<100; i++ )); do [ -s "$T/stub2/port" ] && break; command sleep 0.05; done
+  ctl code '{"code":"FLIP1234","name":"Den"}' > /dev/null
+  ctl script '{"endpoint":"claim","responses":['"$(n503 20)"']}' > /dev/null
+  start_wrapper
+  drop_code FLIP1234
+  check "pending against origin 1" wait_for 30 eval '[ "$(claim_field 2)" = pending ] && [ "$(claim_field 3)" = "$BASE" ]'
+  stop_wrapper
+  local base2="http://127.0.0.1:$(cat "$T/stub2/port")"
+  echo "$base2" > "$T/conf/api-base"
+  start_wrapper
+  check "flip logged; starts unpaired" wait_for 10 eval 'log_has "API base changed" && state_is idle'
+  check "claim record and device-id gone; origin updated" eval '[ ! -e "$T/state/claim" ] && [ ! -e "$T/state/device-id" ] && [ "$(cat "$T/state/api-origin")" = "$base2" ]'
+  command sleep 1
+  check "the old code was never sent to the new origin" eval '! grep -q "\"ep\":\"claim\"" "$T/stub2/requests.jsonl"'
+  kill "$stub2" 2>/dev/null || true; wait "$stub2" 2>/dev/null || true
+}
+
+case_r4_api_base_flip_paired_device() {
+  pair_running || { bad "setup pair"; return; }
+  stop_wrapper
+  echo "https://other-origin.invalid" > "$T/conf/api-base"
+  start_wrapper
+  check "paired identity from the old origin is not used" wait_for 10 eval 'log_has "API base changed" && state_is idle && identity_cleared'
+}
+
+# Direct contract checks against the stub (no wrapper loop): sign with
+# the wrapper's own functions.
+stub_session() {  # stub_session <script> ; runs in a sourced subshell, prints label=value lines
+  (
+    source "$WRAPPER"; eval "$WRAPPER_PATHS"; API_BASE="$BASE"; set +eu +o pipefail
+    CHALLENGE=""; SIGNATURE=""
+    claim() {  # claim <deviceId> <code> [keyfile]
+      DEVICE_ID="$1"; local kf="${3:-$KEY_FILE}" k0="$KEY_FILE"
+      KEY_FILE="$kf"; get_signed_challenge; KEY_FILE="$k0"
+      api_post /api/devices/claim "{\"code\":\"$2\",\"deviceId\":\"$1\",\"challenge\":\"$CHALLENGE\",\"signature\":\"$SIGNATURE\"}"
+      printf '%s %s' "$HTTP_CODE" "$HTTP_BODY"
+    }
+    register() { api_post /api/devices/register "{\"publicKey\":\"$(public_key_b64url)\"}"; json_parse "$HTTP_BODY" deviceId; json_str_raw deviceId; }
+    claim_late() {  # claim_late <deviceId> <code>: sign, wait past the challenge TTL, claim
+      DEVICE_ID="$1"; get_signed_challenge; command sleep 0.1
+      api_post /api/devices/claim "{\"code\":\"$2\",\"deviceId\":\"$1\",\"challenge\":\"$CHALLENGE\",\"signature\":\"$SIGNATURE\"}"
+      printf '%s %s' "$HTTP_CODE" "$HTTP_BODY"
+    }
+    eval "$1"
+  )
+}
+bound_mac() { ctl state | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const b=JSON.parse(s).bound[process.argv[1]];console.log(b?b.codeMac:"none")})' "$1"; }
+code_claimed() { ctl state | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const c=JSON.parse(s).codes[process.argv[1]];console.log(c?String(c.claimed):"gone")})' "$1"; }
+commits_for() { grep "\"ep\":\"commit\"" "$T/stub/requests.jsonl" | grep -c "\"deviceId\":\"$1\"" || true; }
+
+case_r4_contract_invariants() {
+  local CI='{"error":"code_invalid"}' id1 id2 out
+  id1="$(stub_session 'register')"
+  # Terminal 4xx => never committed, never committable on retry.
+  out="$(stub_session "claim $id1 NOPE0001; echo; claim $id1 NOPE0001")"
+  check "unknown code: 400 code_invalid twice, byte-identical" test "$out" = "400 $CI"$'\n'"400 $CI"
+  ctl code '{"code":"EXPI0001","name":"Den","ttlMs":1}' > /dev/null; command sleep 0.1
+  out="$(stub_session "claim $id1 EXPI0001; echo; claim $id1 EXPI0001")"
+  check "expired code: 400 code_invalid twice" test "$out" = "400 $CI"$'\n'"400 $CI"
+  check "expired code never burned" test "$(code_claimed EXPI0001)" = false
+  ctl code '{"code":"UNVE0001","name":"Den","unverified":true}' > /dev/null
+  out="$(stub_session "claim $id1 UNVE0001; echo; claim $id1 UNVE0001")"
+  check "unverified owner: byte-identical 400 code_invalid twice" test "$out" = "400 $CI"$'\n'"400 $CI"
+  check "unverified owner: code not burned" test "$(code_claimed UNVE0001)" = false
+  check "no commit for any of those" test "$(commits_for "$id1")" = 0
+  # auth_failed: wrong key, expired challenge -- retryable, no commit.
+  openssl genpkey -algorithm ed25519 -out "$T/other.key" 2>/dev/null
+  ctl code '{"code":"GOOD0001","name":"Den"}' > /dev/null
+  out="$(stub_session "claim $id1 GOOD0001 $T/other.key")"
+  check "wrong key: 400 auth_failed, nothing committed" eval '[ "$out" = "400 {\"error\":\"auth_failed\"}" ] && [ "$(commits_for "$id1")" = 0 ]'
+  ctl challenge-ttl '{"ms":1}' > /dev/null
+  out="$(stub_session "claim_late $id1 GOOD0001")"
+  ctl challenge-ttl '{"ms":120000}' > /dev/null
+  check "expired challenge: 400 auth_failed" test "$out" = '400 {"error":"auth_failed"}'
+  out="$(stub_session "claim $id1 GOOD0001")"
+  check "after auth_failed the same (id, code) can still commit" eval '[ "${out%% *}" = 200 ] && [ "$(commits_for "$id1")" = 1 ]'
+  # C1: replay, independent of the code row; bound device + other code.
+  local mac; mac="$(bound_mac "$id1")"
+  out="$(stub_session "claim $id1 NOPE0002")"
+  check "bound device signing for an unknown code: 400 code_invalid" test "$out" = "400 $CI"
+  check "binding unchanged" test "$(bound_mac "$id1")" = "$mac"
+  ctl sweep-codes > /dev/null
+  out="$(stub_session "claim $id1 GOOD0001")"
+  check "replay after the code row was swept: 200" eval '[ "${out%% *}" = 200 ] && [ "$(code_claimed GOOD0001)" = gone ]'
+  ctl code '{"code":"GOOD0001","name":"Other owner"}' > /dev/null
+  out="$(stub_session "claim $id1 GOOD0001")"
+  check "replay after the code text was REISSUED: 200, reissued row untouched" eval '[ "${out%% *}" = 200 ] && [ "$(code_claimed GOOD0001)" = false ] && [ "$(commits_for "$id1")" = 1 ]'
+  id2="$(stub_session 'register')"
+  out="$(stub_session "claim $id2 GOOD0001")"
+  check "the reissued code still works for another device" test "${out%% *}" = 200
+  local id3; id3="$(stub_session 'register')"
+  out="$(stub_session "claim $id3 GOOD0001")"
+  check "code consumed by a different device: 400 code_invalid" test "$out" = "400 $CI"
+  # C3: unprovisioned claim -> hostname null.
+  ctl code '{"code":"NOTU0001","name":"Den"}' > /dev/null
+  ctl script '{"endpoint":"claim","responses":[{"real":true,"provision":false}]}' > /dev/null
+  local id4; id4="$(stub_session 'register')"
+  out="$(stub_session "claim $id4 NOTU0001")"
+  check "unprovisioned claim: 200 with hostname null" eval '[[ "$out" == 200*"\"hostname\":null"* ]]'
+  out="$(stub_session "DEVICE_ID=$id4; fetch_token; printf '%s %s|%s|%s' \"\$HTTP_CODE\" \"\$HTTP_BODY\" \"\$HTTP_RETRY_AFTER\" \"\$TOKEN_BOUND\"")"
+  check "token: 503 bound:true with Retry-After" eval '[[ "$out" == "503 {\"error\":\"Tunnel not provisioned\",\"bound\":true}|"[0-9]*"|1" ]]'
+  # C4: challenge-store fault after signature verification.
+  ctl fault '{"consume":1}' > /dev/null
+  out="$(stub_session "DEVICE_ID=$id1; fetch_token; printf '%s %s|%s|%s|%s' \"\$HTTP_CODE\" \"\$HTTP_BODY\" \"\$HTTP_RETRY_AFTER\" \"\$TOKEN_RESULT\" \"\$TOKEN_BOUND\"")"
+  check "C4: exact middleware 503, Retry-After 5, no bound, a retry (never 401)" \
+    test "$out" = '503 {"error":"Service temporarily unavailable"}|5|retry|'
 }
 
 # -- Round 2: clock, argv, epoch, TERM ----------------------------------------
@@ -743,7 +1148,7 @@ l6_roundtrip() {  # <response body> [detail] [deviceId]
     source "$WRAPPER"
     RUN_DIR="$T/run"
     DEVICE_ID="${3:-}"
-    DEVICE_NAME="$(printf '%s' "$1" | json_str_field name)"
+    if json_parse "$1" name; then DEVICE_NAME="$(json_str_raw name)"; else DEVICE_NAME=""; fi
     status_write running "${2:-ok}"
   )
   node -e '
@@ -1072,7 +1477,28 @@ ALL_CASES=(
   startup_pending_before_pairable_status
   reconcile_200_then_delete
   bound_wait_then_resolves
-  json_top_unit
+  json_parse_unit
+  json_parse_matches_node
+  r4_inflight_persisted_before_dispatch
+  r4_429_only_then_restart
+  r4_stop_mid_claim_is_ambiguous
+  r4_ambiguity_through_expiry_and_reentry
+  r4_unambiguous_expiry_then_reentry
+  r4_403_409_code_invalid_not_terminal_after_ambiguity
+  r4_auth_failed_retryable_before_ambiguity
+  r4_strict_json_terminal_only_when_valid
+  r4_malformed_token_200
+  r4_clock_behind_then_sync_then_reboot
+  r4_bounded_decimals
+  r4_device_id_write_fails
+  r4_failed_fsync_at_pending_begin
+  r4_failed_fsync_has_fetched
+  r4_retry_after_honoured
+  r4_provisioning_rate_limited
+  r4_c4_fault_keeps_identity
+  r4_api_base_flip_with_pending_claim
+  r4_api_base_flip_paired_device
+  r4_contract_invariants
   backward_clock_step_ignored
   argv_has_no_secrets
   confirm_200_without_epoch_keeps_baseline

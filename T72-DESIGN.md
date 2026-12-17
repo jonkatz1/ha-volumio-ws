@@ -362,3 +362,58 @@ Token-probe reconciliation was removed. A probe's 401 only describes the moment 
 - **Install.** The api-base migration is gone: the value is the plugin-dir override if present, otherwise the prod default. Root never reads the legacy file, and its removal is best effort (a planted directory doesn't abort the install).
 - **Smaller fixes.** Stale `.cf-download.*` files are removed before a download. `index.js` removes its temp file on any write, chmod, close or rename failure. The confirm_revoke log for a non-`bound` 503 now says "not authenticated -- inconclusive".
 - **cloudflared re-verify.** The re-verify before launch narrows the swap window but doesn't close it. Closing it needs a root-published immutable copy; the `ExecStartPre=+` publisher remains a proposal.
+
+## 13. Round 4: durable claim state, strict JSON, origin binding (2026-12-17)
+§12's contract is superseded by the text below; its wrapper bullets stand except where changed here.
+
+**Server contract, as built against the stub (T69 to implement; release gate N-9)**
+- **Response bodies.** Claim 200: `{"deviceId":"<uuid>","name":"<name>","hostname":"<uuid>.<zone>"|null}`. `hostname` is null while no tunnel exists. Token 200: unchanged (`tunnelToken`, `name`, `connEpoch`).
+- **Auth first (C2).**
+  - The signature must verify over a fresh, unexpired (TTL 120 s), unconsumed challenge for the deviceId. The key is the bound `devices.public_key` if the device is bound, otherwise the staged key.
+  - Any auth failure gives 400 `{"error":"auth_failed"}`, which is retryable. Nothing about the code is examined or revealed before auth passes.
+- **Replay (C1).**
+  - A bound device whose binding stores HMAC(server secret, normalised code) equal to the presented code gets the same 200. The replay is read-only.
+  - The replay doesn't depend on the `pairing_codes` row, so it still works after the code row is swept or the code text is reissued to another owner.
+  - A bound device presenting any other code gets 400 `{"error":"code_invalid"}`.
+- **Staged device.** The code is unknown, expired, consumed by another device, or its owner is unverified: 400 `{"error":"code_invalid"}`. The body is byte-identical in every case and the code is not burned. The unverified-owner check runs after auth and inside the burn's condition.
+- **Burn and bind.** Otherwise the burn and bind run as one atomic conditional step, which is the only serialised part. If the same device loses the burn race, it re-reads and gets the same 200.
+- **Retryable responses.** 429 and 503 keep their bodies and stay retryable.
+- **Invariant.**
+  - A non-429 4xx other than 400 `auth_failed` means the claim is not committed. It can never commit for that (deviceId, code), and no in-flight request for it can still commit.
+  - Exception: an owner verifying their account between attempts can turn a later attempt into a commit. That is safe for the device, which retries on its own.
+- **Token, bound device without a tunnel (C3).**
+  - A provisioning attempt happens only when the device's rate limit allows it. This needs a fenced lease, a conditional `UPDATE … WHERE tunnel_id IS NULL`, and a fleet budget.
+  - The response is 503 `{"error":"Tunnel not provisioned","bound":true}` plus `Retry-After: <seconds>`. `bound` is a top-level JSON boolean and appears in no other response.
+- **C4.** Any D1 error in claim or token, including consumeChallenge after signature verification and the claim batch, throws. The middleware answers 503 `{"error":"Service temporarily unavailable"}` with `Retry-After: 5` and no `bound`. It never answers 400 or 401.
+
+**Wrapper behaviour (changes from §12)**
+- **One claim record** (`claim`), replaced atomically:
+  - format: `v2 <pending|expired> <origin> <deviceId> <code> <boot> <uptime-dl> <wall-dl> <ambiguous> <inflight>`;
+  - the code→deviceId mapping is never lost between pending and expired;
+  - fields are bounded decimals (`0|[1-9][0-9]{0,11}`, flags 0/1); anything else is discarded as unreadable.
+- **Ambiguity.**
+  - `inflight=1` is fsynced before each `/claim` dispatch. If a record still has `inflight=1` on load, that becomes `ambiguous=1`.
+  - A 429, or a challenge or signing failure before send, is a known non-commit and leaves ambiguity unchanged.
+  - Ambiguity carries through restart, expiry and same-code re-entry.
+- **Terminal rule.**
+  - 400 with a top-level `error` of `code_invalid` is always terminal.
+  - 400 `auth_failed` always retries.
+  - Any other non-429 4xx is terminal only while `ambiguous=0`.
+- **Reboot rebase.** The original wall deadline is kept; only the boot id and the uptime deadline change. A clock an hour behind, then synced, then another reboot ends at the original deadline.
+- **pending_begin** checks every step (register, device-id publish, record write). On any failure it keeps the code, sends no `/claim`, reports `local storage error -- retrying` and retries.
+- **Durable writes.**
+  - Every state write goes temp file → fsync → `mv -fT` → fsync of the directory, and fsync failures propagate (there is no bare `sync` fallback).
+  - device-id is durable before the claim is marked complete.
+  - If has-fetched can't be made durable, the wrapper exits 1 without starting the tunnel.
+- **Strict JSON.**
+  - One POSIX-awk decoder (`json_parse`; no node, because `MemoryDenyWriteExecute`) rejects:
+    - malformed input, trailing commas, mismatched containers, trailing data and control bytes;
+    - invalid UTF-8 and lone surrogates;
+    - depth over 32;
+    - duplicate keys at any depth, counted after decoding escapes (so `"\u0065rror"` duplicates `"error"`).
+  - It returns typed top-level values, and every extractor uses it, including the 200 paths. A body it rejects never counts as `code_invalid`.
+- **Retry-After.** It is honoured on the `bound:true` 503 only, capped at 600 s.
+- **Origin binding.**
+  - `api-origin` records the API base the identity and claim belong to. If the base changes, the wrapper logs "API base changed" and clears identity and claim, starting fresh and unpaired.
+  - A missing origin file on an existing identity adopts the current base (upgrade).
+- **N-6 (HOLD, Jon).** has-fetched is still armed only by a token 200. The ready patch: in `claim_succeeded`, after `durable_touch "$CLAIMED_FLAG"`, add `durable_touch "$FETCHED_FLAG" || return 1`. The minimum alternative is to arm it in `acquire_token`'s retry arm when `TOKEN_BOUND=1`. Either way, `case_bound_wait_then_resolves` would need updating and a case added for bound 503 → revoke → confirm → idle.
