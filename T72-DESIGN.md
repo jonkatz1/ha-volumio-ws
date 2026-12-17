@@ -710,3 +710,13 @@ Base `6f926b8`. The orchestrator defined the contract change below; it is final 
   - `r9_store_unknown_logged_once`: 1.
 - **Against `6f926b8`'s stub.** `r9_stub_store_echo` fails 2 of 3 checks.
 - **One flake.** In a targeted run, `r5_final_record_no_network` failed once at "setup pair" (the pairing wait timed out under load). It passed on an immediate re-run and in the full run.
+
+**Round 10 (test and doc only; CombReview4, CombSecCodex4, CombSecGLM4; the wrapper and `plugin/*.js` are unchanged from `83aae1b`)**
+- **Stub body admission now matches production** (`claim.js`, `token.js`, `lib/device-auth.js` `storeEchoMismatch`).
+  - The store echo is checked only on a non-null, non-array object (an own `store` member).
+  - A JSON value that is not an object (number, string, boolean, null, array; an array containing `store` included) gets production's shape error: claim 400 `{"error":"auth_failed"}`, token 400 `{"error":"deviceId is required"}`. Before this it was a `TypeError` that could take the stub down.
+  - Invalid or empty JSON on claim and token gets 400 `{"error":"Invalid JSON"}`.
+  - A malformed configured origin still answers the 503 first.
+  - Case: `r10_stub_non_object_bodies`.
+- **Known residual: wrapper rollback to round 8.** A round-8 wrapper reads only v2 claim records and discards a v3 record as unreadable. A rollback therefore loses any in-flight or unfinalised claim (pending, expired-awaiting-re-entry or `final`), and that device must be re-paired with a new code. Finalised identities (device-id, claimed, has-fetched, store file) are unaffected.
+- **Known residual (Info): a malformed v3 store discards the whole record.** `claim_load` treats a v3 record whose store field is neither `-` nor `^[A-Za-z0-9_-]{16,128}$` as unreadable and discards it, even when it is `final` or ambiguous. A claim that may have committed is then orphaned and the device needs a new code. This is reachable only through corruption or manual editing, since the wrapper writes only validated stores. Not changed in round 10 (the wrapper is frozen for `.26`); the optional fix is to load a malformed store as `-` (unknown, adopted on the first token 200) and keep the rest of the record.
