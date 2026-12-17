@@ -631,11 +631,30 @@ identity_present() {
 # is sent to the new origin. Upgrade (no api-origin yet, identity
 # present): the identity is kept only if the pre-T72 state-dir api-base
 # names the current base; otherwise (absent, symlink, different) the
-# device starts unpaired. The legacy file is removed once decided.
+# device starts unpaired. The decision is published (api-origin,
+# durable) BEFORE the legacy file is removed, and a later start finishes
+# a removal a stop interrupted -- so no stop in between can leave an
+# identity without either record (which would read as untrusted).
 check_origin() {
-  local prev="" legacy=""
+  local prev=""
   if [ -f "$ORIGIN_FILE" ]; then read -r prev < "$ORIGIN_FILE" || prev=""; fi
-  if [ "$prev" = "$API_BASE" ]; then return 0; fi
+  if [ "$prev" != "$API_BASE" ]; then
+    origin_decide "$prev"
+    if ! write_file_durable "$ORIGIN_FILE" "$API_BASE"; then
+      log "ERROR: could not persist the API origin"
+      exit 1
+    fi
+  fi
+  if [ -e "$LEGACY_API_BASE_FILE" ] || [ -L "$LEGACY_API_BASE_FILE" ]; then
+    durable_rm "$LEGACY_API_BASE_FILE" 2>/dev/null ||
+      log "WARNING: could not remove the legacy api-base record (retried at next start)"
+  fi
+}
+
+# check_origin, no published origin for API_BASE yet: decide whether the
+# local identity, claim record and queued code may stay.
+origin_decide() {
+  local prev="$1" legacy=""
   if [ -n "$prev" ]; then
     log "API base changed ($prev -> $API_BASE): local identity, pending claim and queued code belong to the old origin -- starting unpaired"
     origin_reset
@@ -649,13 +668,6 @@ check_origin() {
       log "No recorded API origin and no matching legacy record for the existing identity -- starting unpaired"
       origin_reset
     fi
-  fi
-  if [ -e "$LEGACY_API_BASE_FILE" ] || [ -L "$LEGACY_API_BASE_FILE" ]; then
-    rm -f -- "$LEGACY_API_BASE_FILE" 2>/dev/null || true
-  fi
-  if ! write_file_durable "$ORIGIN_FILE" "$API_BASE"; then
-    log "ERROR: could not persist the API origin"
-    exit 1
   fi
 }
 

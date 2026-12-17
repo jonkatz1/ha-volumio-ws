@@ -1517,6 +1517,35 @@ case_r5_stub_batch_fault() {
   check "retry commits" test "${out%% *}" = 200
 }
 
+# -- Round 7: legacy origin migration order (CombReview1 #6) -----------------
+case_r7_legacy_migration_interrupted() {
+  # Upgrade with a matching legacy record: a stop before api-origin is
+  # published, or between publishing it and removing the legacy record,
+  # never clears the healthy identity; the next start finishes.
+  pair_running || { bad "setup pair"; return; }
+  local p
+  for p in origin legacy; do
+    stop_wrapper
+    rm -f "$T/state/api-origin" "$T/crashed"; echo "$BASE" > "$T/state/api-base"
+    : > "$T/wrapper.log"
+    if [ "$p" = origin ]; then
+      WRAPPER_EXTRA='eval "origw_$(declare -f write_file_durable)"; write_file_durable() { if [ "$1" = "$ORIGIN_FILE" ] && [ ! -e "$T/crashed" ]; then touch "$T/crashed"; kill -KILL $BASHPID; fi; origw_write_file_durable "$@"; }'
+    else
+      WRAPPER_EXTRA='eval "origr_$(declare -f durable_rm)"; durable_rm() { if [ "$1" = "$LEGACY_API_BASE_FILE" ] && [ ! -e "$T/crashed" ]; then touch "$T/crashed"; kill -KILL $BASHPID; fi; origr_durable_rm "$@"; }'
+    fi
+    start_wrapper
+    if wait_for 20 eval '[ -e "$T/crashed" ] && wrapper_exited'; then
+      ok "$p: killed mid-migration"; exit_code > /dev/null
+    else
+      bad "$p: killed mid-migration"; stop_wrapper
+    fi
+    check "$p: identity intact after the kill" identity_intact
+    start_wrapper
+    check "$p: restart keeps the identity and runs" wait_for 30 eval 'state_is running && identity_intact && ! log_has "starting unpaired"'
+    check "$p: origin published, legacy record gone" eval '[ "$(cat "$T/state/api-origin")" = "$BASE" ] && [ ! -e "$T/state/api-base" ]'
+  done
+}
+
 # -- Round 2: clock, argv, epoch, TERM ----------------------------------------
 case_backward_clock_step_ignored() {
   # Bash SECONDS follows wall-clock steps on Bookworm. Step it back an
@@ -2046,6 +2075,7 @@ ALL_CASES=(
   r6_v1_relay_preview_to_prod
   r6_tombstone_reentered_expired_code
   r6_unverified_owner_terminal
+  r7_legacy_migration_interrupted
   backward_clock_step_ignored
   argv_has_no_secrets
   confirm_200_without_epoch_keeps_baseline
