@@ -371,7 +371,7 @@ Token-probe reconciliation was removed. A probe's 401 only describes the moment 
   - delete every character outside ASCII `[A-Za-z0-9]`, then uppercase ASCII `a-z`;
   - the result is valid iff it has 1-32 characters; an invalid result gets 400 `code_invalid` (after auth).
   - The plugin's `/api/pair` and the wrapper apply the same `N` before sending, so the server sees normalised text (`N` is idempotent). This replaces `claim.js`'s trim + uppercase.
-- **Issuance (CHOSEN DIRECTION, pending Jon).** The server never reissues a code text: every issued code is tombstoned (its row, or a hash of `N(code)`, is kept after use or expiry and checked when issuing). So (deviceId, code) identifies exactly one issuance, and finality below is scoped to that issuance.
+- **Issuance (RULED, decision 9, 2026-12-17; §14).** The server never reissues a code text: every issued code is tombstoned (its row, or a hash of `N(code)`, is kept after use or expiry and checked when issuing). So (deviceId, code) identifies exactly one issuance, and finality below is scoped to that issuance.
   - *Alternative, if code texts must be reusable:* give each issuance an immutable random id, store it on the binding next to the MAC, return it in every claim response (200 and `code_invalid`), and have the wrapper replay a re-entered code only with the issuance id it already holds. The cost: a device whose first response was lost holds no issuance id, so it cannot recover by re-entering the code and must rely on retries within the deadline. Tombstoning keeps recovery by re-entry and needs no wire change.
 - **Response bodies.** Claim 200: `{"deviceId":"<uuid>","name":"<name>","hostname":"<uuid>.<zone>"|null}`. `hostname` is null while no tunnel exists. Token 200: unchanged (`tunnelToken`, `name`, `connEpoch`).
 - **429** is emitted only before the handler runs (the middleware limiter), never after code-dependent work or a commit. 429 and 503 keep their bodies and stay retryable.
@@ -439,7 +439,7 @@ Token-probe reconciliation was removed. A probe's 401 only describes the moment 
   - `api-origin` records the API base the identity, claim and queued code belong to.
   - If the base changes, the wrapper logs "API base changed" and clears identity and claim. It also deletes `/var/lib/litgui-pair/code`, durably, before the new origin is published; a code queued for the old base is never sent.
   - Upgrade (identity present, no `api-origin`): the identity is kept only if the pre-T72 state-dir `api-base` names the current base. Absent, a symlink, or different means the device starts unpaired, with a log line. The wrapper removes the legacy file afterwards; root (`install.sh`) no longer touches it.
-- **N-6 (HOLD, Jon).** has-fetched is still armed only by a token 200. The ready patch: in `claim_succeeded`, after the claimed marker is written, add `durable_touch "$FETCHED_FLAG" || return 1`. The minimum alternative is to arm it in `acquire_token`'s retry arm when `TOKEN_BOUND=1`. Either way, `case_bound_wait_then_resolves` would need updating and a case added for bound 503 → revoke → confirm → idle.
+- **N-6 (RULED, decision 5; built in round 6, §14 — this bullet is historical).** has-fetched is still armed only by a token 200. The ready patch: in `claim_succeeded`, after the claimed marker is written, add `durable_touch "$FETCHED_FLAG" || return 1`. The minimum alternative is to arm it in `acquire_token`'s retry arm when `TOKEN_BOUND=1`. Either way, `case_bound_wait_then_resolves` would need updating and a case added for bound 503 → revoke → confirm → idle.
 
 **Wrapper behaviour (round 5)**
 - **Claim 200.** Accepted only as the strict contracted object: `deviceId` equal to the pending id, `name` a string, `hostname` a string or null (other keys ignored). Any other 200 counts as an unknown outcome: the record is kept and the claim retried until the deadline, then a pairable error.
@@ -459,7 +459,7 @@ Token-probe reconciliation was removed. A probe's 401 only describes the moment 
   - Record removals are fsynced.
 - **Code drop.** The drop file is normalised with `N` as a whole (a file over 256 bytes is invalid, never truncated).
 
-**Proposal (HOLD, Jon): signed transcript instead of per-environment keys.** The device would sign `"litgui-device-auth-v1" 0x00 origin 0x00 purpose 0x00 deviceId 0x00 challenge-bytes`:
+**Proposal (RULED, decision 10; built in round 6 — the final wire format is §14): signed transcript instead of per-environment keys.** The device would sign `"litgui-device-auth-v1" 0x00 origin 0x00 purpose 0x00 deviceId 0x00 challenge-bytes`:
 - `origin` is the exact API base the wrapper uses;
 - `purpose` is `claim` or `token`.
 
@@ -473,3 +473,69 @@ Token-probe reconciliation was removed. A probe's 401 only describes the moment 
 A relay is blocked as soon as the wrapper is upgraded, even while the server still accepts v0. The device then signs only transcripts that name its own origin, so production rejects a signature collected by preview: the origin in the message is wrong for v1, and the signed bytes differ for v0.
 
 *T60 lock impact:* none on identity. The same install-time key and mint-only registration stay; only the signed message changes. Per-environment keys would instead need one key per origin, which changes T60's "same install-time key".
+
+## 14. Round 6: N-6, signed transcript v1, tombstones (2026-12-17; Jon decisions 5, 8-11)
+Decisions 5, 9 and 10 are built; 8 and 11 were already built and have tests. Where §13's server text differs, this section replaces it.
+
+**Wire format v1 (FINAL; T69 must match byte for byte; sent to the orchestrator 2026-12-17)**
+- **Scope.** Applies to `POST /api/devices/claim` and `POST /api/devices/token`. `/challenge` and `/register` are unchanged.
+- **Request.** The body gains one top-level JSON string member, `"sig":"v1"`. Member order is not significant:
+  - claim: `{"code","deviceId","challenge","signature","sig":"v1"}`;
+  - token: `{"deviceId","challenge","signature","sig":"v1"}`.
+- **Signed message.** `M = "litgui-device-auth-v1" || 0x00 || origin || 0x00 || purpose || 0x00 || deviceId || 0x00 || challenge-bytes`. There are no length prefixes and nothing follows the challenge bytes. The fields:
+  - `origin`: the server's configured per-environment value. It must equal the device's api-base (`/etc/litgui-tunnel/api-base` = `api-origin`) byte for byte: `https://` + host [+ `:` port], with no trailing slash and no path (install.sh accepts only `^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?$`). Neither side normalises case or anything else. Prod is `https://litgui.com`; preview is exactly the URL in .26's plugin-dir `api-base`. The server never derives it from the request's Host.
+  - `purpose`: ASCII `claim` in the claim handler, `token` in the token handler. It is fixed by the endpoint and never read from the body.
+  - `deviceId`: the request body's `deviceId` string, byte for byte (the 36-character lowercase UUID as minted).
+  - `challenge-bytes`: the raw bytes the issued challenge encodes (base64url-decode of the exact `challenge` string; 32 bytes for T69's challenges), not the base64url text.
+- **Signature.** Ed25519 (pure, RFC 8032) over `M` with the bound key, or the staged key for an unbound claim. Encoded base64url without padding (64 bytes, 86 characters). It uses the same install-time key; T60 identity is unchanged.
+- **Version selection (server).**
+  - `sig` absent: v0, a signature over `challenge-bytes` alone, accepted only while the server accepts v0.
+  - `sig === "v1"`: v1, over `M`.
+  - Any other value (including `"v0"`, null or a number): auth failure.
+  - A v1 failure is an ordinary auth failure: claim 400 `{"error":"auth_failed"}`, token the uniform 401. Challenge TTL, single use, per-deviceId binding and the auth-first order are unchanged.
+- **Rollout order.** An origin's server must verify v1 BEFORE any round-6 wrapper talks to it, and the wrapper never falls back to v0. Against a v0-only server:
+  - a v1 claim fails (today's uniform 400, terminal on a first attempt);
+  - a paired v1 device gets token 401s, which N-6 turns into a confirmed revoke that clears its identity.
+
+  For .26, the preview origin runs T69 round 3 before the round-6 wrapper is copied. At T59, the server ships with or before the wrapper release.
+- **Why it blocks the preview→prod relay.** A v1 proof names the origin it was made for. Prod rejects a proof collected by preview as v1 (wrong origin) and as v0 (the signed bytes are the transcript, not the bare challenge), even while prod still accepts v0.
+
+**Wrapper (built)**
+- **N-6.**
+  - `claim_succeeded` writes device-id, then the claimed marker (holding the id), then `has-fetched`, each durably, and only then retires the claim record (`durable_touch "$FETCHED_FLAG" || return 1`; a failure enters the local-only `final` finalisation).
+  - `acquire_token` also arms has-fetched on a `bound:true` 503. This covers a claimed marker without has-fetched, e.g. a claim 200 recovered by the token path or a pre-round-6 install; if that write can't be made durable, the wrapper exits 1. A non-bound 503 never arms it.
+  - So a token 401 after any claim success goes through the two-401 confirmation and back to idle. A 401 while has-fetched is unarmed (no claim success known: a claimed marker from a pre-T72 install) stays `unauth`: slow retry, never clears identity. A pending claim never probes token.
+- **v1 signing.**
+  - `get_signed_challenge <purpose>` fetches the challenge; `sign_transcript <purpose>` builds `M` into a file in a private (0700) temp dir under the runtime dir: `printf 'litgui-device-auth-v1\000%s\000%s\000%s\000'` (a builtin, args never in argv) followed by `basenc -d` of the challenge. NUL bytes never pass through a shell variable.
+  - The file is signed with `openssl pkeyutl -sign -rawin`. Any failure (unknown purpose, decode, sign, length ≠ 64) returns 1 with an empty signature, and nothing is sent (claim: a known non-commit, retried). Leftover `.sig.*` dirs are removed at start.
+  - Claim and token bodies carry `"sig":"v1"`.
+
+**Stub (tests/plugin/stub-api.mjs)**
+- **v1 verification.** The origin is configurable (`/__ctl/auth {origin, v0}`; default `http://127.0.0.1:<port>`); v0 is refused by default and accepted with `STUB_ACCEPT_V0=1` or `{"v0":true}`. Any other `sig` value is refused.
+- **Tombstones (decision 9).** Every issued text is tombstoned: `/__ctl/code` for a text issued before returns 409 `{"error":"tombstoned"}` and changes nothing. The tombstone outlives the sweep.
+- **Unverified owner (decision 8).** It was already modelled (`code_invalid`, no burn); a wrapper end-to-end case is added.
+- **Parity with T69 round 3 (`feat/T69-sessions-ev` @ `82beef3`).** T69 diffed this stub against the real server: 47/47 identical for v1 and v0. The one difference was the bound:true 503's default `Retry-After`: the server says 60 (one provisioning attempt per device per 60 s), the stub said 5. The stub now says 60. The wrapper honours any value up to its 600 s cap.
+
+**Tests added or changed (wrapper harness)**
+- **N-6.**
+  - `case_bound_wait_then_resolves`: has-fetched is armed at the claim 200, before any token 200.
+  - `case_r4_failed_fsync_has_fetched`: a has-fetched fsync failure at the claim 200 finishes locally; at a token 200 it exits 1.
+  - New: `r6_n6_claim_200_token_401_confirm_idle`, `r6_n6_bound_503_revoke_confirm_idle`, `r6_n6_401_before_claim_success_never_clears`.
+- **v1.**
+  - `r6_v1_transcript_bytes`: the wrapper's signature checked against an independently built node transcript, with NULs inside the challenge.
+  - `r6_v1_wrapper_pairs`: against a v1-only stub.
+  - `r6_v1_rejections`: wrong origin (trailing slash, other host, case), wrong purpose both ways, wrong deviceId, `sig` v2 / explicit "v0" / v0 proof while v0 is refused, then v1 accepted and v0 accepted when configured.
+  - `r6_v1_relay_preview_to_prod`: a hostile preview origin relays a prod challenge; the proof is rejected by prod as v1 and as v0 for claim and token, with prod-origin controls.
+- **Decisions 9 and 8.**
+  - `r6_tombstone_reentered_expired_code`: re-entering an old code after its issuance expired → `code_invalid`, the deviceId is dropped, and the next code re-registers.
+  - `r6_unverified_owner_terminal`.
+  - The round-4/5 stub cases no longer reissue a text; they assert the 409.
+
+**Results (local, Git Bash on Windows; real fsync, mawk and curl 7.64 unverified)**
+- Wrapper harness: 510/510 (round 5: 446).
+- Install: 41/41.
+- P-1: 48/48 (`LITGUI_PLUGIN_DEPS` = a scratch dir with express@4 + kew).
+- Against `07b051a` (`WRAPPER_UNDER_TEST`, `STUB_ACCEPT_V0=1` so the v0 wrapper can talk to the stub), the new cases fail 10 of 24 checks:
+  - `r6_n6_claim_200_token_401_confirm_idle`: 6, because round 5 loops on "401 pre-first-fetch";
+  - `r6_v1_transcript_bytes`: 3;
+  - `r6_v1_wrapper_pairs`: 1, because no `sig`.
