@@ -328,3 +328,37 @@ Build deltas against §1–§8:
 - **Root install.** `api-base` moved to root-owned `/etc/litgui-tunnel/`, with a one-time migration from the legacy file. On reinstall, root never chowns, chmods or writes through the service-writable state dir: a new key is generated in root-private staging and renamed in, symlinks are refused where directories are expected, and files are recreated by rename.
 - **Express.** One authority parser serves both the Host guard and the CORS check, and the declared Content-Type header is checked directly.
 - **One-liner.** The script ends with `{ main "$@"; }`, whose closing brace is the last byte.
+
+## 12. Round 3: idempotent claim (2026-12-16; T72Review2, T72SecCodex2, T72SecGLM2)
+Token-probe reconciliation was removed. A probe's 401 only describes the moment of the lookup, so it can arrive before an in-flight claim commits. The wrapper now retries the claim itself, for the same deviceId and code, until the server gives a terminal answer. The server contract is pending Jon's approval and is built by T69; the wrapper is built against a stub that implements it.
+
+**Server contract, as the stub implements it**
+- **C1, idempotent claim** (`POST /api/devices/claim`, request body unchanged).
+  - Answers 200 `{"deviceId":"<uuid>","name":"<device name>","hostname":"<uuid>.<zone>"|null}` when the code is consumed *and* was consumed by this deviceId (the device row stores the claiming code's hash). The signature must verify against the bound `devices.public_key` over a fresh challenge consumed for that deviceId.
+  - The body is the same as the original 200; `hostname` is the current tunnel hostname, or null if no tunnel exists yet.
+  - This check runs before the expiry check and doesn't depend on the `pairing_codes` row, so it survives the code's TTL and the pairing-code sweep.
+  - If this device loses the conditional burn to a concurrent request *from the same device*, the server re-reads the row and answers the same 200.
+- **C2, terminal vs retryable 400s.**
+  - 400 `{"error":"code_invalid"}` only when the code is unknown, expired and unused, or consumed by a different device. This includes losing the burn race to another device. Open: what an unverified owner should get (recommendation: `code_invalid`).
+  - 400 `{"error":"auth_failed"}` when there's no staged or bound key for the deviceId, the signature is bad, or the challenge is unknown, expired or consumed. It is checked before code validity, so code validity is only revealed to a caller holding a registered key.
+  - 429 and 503 keep their current bodies and stay retryable.
+- **C3, re-provisioning.** A token fetch for a bound device whose tunnel is NULL, after the signature and challenge pass, re-attempts provisioning (rate-limited per device). Until the tunnel is ready it answers 503 `{"error":"Tunnel not provisioned","bound":true}`. `bound` is a top-level JSON boolean and must appear in no other response.
+- **C4.** A consumeChallenge DB error throws, which the middleware maps to 503 `{"error":"Service temporarily unavailable"}` without `bound`; never 401.
+
+**Wrapper behaviour**
+- **Claim reconciliation.**
+  - A new code registers once and gets a pending record (`claim-pending`) holding the deviceId, code, deadline (code arrival + 15 min) and an "outcome unknown" flag.
+  - Claims are retried with a fresh challenge and capped backoff. On 200 the device is paired.
+  - The claim is terminal only on 400 `code_invalid`, or on any 4xx other than 429 while no attempt's outcome has ever been unknown; that request didn't commit and no earlier one can have.
+  - 429, 5xx and network errors retry. A 5xx or network error marks the outcome unknown; after that, other 400s also retry (today's server answers a replay of a committed claim with its uniform 400).
+- **Persistent deadline.**
+  - The record stores the boot id, an uptime deadline and a wall-clock deadline. On the same boot, the uptime deadline stands, so a restart never extends it.
+  - After a reboot, the remaining time comes from the wall clock, clamped to 0…15 min (no RTC), and the record is rebased onto the new boot.
+  - Backoff sleeps and each call's curl `--max-time` are capped to the remaining time.
+  - At the deadline the device publishes `error "pairing not confirmed -- enter the code again or a new one"` and remembers the id and code. Re-entering the same code reuses that deviceId, so a claim that did commit resolves through C1.
+- **Startup.** The service first publishes the non-pairable `starting` status (status.json survives restarts), then resumes any pending claim before anything pairable is shown.
+- **has-fetched.** A token 200 sets `has-fetched` durably (file and directory fsynced) before any further request. A `bound` 503 never sets it. The waiting-tunnel state polls with backoff, never times out and never clears identity.
+- **Top-level parsing.** `bound` and `error` are read by a top-level JSON parser (`json_top`). A nested, duplicated or quoted key never counts.
+- **Install.** The api-base migration is gone: the value is the plugin-dir override if present, otherwise the prod default. Root never reads the legacy file, and its removal is best effort (a planted directory doesn't abort the install).
+- **Smaller fixes.** Stale `.cf-download.*` files are removed before a download. `index.js` removes its temp file on any write, chmod, close or rename failure. The confirm_revoke log for a non-`bound` 503 now says "not authenticated -- inconclusive".
+- **cloudflared re-verify.** The re-verify before launch narrows the swap window but doesn't close it. Closing it needs a root-published immutable copy; the `ExecStartPre=+` publisher remains a proposal.
