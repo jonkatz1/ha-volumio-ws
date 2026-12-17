@@ -29,6 +29,7 @@ var libQ = require('kew');
 var express = require('express');
 var path = require('path');
 var fs = require('fs');
+var net = require('net');
 var os = require('os');
 
 var DEFAULT_PORT = 7777;
@@ -38,6 +39,32 @@ var PAIR_CODE_FILE = path.join(PAIR_DIR, 'code');
 var STATUS_FILE = '/run/litgui-tunnel/status.json';
 
 module.exports = ControllerLitGUI;
+
+// T72 P-1: exact-match Host allowlist for every /api route. A DNS
+// rebinding page reaches this server under the ATTACKER's hostname, so
+// the Host header is the signal: only IP literals, localhost, this
+// machine's hostname and hostname + ".local" pass. No suffix matching
+// and no trailing-dot normalisation. Accepted cost (ruled): router DNS
+// names such as volumio.lan get 403. os.hostname() is read per request
+// so a rename in Volumio's settings applies without a plugin restart.
+function hostAllowed(hostHeader) {
+  var host = String(hostHeader || '').trim().toLowerCase();
+  if (!host) return false;
+  if (host.charAt(0) === '[') {
+    var end = host.indexOf(']');
+    if (end < 0) return false;
+    var rest = host.slice(end + 1);
+    if (rest && !/^:\d+$/.test(rest)) return false;
+    return net.isIPv6(host.slice(1, end));
+  }
+  var m = /^([^:]+)(?::\d+)?$/.exec(host);
+  if (!m) return false;
+  var name = m[1];
+  if (net.isIPv4(name)) return true;
+  var self = String(os.hostname() || '').toLowerCase();
+  return name === 'localhost' ||
+    (self !== '' && (name === self || name === self + '.local'));
+}
 
 function ControllerLitGUI(context) {
   this.context = context;
@@ -132,6 +159,14 @@ ControllerLitGUI.prototype._startExpress = function () {
   // Serve static assets (index.html, litgui-panel.js, favicon.svg).
   app.use(express.static(uiDir));
 
+  // T72 P-1: Host allowlist on ALL /api routes (pair, cloud, unpair),
+  // mounted ahead of body parsing and CORS so a rebinding request is
+  // refused before either runs.
+  app.use('/api', function (req, res, next) {
+    if (hostAllowed(req.headers.host)) return next();
+    res.status(403).json({ error: 'forbidden host' });
+  });
+
   // Parse JSON request bodies for the cloud API routes below. Mounted
   // before the routes (which read req.body) and before the SPA fallback.
   app.use(express.json());
@@ -145,7 +180,8 @@ ControllerLitGUI.prototype._startExpress = function () {
   // addressed to (same machine, any port) — and never '*'. Disallowed
   // or unparseable origins fall through with no CORS headers: the
   // browser blocks the response; same-origin and non-browser callers
-  // (no Origin header) are unaffected, which is why this never 403s.
+  // (no Origin header) are unaffected. Host-based refusal (403) is the
+  // P-1 allowlist above, not this middleware.
   app.use('/api', function (req, res, next) {
     var origin = req.headers.origin;
     if (!origin) return next();
@@ -181,6 +217,11 @@ ControllerLitGUI.prototype._startExpress = function () {
   // or unreadable, i.e. the service isn't running to consume a code) —
   // is a 409.
   app.post('/api/pair', function (req, res) {
+    // T72 P-1: JSON only. A cross-site form or text/plain "simple"
+    // request can't send application/json without a CORS preflight.
+    if (!req.is('application/json')) {
+      return res.status(415).json({ error: 'content-type must be application/json' });
+    }
     var raw = req.body && req.body.code;
     if (typeof raw !== 'string') {
       return res.status(400).json({ error: 'invalid code' });
