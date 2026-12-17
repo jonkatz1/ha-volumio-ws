@@ -10,6 +10,10 @@
 # Revoke semantics (ratified): 401 is the kill-switch ONLY after the
 # first successful token fetch (has-fetched flag). Pre-first-fetch
 # 401 = log + slow retry, never exit. 503 = backoff retry always.
+#
+# Structure (T72): every phase is a function and main() runs them.
+# main() only runs when this file is EXECUTED; sourcing it (the
+# tests/plugin harness) defines the functions without running anything.
 set -euo pipefail
 
 STATE_DIR="/var/lib/litgui-tunnel"
@@ -25,8 +29,12 @@ DEVICE_ID_FILE="$STATE_DIR/device-id"
 KEY_FILE="$STATE_DIR/device.key"
 CLAIMED_FLAG="$STATE_DIR/claimed"
 FETCHED_FLAG="$STATE_DIR/has-fetched"
+RECHECK_INTERVAL=900
+API_BASE=""
 DEVICE_ID=""
 DEVICE_NAME=""
+TUNNEL_TOKEN=""
+CF_PID=""
 
 log() { echo "[litgui-tunnel] $*"; }
 
@@ -83,38 +91,44 @@ get_signed_challenge() {
 }
 
 # -- 1. Ensure pinned cloudflared --------------------------------
-mkdir -p "$BIN_DIR"
-if [ -x "$CF_BIN" ] && verify "$CF_BIN"; then
-  :
-else
+ensure_cloudflared() {
+  mkdir -p "$BIN_DIR"
+  if [ -x "$CF_BIN" ] && verify "$CF_BIN"; then
+    return 0
+  fi
   if [ -e "$CF_BIN" ]; then
     log "cloudflared present but FAILS pin verification -- replacing"
     rm -f "$CF_BIN"
   fi
   log "Downloading cloudflared ${CF_VERSION}..."
-  TMP="$BIN_DIR/.cf-download.$$"
-  curl -fsSL "$CF_URL" -o "$TMP"
-  if ! verify "$TMP"; then
-    rm -f "$TMP"
+  local tmp="$BIN_DIR/.cf-download.$$"
+  curl -fsSL "$CF_URL" -o "$tmp"
+  if ! verify "$tmp"; then
+    rm -f "$tmp"
     log "ERROR: downloaded binary fails sha256 pin -- refusing to run"
     exit 1
   fi
-  chmod 0755 "$TMP"
-  mv -f "$TMP" "$CF_BIN"
+  chmod 0755 "$tmp"
+  mv -f "$tmp" "$CF_BIN"
   log "cloudflared ${CF_VERSION} installed (pin verified)"
-fi
+}
+
+load_api_base() {
+  [ -f "$API_BASE_FILE" ] || { log "ERROR: api-base missing -- reinstall plugin"; exit 1; }
+  API_BASE="$(head -n1 "$API_BASE_FILE" | tr -d '[:space:]')"
+}
 
 # -- 2. Register device identity (idempotent) --------------------
-[ -f "$API_BASE_FILE" ] || { log "ERROR: api-base missing -- reinstall plugin"; exit 1; }
-API_BASE="$(head -n1 "$API_BASE_FILE" | tr -d '[:space:]')"
-
-if [ -s "$DEVICE_ID_FILE" ]; then
-  DEVICE_ID="$(head -n1 "$DEVICE_ID_FILE" | tr -d '[:space:]')"
-  log "Device identity: $DEVICE_ID"
-else
+ensure_identity() {
+  if [ -s "$DEVICE_ID_FILE" ]; then
+    DEVICE_ID="$(head -n1 "$DEVICE_ID_FILE" | tr -d '[:space:]')"
+    log "Device identity: $DEVICE_ID"
+    return 0
+  fi
   log "Registering device with $API_BASE ..."
-  PUB_B64URL="$(openssl pkey -in "$KEY_FILE" -pubout -outform DER | tail -c 32 | basenc --base64url | tr -d '=')"
-  api_post /api/devices/register "{\"publicKey\":\"$PUB_B64URL\"}"
+  local pub
+  pub="$(openssl pkey -in "$KEY_FILE" -pubout -outform DER | tail -c 32 | basenc --base64url | tr -d '=')"
+  api_post /api/devices/register "{\"publicKey\":\"$pub\"}"
   if [ "$HTTP_CODE" != "200" ]; then
     log "ERROR: register failed (HTTP $HTTP_CODE): $HTTP_BODY"
     exit 1
@@ -127,7 +141,7 @@ else
   printf '%s\n' "$DEVICE_ID" > "$DEVICE_ID_FILE"
   chmod 0644 "$DEVICE_ID_FILE"
   log "Device registered: $DEVICE_ID"
-fi
+}
 
 # -- 3. Claim gate (pre-pair idle; no token polling) --------------
 # Unclaimed devices get uniform 401 from token (anti-enumeration, by
@@ -135,18 +149,19 @@ fi
 # volumio drops (local stat only, zero network). Claim failures back
 # off (doubling, 60s cap) so a code-spamming volumio can't make this
 # wrapper hammer the API.
-if [ ! -f "$CLAIMED_FLAG" ]; then
+claim_gate() {
+  [ -f "$CLAIMED_FLAG" ] && return 0
   log "Not claimed -- waiting for pairing code at $PAIR_DIR/code"
   status_write idle "waiting for pairing code"
-  CLAIM_BACKOFF=5
+  local backoff=5 code
   while [ ! -f "$CLAIMED_FLAG" ]; do
     if [ -f "$PAIR_DIR/code" ]; then
-      CODE="$(head -c 32 "$PAIR_DIR/code" | tr -cd 'A-Za-z0-9' | tr 'a-z' 'A-Z')"
+      code="$(head -c 32 "$PAIR_DIR/code" | tr -cd 'A-Za-z0-9' | tr 'a-z' 'A-Z')"
       rm -f "$PAIR_DIR/code"
       status_write claiming "code received"
-      if [ -n "$CODE" ] && get_signed_challenge; then
+      if [ -n "$code" ] && get_signed_challenge; then
         api_post /api/devices/claim \
-          "{\"code\":\"$CODE\",\"deviceId\":\"$DEVICE_ID\",\"challenge\":\"$CHALLENGE\",\"signature\":\"$SIGNATURE\"}"
+          "{\"code\":\"$code\",\"deviceId\":\"$DEVICE_ID\",\"challenge\":\"$CHALLENGE\",\"signature\":\"$SIGNATURE\"}"
         if [ "$HTTP_CODE" = "200" ]; then
           touch "$CLAIMED_FLAG"
           log "Claim succeeded -- device paired"
@@ -158,13 +173,13 @@ if [ ! -f "$CLAIMED_FLAG" ]; then
         log "Claim prep failed (bad code or challenge unavailable)"
         status_write error "claim prep failed"
       fi
-      sleep "$CLAIM_BACKOFF"
-      CLAIM_BACKOFF=$(( CLAIM_BACKOFF * 2 )); [ "$CLAIM_BACKOFF" -gt 60 ] && CLAIM_BACKOFF=60
+      sleep "$backoff"
+      backoff=$(( backoff * 2 )); if [ "$backoff" -gt 60 ]; then backoff=60; fi
     else
       sleep 5
     fi
   done
-fi
+}
 
 # -- 4. Token fetch (challenge-response) --------------------------
 #   401 + has-fetched   -> kill-switch: exit 0 (no systemd restart)
@@ -172,49 +187,52 @@ fi
 #                          the claim gate; never exit on it)
 #   503                 -> authed, tunnel not provisioned: backoff
 #   other non-200       -> exit 1 (systemd restarts)
-status_write waiting-tunnel "claimed; fetching token"
-BACKOFF=5
-while :; do
-  if ! get_signed_challenge; then
-    log "challenge unavailable (HTTP $HTTP_CODE), retrying in ${BACKOFF}s"
-    sleep "$BACKOFF"
-    BACKOFF=$(( BACKOFF * 2 )); [ "$BACKOFF" -gt 60 ] && BACKOFF=60
-    continue
-  fi
-  api_post /api/devices/token \
-    "{\"deviceId\":\"$DEVICE_ID\",\"challenge\":\"$CHALLENGE\",\"signature\":\"$SIGNATURE\"}"
-  case "$HTTP_CODE" in
-    200)
-      TUNNEL_TOKEN="$(printf '%s' "$HTTP_BODY" | json_field tunnelToken)"
-      if [ -z "$TUNNEL_TOKEN" ]; then
-        log "ERROR: token response malformed: $HTTP_BODY"
+acquire_token() {
+  status_write waiting-tunnel "claimed; fetching token"
+  local backoff=5
+  while :; do
+    if ! get_signed_challenge; then
+      log "challenge unavailable (HTTP $HTTP_CODE), retrying in ${backoff}s"
+      sleep "$backoff"
+      backoff=$(( backoff * 2 )); if [ "$backoff" -gt 60 ]; then backoff=60; fi
+      continue
+    fi
+    api_post /api/devices/token \
+      "{\"deviceId\":\"$DEVICE_ID\",\"challenge\":\"$CHALLENGE\",\"signature\":\"$SIGNATURE\"}"
+    case "$HTTP_CODE" in
+      200)
+        TUNNEL_TOKEN="$(printf '%s' "$HTTP_BODY" | json_field tunnelToken)"
+        if [ -z "$TUNNEL_TOKEN" ]; then
+          log "ERROR: token response malformed: $HTTP_BODY"
+          exit 1
+        fi
+        touch "$FETCHED_FLAG"
+        DEVICE_NAME="$(printf '%s' "$HTTP_BODY" | json_field_text name)"
+        return 0
+        ;;
+      401)
+        if [ -f "$FETCHED_FLAG" ]; then
+          log "Device REVOKED by server (401) -- stopping. Re-pair to restore."
+          status_write revoked "server kill-switch"
+          exit 0
+        fi
+        log "401 before first fetch (unexpected under claim gate) -- slow retry"
+        status_write error "401 pre-first-fetch"
+        sleep 60
+        ;;
+      503)
+        log "Authenticated; tunnel not provisioned yet. Retrying in ${backoff}s"
+        status_write waiting-tunnel "tunnel not provisioned"
+        sleep "$backoff"
+        backoff=$(( backoff * 2 )); if [ "$backoff" -gt 60 ]; then backoff=60; fi
+        ;;
+      *)
+        log "ERROR: token fetch failed (HTTP $HTTP_CODE): $HTTP_BODY"
         exit 1
-      fi
-      touch "$FETCHED_FLAG"
-      break
-      ;;
-    401)
-      if [ -f "$FETCHED_FLAG" ]; then
-        log "Device REVOKED by server (401) -- stopping. Re-pair to restore."
-        status_write revoked "server kill-switch"
-        exit 0
-      fi
-      log "401 before first fetch (unexpected under claim gate) -- slow retry"
-      status_write error "401 pre-first-fetch"
-      sleep 60
-      ;;
-    503)
-      log "Authenticated; tunnel not provisioned yet. Retrying in ${BACKOFF}s"
-      status_write waiting-tunnel "tunnel not provisioned"
-      sleep "$BACKOFF"
-      BACKOFF=$(( BACKOFF * 2 )); [ "$BACKOFF" -gt 60 ] && BACKOFF=60
-      ;;
-    *)
-      log "ERROR: token fetch failed (HTTP $HTTP_CODE): $HTTP_BODY"
-      exit 1
-      ;;
-  esac
-done
+        ;;
+    esac
+  done
+}
 
 # -- 5. Run the tunnel (supervised) -------------------------------
 # T57: cloudflared runs as a CHILD, not exec'd -- the wrapper stays
@@ -227,47 +245,61 @@ done
 # the wrapper exits 1 -> systemd restarts -> full re-auth loop, which
 # lands in revoked/exit-0 if the device is gone (self-healing, no
 # death-loop).
-RECHECK_INTERVAL=900
-DEVICE_NAME="$(printf '%s' "$HTTP_BODY" | json_field_text name)"
-log "Token acquired -- starting cloudflared (supervised)"
-status_write running "tunnel starting"
-# T58b M-1: token via env (TUNNEL_TOKEN), never argv -- /proc/<pid>/cmdline
-# is world-readable; /proc/<pid>/environ is owner-only.
-TUNNEL_TOKEN="$TUNNEL_TOKEN" "$CF_BIN" tunnel run &
-CF_PID=$!
-# || true guards: under set -e a kill/wait on an already-exited child
-# (wait reaps the kill signal as e.g. 143) would abort the script
-# BEFORE status_write/exit -- exactly the paths these lines implement.
-trap 'kill "$CF_PID" 2>/dev/null || true; wait "$CF_PID" 2>/dev/null || true; exit 0' TERM INT
-while :; do
-  for (( i=0; i<RECHECK_INTERVAL; i+=5 )); do
-    sleep 5
-    if ! kill -0 "$CF_PID" 2>/dev/null; then
-      log "cloudflared exited -- restarting service for full re-auth"
-      status_write error "tunnel process exited"
-      exit 1
+supervise() {
+  log "Token acquired -- starting cloudflared (supervised)"
+  status_write running "tunnel starting"
+  # T58b M-1: token via env (TUNNEL_TOKEN), never argv -- /proc/<pid>/cmdline
+  # is world-readable; /proc/<pid>/environ is owner-only.
+  TUNNEL_TOKEN="$TUNNEL_TOKEN" "$CF_BIN" tunnel run &
+  CF_PID=$!
+  # || true guards: under set -e a kill/wait on an already-exited child
+  # (wait reaps the kill signal as e.g. 143) would abort the script
+  # BEFORE status_write/exit -- exactly the paths these lines implement.
+  trap 'kill "$CF_PID" 2>/dev/null || true; wait "$CF_PID" 2>/dev/null || true; exit 0' TERM INT
+  local i
+  while :; do
+    for (( i=0; i<RECHECK_INTERVAL; i+=5 )); do
+      sleep 5
+      if ! kill -0 "$CF_PID" 2>/dev/null; then
+        log "cloudflared exited -- restarting service for full re-auth"
+        status_write error "tunnel process exited"
+        exit 1
+      fi
+    done
+    if get_signed_challenge; then
+      api_post /api/devices/token \
+        "{\"deviceId\":\"$DEVICE_ID\",\"challenge\":\"$CHALLENGE\",\"signature\":\"$SIGNATURE\"}"
+      case "$HTTP_CODE" in
+        200)
+          DEVICE_NAME="$(printf '%s' "$HTTP_BODY" | json_field_text name)"
+          status_write running "tunnel healthy"
+          ;;
+        401)
+          log "Device REVOKED by server (401) -- stopping tunnel. Re-pair to restore."
+          kill "$CF_PID" 2>/dev/null || true
+          wait "$CF_PID" 2>/dev/null || true
+          status_write revoked "server kill-switch"
+          exit 0
+          ;;
+        *)
+          log "recheck inconclusive (HTTP $HTTP_CODE) -- tunnel stays up"
+          ;;
+      esac
+    else
+      log "recheck challenge unavailable -- tunnel stays up"
     fi
   done
-  if get_signed_challenge; then
-    api_post /api/devices/token \
-      "{\"deviceId\":\"$DEVICE_ID\",\"challenge\":\"$CHALLENGE\",\"signature\":\"$SIGNATURE\"}"
-    case "$HTTP_CODE" in
-      200)
-        DEVICE_NAME="$(printf '%s' "$HTTP_BODY" | json_field_text name)"
-        status_write running "tunnel healthy"
-        ;;
-      401)
-        log "Device REVOKED by server (401) -- stopping tunnel. Re-pair to restore."
-        kill "$CF_PID" 2>/dev/null || true
-        wait "$CF_PID" 2>/dev/null || true
-        status_write revoked "server kill-switch"
-        exit 0
-        ;;
-      *)
-        log "recheck inconclusive (HTTP $HTTP_CODE) -- tunnel stays up"
-        ;;
-    esac
-  else
-    log "recheck challenge unavailable -- tunnel stays up"
-  fi
-done
+}
+
+main() {
+  ensure_cloudflared
+  load_api_base
+  ensure_identity
+  claim_gate
+  acquire_token
+  supervise
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi
