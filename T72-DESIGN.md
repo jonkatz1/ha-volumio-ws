@@ -1,0 +1,314 @@
+# T72 — Plugin hardening design (P-1, L-6, R-a wrapper half, D-1, I-1)
+
+Status: APPROVED by Jon 2026-12-16 with every recommendation in §7 (rulings and build deltas in §10). Built on `feat/T72-plugin-hardening` and `fix/T72-install-pin`.
+Worktrees: `C:\dev\ha-volumio-ws-t72` on `feat/T72-plugin-hardening` @ `1c207b7`; `C:\dev\litgui-site-t72` on `fix/T72-install-pin` @ `6d3b245` (litgui-site `main`; re-cut per ruling 7).
+Server contract read from `C:\dev\litgui-site-t69\functions\api\devices\{register,challenge,claim,token}.js` @ `2bd44cf`, plus `tunnel-auth-worker/worker.js` (sweep) and `schema.sql`.
+
+Tags: **VERIFIED** = run or read this session; **[INFERENCE]** = not verified.
+
+---
+
+## 0. Facts from Step 0
+
+### 0.1 What the wrapper sees from the server (T69 tip)
+| Endpoint | Status codes the wrapper can see |
+|---|---|
+| `POST /api/devices/register` `{publicKey}` | 200 `{deviceId}` (server-minted `randomUUID`); 400 bad JSON / key not 43-char b64url; 500 insert fault; 429 from the limiter (5/min IP) or the WAF rule (20 req/10 s); 503 limiter D1 failure (L-1 fails closed). |
+| `POST /api/devices/challenge` `{deviceId}` | 200 `{challenge}` (32 B, 120 s TTL, no existence check); 400; 500; 429; 503. |
+| `POST /api/devices/claim` | 200 `{deviceId,name,hostname}`; 400 for every auth failure (uniform: code, unverified owner, missing staged key, signature, challenge, lost race); 429; 503. |
+| `POST /api/devices/token` | 200 `{tunnelToken,name,connEpoch}`; 401 uniform (no row, NULL key, bad signature, stale or replayed challenge); 503 authed but `tunnel_token` NULL; 400 shape; 429; 503 limiter. |
+
+- Schema: `device_keys(device_id PK, public_key NOT NULL, registered_at)`; `devices.public_key TEXT` and `devices.conn_epoch INTEGER NOT NULL DEFAULT 0`. **No UNIQUE constraint on `public_key` in either table** (VERIFIED, `schema.sql`).
+- Revoke = `DELETE FROM devices … RETURNING tunnel_id` (`[id].js`) → next token fetch hits "no row" → 401.
+- Sweep (`worker.js` `sweepStaleKeys`): unclaimed `device_keys` rows older than **7 days** (`STALE_KEY_MS`) are deleted when `DRY_RUN="0"`. QUICKREF says the sweep is armed (T58a); the live `DRY_RUN` value was not checked (dashboard) **[INFERENCE: live]**.
+- A 401 can be spurious: a challenge consumed late (>120 s) or replayed also returns 401. This is why D-1 asks for a second fresh challenge.
+
+### 0.2 Plugin layout (VERIFIED)
+- `/var/lib/litgui-tunnel/` (0700, `litgui-tunnel`): `device.key` (0600), `api-base` (root 0644), `device-id`, `claimed`, `has-fetched`, `bin/cloudflared`.
+- `/var/lib/litgui-pair/code`: drop file (volumio writes, wrapper consumes).
+- `/run/litgui-tunnel/status.json`: the status file `/api/cloud` returns as-is (`RuntimeDirectoryPreserve=yes` is already in the source unit, commit `1985652`).
+- The unit is generated inline by `plugin/install.sh` §5 (`Restart=on-failure`, `RestartSec=10`, `MemoryDenyWriteExecute=yes`, default `KillMode=control-group`). No separate unit file in the repo.
+- `plugin/install.sh` is fully offline. **The cloudflared download and its arm64-only pin are in `litgui-tunnel-wrapper.sh`** (`CF_URL=…cloudflared-linux-arm64`, line 22), not in `install.sh`.
+
+### 0.3 Root one-liner `litgui-site/install.sh` (VERIFIED)
+- `main` blob `6f4af74` vs `feat/T57-website` blob `cd9abd1`: the only difference is line 9, `miniunzip -x -o` (T62, `18a6950`) vs `unzip -o`. `feat/T57-website` forked at `5767d85`, before T62, and never touched `install.sh`.
+- Both versions: `curl -sSL` (no `-f`) of `releases/latest/download/litgui-volumio-plugin.zip` to the fixed path `/tmp/litgui.zip`, extract, then `npm install --production`. No integrity check.
+- Current latest release `plugin-v0.1.1`: asset `litgui-volumio-plugin.zip`, 72483 B, GitHub digest `sha256:9217e8a432c20eca2ac1bdc9c6cf36313c8f1a40b2e65038bd72e70beab38623`, matching a local `sha256sum` of the download (VERIFIED). The zip has no `package-lock.json`, so `npm install` resolves `express ^4.18.2` / `kew ^0.7.0` at install time.
+- The one-liner never runs the plugin's `install.sh`, so it does not create the `litgui-tunnel` user, key, wrapper or unit. **[INFERENCE from code; not device-verified]**
+
+### 0.4 How the plugin is tested today
+- No automated plugin tests exist in the repo (`git ls-files`: none). `frontend/t56-harness.html` (untracked, main clone) is a browser harness for CloudAdapter and does not cover the plugin.
+- Prior verification was manual on .26 over SSH. Device writes need Jon.
+- This workstation can run the wrapper's primitives in Git Bash (`C:\Program Files\Git\bin\bash.exe`, bash 5.3): `openssl genpkey ed25519` + `pkeyutl -sign -rawin` gives a 64-byte signature, `basenc --base64url` works, `sha256sum`, mingw `curl` 8.18, GNU `sed` (all VERIFIED). Node 24 is available for a stub API. No WSL or Docker.
+
+### 0.5 Bugs found during Step 0 (VERIFIED unless tagged)
+1. **L-6 is a live breakage.** A device name containing `"` (e.g. `Living "Room"`) makes `status.json` invalid JSON (reproduced in Git Bash, checked with `JSON.parse`). `/api/cloud` then reports `unavailable` and the panel shows "Cloud service not running" on a working tunnel. The writes are also non-atomic (`>` truncates, then writes).
+2. **Stale staged key.** The wrapper registers once, at first launch, and reuses `device-id` forever. If the device is not paired within 7 days, the sweep deletes its staged key, and every later claim fails with the uniform 400. Reinstalling does not fix it because `device-id` survives in `/var/lib`. D-1's "re-register right before each claim" fixes this.
+3. **No curl timeouts** in `api_post`. A hung request stalls the whole supervise loop: the 15-min recheck, the epoch check and cloudflared liveness detection all wait.
+4. **cloudflared's graceful-shutdown period defaults to 30 s** (`--grace-period`, env `TUNNEL_GRACE_PERIOD`; a second SIGTERM cuts it short; read from the cloudflared `2026.6.1` source). One SIGTERM keeps in-flight websockets alive up to 30 s, which delays both revoke and R-a.
+
+---
+
+## 1. P-1 — `/api/pair` Host allowlist + 415 (`plugin/index.js`)
+
+### Change
+- New function `hostAllowed(hostHeader)` in `index.js`:
+  - Lowercase, trim. Empty/missing → false.
+  - `[v6]` or `[v6]:port` → `net.isIPv6(inner)`. Otherwise `^([^:]+)(:\d+)?$` → name.
+  - Allow iff `net.isIPv4(name)` (dotted-quad only), or `name === "localhost"`, or `name === os.hostname().toLowerCase()`, or `name === os.hostname().toLowerCase() + ".local"`. Read `os.hostname()` per request so a hostname changed in Volumio settings takes effect without a plugin restart.
+  - Exact match only: no suffix match, no trailing-dot normalisation (`volumio.local.` → 403).
+- Middleware `requireLocalHost`: `403 {"error":"forbidden host"}` when not allowed. Mounted **first** on its scope, before `express.json()` and the CORS middleware, so a rebinding request gets the 403 before any body parse or CORS reflection. The scope depends on the OPEN ruling below.
+- In `POST /api/pair`, before the existing code checks: `if (!req.is('application/json')) return 415 {"error":"content-type must be application/json"}`. `req.is` accepts `application/json; charset=utf-8` and rejects a missing Content-Type.
+- Order: Host → 403, then 415, then the existing 400/409/500/200.
+- Update the CORS comment ("this never 403s") to match.
+
+### OPEN: does `GET /api/cloud` get the same check?
+| Rank | Option | Tradeoff |
+|---|---|---|
+| **1 (recommended)** | Guard the whole `/api` router (`pair`, `cloud`, `unpair`) with one middleware. | One rule, nothing on `/api` readable via DNS rebinding. `/api/cloud` returns `deviceId` (the tunnel hostname, auth-gated but a target) and the owner-chosen device name (possible PII). Cost: router-DNS users (`volumio.lan`) see "Cloud service not running", because the adapter collapses a 403 to `unavailable`. They already cannot pair under the ruled cost, so the UI stays consistent. A clearer label is a T70 panel change. |
+| 2 | Guard only `/api/pair`. | `volumio.lan` users keep the status display but get a pair box that always 403s. The status JSON stays readable via rebinding. |
+
+### Tests (`tests/plugin/p1-host.test.mjs`, `node --test`)
+- Copy `plugin/` to a temp dir first, because `_startExpress` writes `ui/cloud-config.json`. Install `express@4` + `kew` into a temp prefix and run with `NODE_PATH`. Instantiate the controller with a fake context (logger, `coreCommand` stub), set `port` to a free port, call `_startExpress`.
+- Host cases, 403 expected: `volumio.lan`, `evil.example`, `<h>.local.evil.example`, `x.<h>.local`, `localhost.`, missing Host, `[::1` (malformed).
+- Host cases, pass expected: `192.168.0.26:7777`, `[fe80::1]:7777`, `localhost`, `<h>`, `<h>.local`, `<H>.LOCAL` (case). "Pass" means the request reaches the route; on Windows the status file is absent, so a pass shows as 409 `unavailable` without touching `/var/lib`.
+- Content-Type cases with an allowed Host: `text/plain` → 415; `application/x-www-form-urlencoded` → 415; none → 415; `application/json; charset=utf-8` → passes to 409. A bad Host with `text/plain` → 403 (precedence).
+- `/api/cloud` follows the ruled scope. With option 1, `volumio.lan` → 403 and `localhost` → 200 `unavailable`.
+
+---
+
+## 2. L-6 — JSON-safe `status_write` (`plugin/litgui-tunnel-wrapper.sh` ≈35)
+
+### Change
+- `json_escape()` in pure bash: delete C0 controls except `\t\n\r` (`tr -d '\000-\010\013\014\016-\037'`), then escape `\` → `\\`, `"` → `\"`, newline → `\n`, CR → `\r`, tab → `\t`. Used for `state` and `detail`.
+- `deviceId`: written only if it matches the anchored UUID regex, otherwise `""`.
+- `name` passes through in its JSON-escaped form. A new `json_str_field` extracts the string literal escape-aware: `sed -n 's/.*"KEY":"\(\([^"\\]\|\\.\)*\)".*/\1/p'` (prototype VERIFIED in GNU sed: `Living \"Room\"` and `a\\b` are extracted intact, and an injected `x\",\"connEpoch\":99` stays inside the name). The extracted literal is validated against `^([^"\\[:cntrl:]]|\\["\\/bfnrt]|\\u[0-9a-fA-F]{4})*$` and set to `""` on failure. That makes it valid JSON string content as-is: lossless, no bash `\u` decoding needed.
+- `json_field_text` is removed (its only caller is `name`). `json_field` (quoted, space-stripped) stays for `deviceId`, `challenge` and `tunnelToken` (base64url/UUID, no escapes possible).
+- Atomic write: `printf … > "$RUN_DIR/.status.json.$$"` then `mv -f` onto `status.json` (same tmpfs dir; `index.js` never reads a half-written file). Still never fatal.
+
+### Tests (wrapper harness, §6)
+- Names: `Living "Room"`, `a\b`, a trailing `\`, `x","state":"running`, `\u00e9`, `\n`, a 200-char string. Each must give a `status.json` that `JSON.parse` accepts, with the name decoding back to the input and `state` not overridden.
+- A non-UUID deviceId is written as `""`. A detail with quotes, backslashes or control bytes produces valid JSON.
+
+---
+
+## 3. R-a wrapper half — `connEpoch` restart
+
+### Contract (T69, fixed)
+200 `{tunnelToken,name,connEpoch}`. `connEpoch` is a JSON integer ≥ 0, opaque, compared for inequality only. Remember it on the first 200; on a recheck 200 with a different value, restart cloudflared with that response's `tunnelToken`; absent = no action. 401/503 unchanged.
+
+### Change
+- `json_int_field KEY`: `tr -d ' \n\r\t' | sed -n 's/.*"KEY":\([0-9]\{1,\}\)[,}].*/\1/p'`. Digits only, followed by `,` or `}`, so strings, negatives, floats and exponents give empty = absent (prototype VERIFIED: `"5"`, `-1` and a missing field all give empty). Values are compared as strings, so there is no integer overflow.
+- State is `CONN_EPOCH` in memory only. After a process restart cloudflared starts fresh anyway, so the first 200 re-baselines.
+- Rule on every 200:
+
+  | Current value | Remembered | Action |
+  |---|---|---|
+  | absent | any | no action |
+  | present | empty | remember it, no restart |
+  | present, differs | present | restart, then remember |
+
+- `restart_tunnel TOKEN`: `kill -TERM $CF_PID`; wait up to 10 s, then `kill -KILL`; `wait`; start a new child; set `CF_PID=$!` **before** the liveness loop resumes. The child runs with `TUNNEL_GRACE_PERIOD=5s` (applies to every stop path: R-a, revoke, systemd stop). Old and new never overlap: old sockets are severed before the new connector registers.
+- Update `DEVICE_NAME` and `status.json` from the same response.
+
+### OPEN: poll mechanics, and how the restart avoids racing an in-flight token fetch
+- **Single control loop, no concurrency.** The wrapper is one bash process. cloudflared never fetches tokens, and the recheck (challenge → token → epoch compare → restart) runs to completion inside one loop iteration before the liveness checks resume. No second fetch can be in flight during a restart, by construction. The remaining edges:
+  - `CF_PID` is swapped only after the old child is reaped, and the TERM trap expands `$CF_PID` at trap time.
+  - A TERM that lands between kill and respawn exits cleanly. systemd's `control-group` kill reaps any straggler.
+  - A new child that dies immediately is caught by the next liveness tick → `exit 1` → systemd → full re-auth (current self-heal path).
+- **Bounded HTTP.** `api_post` gets `--connect-timeout 10 --max-time 20` (two calls ≤ 40 s, well inside the 120 s challenge TTL), so a hung request can no longer stall the loop.
+- **Deadline scheduling.** Replace the 180×`sleep 5` counter with `NEXT_POLL=$((SECONDS + RECHECK_INTERVAL))`, set at the start of each poll, so HTTP time does not drift the cadence. The 5 s liveness tick stays.
+- **Inconclusive recheck** (503, network, challenge failure, other codes): the tunnel stays up (existing ruling) and the next poll is scheduled in 60 s instead of a full interval, so an outage does not push the epoch check out by another 15 min.
+- **Worst-case latency** from logout to severed sockets ≈ `interval + 40 s HTTP + 10 s stop`.
+
+| Rank | Interval | Tradeoff |
+|---|---|---|
+| **1 (recommended)** | `RECHECK_INTERVAL=840` (14 min) | Worst case ≈ 14 m 50 s, so the "within 15 minutes" copy is strictly true. About 7% more token polls (≈103/day/device), negligible against the WAF cap. |
+| 2 | 900 as ruled | Worst case ≈ 15 m 50 s; the copy is off by under a minute. |
+
+- **B-1 hook (for T71):** token responses are handled in one `handle_token_status` function used by the initial fetch and the recheck. B-1's distinct status becomes one new `case` arm there: stop tunnel, keep identity, keep polling. Until then, an unknown code during recheck keeps the tunnel up, and during the initial fetch it exits 1 (systemd retry every ≈10 s). If B-1's server side ships before the wrapper handles it, lapsed devices loop at that cadence. T71/T59 must ship both together.
+
+### Tests (wrapper harness)
+- Token sequence `200 e=0` → `200 e=0` → `200 e=1` → `200 (absent)` → `200 e=1`: exactly one restart, the new child's `TUNNEL_TOKEN` is the e=1 response's token, the PID changes, and liveness tracks the new PID.
+- `e="1"`, `e=-1`, `e=1.5` and an injected name containing `\"connEpoch\":9`: no restart.
+- First 200 without the field, later 200 with it: baseline set, no restart.
+- A hung stub on recheck: curl gives up at max-time and the loop continues. A 503 on recheck: next poll at 60 s, tunnel stays up.
+- TERM during supervise → child stopped, exit 0. Child self-exit → exit 1.
+
+---
+
+## 4. D-1 — re-register before claim; confirmed revoke returns to idle (wrapper only)
+
+Ships in the same release as P-1 or after it, never before. Commit order puts P-1 first.
+
+### OPEN: how "re-register with the same key" works when register is mint-only (T60 lock)
+| Rank | Mechanism | Tradeoff |
+|---|---|---|
+| **1 (recommended)** | Same install-time public key, **new server-minted deviceId** each time. Before each claim attempt the wrapper POSTs `register {publicKey}` and writes the returned `deviceId` to `device-id`, then challenge → sign → claim. | Keeps the lock intact: the server always mints the id, the device supplies only its public key, and token fetch verifies against the bound key. No server change, because `public_key` has no UNIQUE constraint (VERIFIED). Failed attempts leave staged rows that the 7-day sweep removes. Residual: if identity is ever cleared while an old `devices` row is still bound (a false revoke), one key is bound to two rows; both belong to the same physical device. |
+| 2 | New keypair per re-pair, generated by the wrapper. | Avoids one key on two rows, but contradicts the locked "install-time Ed25519 key". Needs a lock change. |
+| 3 | Server-side signed re-bind endpoint (old key signs "move me"). | Changes the T60 contract and adds a litgui-site task. Escalation only. |
+
+No escalation needed with option 1.
+
+### Change (wrapper restructure)
+The linear script becomes functions plus an outer loop. This is required for both D-1 and testability.
+
+```
+main:
+  ensure_cloudflared
+  load_api_base
+  while :; do
+    [claimed && device-id valid] || { clear_identity; claim_gate; }
+    acquire_token    # returns 0 = token held; 2 = revoke confirmed (identity cleared)
+    [ $? = 2 ] && continue
+    supervise        # returns 2 = revoke confirmed; exits 1 on child death; exits 0 on TERM
+  done
+[[ "${BASH_SOURCE[0]}" == "$0" ]] && main "$@"
+```
+
+- **Launch no longer registers.** An unclaimed device makes zero network calls until a code arrives. This also removes today's `exit 1` restart loop when the device boots offline.
+- **`claim_gate`**: status `idle`. When a code file appears: consume it, status `claiming`, then `register` → on 200 write `device-id`. Then `get_signed_challenge` → `claim`. 200 → `touch claimed`. Any failure → status `error "<step> failed HTTP n"`, existing backoff (5→60 s); the code is discarded as today. Each attempt costs register + challenge + claim = 3 requests, within the 5/min register cap at the 60 s backoff ceiling.
+- **Revoke flow**, for a 401 when `has-fetched` exists, in both `acquire_token` and `supervise`:
+  1. Kill cloudflared immediately: 401 is the locked kill-switch, fail closed. Status `revoked "verifying with server"`. The panel shows "Access revoked" with no pair input, and `index.js` 409s any code. Identity kept.
+  2. After `REVOKE_CONFIRM_DELAY` (see table), get a **new** challenge and fetch again.
+     - 401 → **confirmed**: `clear_identity` (rm `claimed`, then `has-fetched`, then `device-id`, in that order so a crash mid-way leaves "unclaimed", which re-registers anyway), status `idle "access revoked — enter a new pairing code"`, return 2 → claim gate.
+     - 200 → spurious: restart cloudflared, status `running`, identity kept.
+     - 503 → authed, so not revoked: back to the token loop.
+     - Network, challenge failure or any other code → inconclusive: keep identity, tunnel stays down, retry confirmation on backoff (60 s cap).
+- **401 before first fetch** (no `has-fetched`): unchanged, logged with a slow retry and never clears identity (T60 lock).
+- Only the confirmed revoke 401 clears identity. 503, 429, network failures and the future B-1 status never do.
+- Inconsistent local state (`claimed` present, `device-id` missing or not a UUID) is cleared to unclaimed at loop start. It cannot authenticate anyway; this is not a server signal.
+
+| Rank | `REVOKE_CONFIRM_DELAY` | Tradeoff |
+|---|---|---|
+| **1 (recommended)** | 60 s | A server-side 401 blip shorter than a minute (bad deploy, transient D1 issue) cannot wipe every device's identity at once. A real revoke just waits 60 s longer before the device offers re-pairing; the tunnel is already down. |
+| 2 | Immediate (≈1 s) | Fastest return to idle. A burst of spurious server 401s would clear identities fleet-wide, forcing every user to re-pair and orphaning their bound rows. |
+| 3 | One full poll interval | Most conservative. Re-pairing is blocked for up to ≈14 min after a real revoke. |
+
+### Tests (wrapper harness)
+- Fresh device: no stub requests while idle. A dropped code produces register → challenge → claim (stub verifies the Ed25519 signature against the registered key) → token → child started.
+- Claim fails (400), then a second code: the second register carries the same public key and receives a new deviceId; `device-id` is updated.
+- Stale staged key (stub forgets the first registration): the re-register makes the next claim succeed.
+- Supervise 401 → child killed, status `revoked`, files intact → confirm 200 → child restarted, identity intact.
+- 401 then 401 → `claimed`, `has-fetched` and `device-id` removed; status `idle`; no further requests until a code is dropped.
+- 401 then 503 / network / challenge-500 → identity intact, confirmation retried.
+- Pre-first-fetch 401 → slow retry, never clears. 429 and other codes → never clear.
+- Boot with `claimed` but no `device-id` → cleared to idle.
+
+---
+
+## 5. I-1 — pin version + sha256 in the root one-liner (`litgui-site/install.sh`)
+
+### Change
+```bash
+PLUGIN_VERSION="0.1.1"
+PLUGIN_SHA256="9217e8a432c20eca2ac1bdc9c6cf36313c8f1a40b2e65038bd72e70beab38623"
+ZIP_URL="https://github.com/jonkatz1/ha-volumio-ws/releases/download/plugin-v${PLUGIN_VERSION}/litgui-volumio-plugin.zip"
+```
+- **Versioned URL, not `releases/latest`.** Publishing a new release can no longer break the one-liner before the pin moves, and the old pin keeps working until it does.
+- `TMP_ZIP="$(mktemp)"` instead of the fixed `/tmp/litgui.zip`; `curl -fsSL` so HTTP errors fail.
+- `echo "${PLUGIN_SHA256}  ${TMP_ZIP}" | sha256sum -c --status` **before** extraction; on mismatch: message, delete the temp file, `exit 1`, nothing written to `PLUGIN_DIR`.
+- Extraction stays `miniunzip -x -o` (the T62 fix).
+- Wrap the body in `main() { … }; main "$@"` so a truncated `curl | bash` download runs nothing. This is standard for piped installers.
+- Pin the current release (v0.1.1) now; T59's plugin release moves it.
+
+### OPEN: where the pins live
+| Rank | Option | Tradeoff |
+|---|---|---|
+| **1 (recommended)** | Inline in `install.sh`. | The trust anchor is the script itself (litgui.com TLS + Pages). Tampering with a GitHub asset is caught. No parser needed. Cost: every plugin release needs a litgui-site commit + merge to `main`, which is a prod deploy needing Jon's approval. That coupling is the point of the ruling ("updating the pins is a release step"). |
+| 2 | Manifest fetched from litgui.com (e.g. `/plugin-release.json`). | Same trust anchor, same deploy per release, plus a JSON parse in bash. No gain. |
+| 3 | Manifest next to the zip on GitHub. | Same trust root as the zip, so it protects nothing. Reject. |
+
+**Release step (to document in the exit summary):**
+1. Build the zip and `gh release create plugin-vX.Y.Z … --latest` (the `latest` flag still matters for anyone using the old floating URL).
+2. Read the digest: `gh api repos/jonkatz1/ha-volumio-ws/releases/tags/plugin-vX.Y.Z --jq '.assets[]|select(.name=="litgui-volumio-plugin.zip").digest'`. It must equal a local `sha256sum` of the built zip.
+3. Edit the two pins, commit `T{N}: pin plugin vX.Y.Z`, Jon merges to `main`.
+4. Never delete or replace a published asset that a pin references.
+
+### OPEN: `main` vs `feat/T57-website` divergence
+Simulated in a scratch clone (VERIFIED): a pin commit on top of `feat/T57-website` **conflicts on `install.sh` when merged into `main`**, both with and without cherry-picking `18a6950` first. Resolving it wrongly reintroduces `unzip`, which is absent on stock V4 and breaks installs. The same simulation shows the T59 stack merge also conflicts on `functions/api/_middleware.js` (T68 on `main`). That is outside T72; flagged for T59.
+
+| Rank | Option | Tradeoff |
+|---|---|---|
+| **1 (recommended)** | Cut the I-1 branch from **`main`** (e.g. `fix/T72-install-pin`, like T62/T68). | Merges into `main` cleanly. At T59, `feat/T57-website` never touched `install.sh`, so the stack merge takes `main`'s pinned version with no conflict. Prod can be hardened before T59 (pinned to v0.1.1) with Jon's merge approval. Deviates from Step 0.1's base; the current `feat/T72-install-pin` worktree would be removed or re-pointed. |
+| 2 | Keep the `feat/T57-website` base; cherry-pick `18a6950` first, then pin. | Matches Step 0.1. A guaranteed (simple) conflict at T59 with a regression risk if mis-resolved; prod stays unpinned until T59. |
+
+### OPEN: is the cloudflared download in scope?
+- The download is in the **wrapper**, not `plugin/install.sh`, and it is already version- and sha256-pinned. I-1 (integrity) does not apply to it.
+- The gap is **architecture**. `package.json` declares `["armhf","amd64"]` but the wrapper pins only `linux-arm64`. On amd64 the binary cannot execute **[INFERENCE: exec format error]**, and the wrapper loops `exit 1` → restart. That is a functional T59/store blocker, not a security one.
+- If folded in: an `uname -m` → asset/sha table in the wrapper (VERIFIED GitHub digests for 2026.6.1):
+
+  | Arch | Asset | sha256 |
+  |---|---|---|
+  | arm64 | `cloudflared-linux-arm64` | `59816ce9b16db71f5bc2a86d59b3632a96c8c3ee934bde2bc8641ee83a6070eb` (= current pin) |
+  | amd64 | `cloudflared-linux-amd64` | `5861a10a438fe8ddcfebb3b830f83966cbf193edafce0fe2eeb198fbae1f7a22` |
+  | armhf | `cloudflared-linux-armhf` | `c742494eb1f90f6d43bbb07ef660e565e0baae15e49e4041626ac4d413d39072` |
+  | arm | `cloudflared-linux-arm` | `c07674eb6e13172d031e3ddc55c8817ed2a36ce00b0d42693e178c4317f9c1b8` |
+
+  Unknown arch → status `error "unsupported architecture"`, `exit 0`.
+
+| Rank | Option | Tradeoff |
+|---|---|---|
+| **1 (recommended)** | Fold the arch table into T72 as a scope add (wrapper only, ≈20 lines, same file already under edit). | Removes a known T59/store blocker. Choosing armhf vs arm on 32-bit Pi needs a device check; amd64 has no test device here. |
+| 2 | Separate task. | Keeps T72 to the audit items; the blocker stays open. |
+
+### Residuals (not T72 scope; for T59)
+- The zip pin does not cover npm dependencies (no lockfile; `npm install` resolves ranges at install time).
+- The one-liner does not provision the cloud stack (§0.3). T59 must decide whether it runs the plugin's `install.sh` as root (`sudo`; volumio has NOPASSWD sudo, H-1) or whether cloud is store-channel only. If root, the zip pin becomes the gate for root-executed code.
+
+### Tests (I-1)
+- `bash -n`.
+- Scratch copy with `PLUGIN_DIR` pointed at a temp dir and `miniunzip`/`npm` shimmed. Correct pin → extraction runs. One hex digit changed → exit ≠ 0, the extractor never called, temp file removed. Bogus version (404) → `curl -f` fails, exit ≠ 0.
+- A truncated script (first N lines only) executes nothing.
+- Jon on .26 (stock V4): one-liner from the branch's Pages preview URL completes; a mismatched pin aborts.
+
+---
+
+## 6. Local test path (no device)
+
+- **Location:** `tests/plugin/` at the repo root, outside `plugin/`, so it never ships in the release zip or the store package.
+- **Wrapper testability:** the restructure (§4) ends in `[[ "${BASH_SOURCE[0]}" == "$0" ]] && main "$@"`. The test driver sources the real wrapper, then overrides plain variables (`STATE_DIR`, `PAIR_DIR`, `RUN_DIR`, `CF_BIN`, `RECHECK_INTERVAL`, `REVOKE_CONFIRM_DELAY`) and shadows `sleep` and `verify` with shell functions. No env-var overrides are added to the production script.
+- **`tests/plugin/stub-api.mjs`** (Node built-ins only): implements register/challenge/claim/token with real Ed25519 verification (`crypto.verify`) against the registered or bound key. Per-scenario scripted responses (status, body, delay/hang), a request log (JSON lines), and a control endpoint to "forget" staged keys or revoke a device.
+- **Fake cloudflared** (`tests/plugin/fake-cloudflared`): logs `start pid TUNNEL_TOKEN TUNNEL_GRACE_PERIOD`, loops until TERM, logs `stop`.
+- **`tests/plugin/wrapper.test.sh`**: runs each §2–§4 scenario in a fresh temp dir. Asserts on the stub log, the fake-cloudflared log, the state files and `status.json` (validated with `node -e JSON.parse`). Run with `"C:\Program Files\Git\bin\bash.exe" tests/plugin/wrapper.test.sh`.
+- **[INFERENCE]** MSYS job control (`&`, `kill -0`, `wait`, traps) is adequate for these scenarios; to confirm when the harness is first run. Bookworm bash 5.2 vs Git Bash 5.3 differences are covered by the .26 pass.
+- **Device pass (Jon, .26):** deploy branch build → pair → logout on site → tunnel restarts within 15 min (journal shows the epoch change); delete device on dashboard → `revoked` → `idle` within ≈60 s → re-pair with a new code; device name with `"` shows correctly; `curl -H 'Host: volumio.lan' :7777/api/pair` → 403; `text/plain` → 415.
+
+---
+
+## 7. Decisions for Jon
+1. **P-1 scope:** guard all of `/api` (recommended) or `/api/pair` only.
+2. **D-1 mechanism:** same public key + new server-minted deviceId per claim attempt (recommended; keeps the T60 lock).
+3. **D-1 confirmation delay:** 60 s (recommended), immediate, or one poll interval. Tunnel killed on the first 401 in all cases.
+4. **D-1 post-revoke state:** `revoked` while confirming, then `idle` with detail (recommended; no frontend change). The alternative is keeping `revoked` while awaiting a code, which needs a T70 panel change plus an `index.js` gate change.
+5. **R-a interval:** 840 s (recommended; copy strictly true) or 900 s as ruled. Either way with curl timeouts, deadline scheduling, `TUNNEL_GRACE_PERIOD=5s` and a 60 s retry after an inconclusive recheck.
+6. **I-1 pin location:** inline in `install.sh` with a versioned URL (recommended) or a litgui.com manifest.
+7. **I-1 branch base:** re-cut from `main` as `fix/T72-install-pin` (recommended; clean merge, can harden prod before T59 with Jon's merge approval) or keep the `feat/T57-website` base and resolve the conflict at T59.
+8. **cloudflared arch pin table:** fold into T72 (recommended) or a separate task.
+9. **T59 (not T72):** whether the one-liner provisions the cloud stack (root `install.sh`), and whether to ship a lockfile for npm deps.
+
+## 8. Commit plan (after approval)
+ha-volumio-ws `feat/T72-plugin-hardening`, backups `*.bak-pre-t72` first:
+1. `T72: P-1 Host allowlist + 415 on plugin /api` (+ `tests/plugin/p1-host.test.mjs`)
+2. `T72: wrapper restructure into functions + main guard; test harness` (behaviour-preserving, characterised by the harness)
+3. `T72: L-6 JSON-safe atomic status_write`
+4. `T72: R-a connEpoch restart, bounded HTTP, deadline polling`
+5. `T72: D-1 re-register before claim, confirmed revoke returns to idle`
+6. (if approved) `T72: cloudflared per-arch pin table`
+
+litgui-site (branch per decision 7): `T72: I-1 pin one-liner plugin version + sha256`.
+
+## 9. Corrections to QUICKREF found in Step 0
+- "T59 — install.sh: add RuntimeDirectoryPreserve=yes … source not yet updated" is stale: the source has it (`1985652`).
+- The plugin file table says `install.sh` runs `npm install`; it doesn't since T61.
+- The cloudflared arm64-only pin is in the wrapper, not `plugin/install.sh`.
+
+## 10. Rulings (Jon, 2026-12-16) and build deltas
+Rulings: §7 items 1–8 as recommended; item 7 = re-cut I-1 from litgui-site `main` as `fix/T72-install-pin`; item 8 = per-architecture table covering armhf, amd64 and arm64, failing closed on an unknown architecture; item 9 recorded for T59 (the one-liner runs the plugin's `install.sh` as root; ship an npm lockfile). Added scope from the T69 review: a claim 503 (fail-closed limiter) keeps the pairing code and retries with a fresh challenge after backoff.
+
+Build deltas against §1–§8:
+- **Claim retry is broader than the ruled 503 case.** The code is kept whenever the server never evaluated it: 000, 429 or 5xx at register, challenge or claim. Only a claim 4xx discards it. Kept codes are dropped after `PAIR_CODE_TTL` (900 s, the server's code lifetime). While retrying, the status is `claiming "server busy -- retrying"`.
+- **No register at launch.** Idle makes zero network calls, as §4 proposed.
+- **Boot repair.** `has-fetched` without `claimed` is removed, so a leftover flag cannot arm the kill-switch for the next identity.
+- **Architecture mapping.** `armv6l` maps to cloudflared's `arm` asset (GOARM=5), because `armhf` is GOARM=7 and won't run on a Pi Zero/1 with an armhf userland. `armv8l` maps to `armhf`. The download is bounded to 600 s.
+- **Revoke no longer exits.** A revoke returns to idle (`exit 0` is now reached only on TERM or an unsupported architecture); the unit comment in `plugin/install.sh` is updated. `Restart=on-failure` is unchanged.
