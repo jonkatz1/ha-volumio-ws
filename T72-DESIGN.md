@@ -539,3 +539,74 @@ Decisions 5, 9 and 10 are built; 8 and 11 were already built and have tests. Whe
   - `r6_n6_claim_200_token_401_confirm_idle`: 6, because round 5 loops on "401 pre-first-fetch";
   - `r6_v1_transcript_bytes`: 3;
   - `r6_v1_wrapper_pairs`: 1, because no `sig`.
+
+## 15. Round 7: combined-review fixes (2026-12-17; CombReview1, CombSecCodex1, CombSecGLM1)
+Base `d674a99`. Only the wrapper-owned findings are covered here; the server findings belong to T69.
+
+**Origin handshake (FINAL format; sent to the orchestrator and relayed to T69r4 on 2026-12-17)**
+- **Request.** `POST /api/devices/challenge` is unchanged (`{"deviceId"}`).
+- **Response.** The 200 body is `{"challenge":"<b64url>","origin":"<DEVICE_AUTH_ORIGIN>"}`.
+  - `origin` is one added top-level JSON string: the server's configured `DEVICE_AUTH_ORIGIN`, byte for byte the string the server puts in the v1 transcript (§14).
+  - It is emitted as plain `JSON.stringify` output, never null, and only on 200. Other members may follow; the wrapper ignores unknown keys and rejects duplicate keys.
+- **Malformed origin.** If `DEVICE_AUTH_ORIGIN` is unset or fails `^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?$` (install.sh's api-base rule), challenge, claim and token all return the generic 503 `{"error":"Service temporarily unavailable"}` + `Retry-After: 5`. They never return a 200 without `origin`, and never a 401.
+- **Wrapper rule.**
+  - Before signing any claim or token proof, the wrapper requires a challenge 200 whose decoded `origin` string equals its api-base exactly (case-sensitive, no normalisation).
+  - If it is absent, not a string or different, the wrapper signs and sends nothing and logs only the two hostnames. It sets the non-pairable status `server_mismatch` (detail "server origin does not match this device's API base") and retries with backoff.
+  - It never counts as a 401 and never clears identity:
+    - claim: a known non-commit, so ambiguity is unchanged;
+    - token loop: backoff up to 60 s;
+    - recheck: the tunnel stays up and the next poll comes after `RECHECK_RETRY`;
+    - revoke confirmation: inconclusive.
+- **Consequence.** A v0-only or rolled-back server (no `origin`) and a wrong-but-valid `DEVICE_AUTH_ORIGIN` can no longer unpair devices. They stop claim and token until fixed.
+- **Rollout.** T69 round 4 must be live on an origin before any round-7 wrapper talks to it. A round-7 wrapper against a round-3 server sits in `server_mismatch` (safe, but no tunnel). T70 needs a panel label for `server_mismatch`.
+
+**Wrapper and plugin (built)**
+- **Legacy origin migration order (CombReview1 #6).**
+  - `check_origin` decides (`origin_decide`), publishes `api-origin` durably, and only then removes the legacy state-dir `api-base` (`durable_rm`).
+  - Every start removes a legacy file still present next to a published origin, which finishes an interrupted upgrade.
+  - A stop before or after the publish never leaves an identity without either record.
+- **Origin-tagged pairing drop (CombSecCodex1 F7).**
+  - Format: `index.js` reads `/etc/litgui-tunnel/api-base` per request (first line, whitespace removed, must match install.sh's https rule, else 409 `unavailable`). It writes the drop as `origin <api-base>\n<code>\n` (atomic, 0640, as before).
+  - Checking:
+    - `take_code` reads the file once (≤ 512 bytes) and removes it.
+    - A tag other than `API_BASE` byte for byte is discarded with a pairable error "pairing code was for another server -- enter it again".
+    - A drop with no tag at all is discarded ("enter the pairing code again"). Such a drop comes from a pre-round-7 plugin, whose origin can't be established; that also covers the publisher that renames its file in after the one-time unlink.
+  - All untagged drops are refused, not only those on a first start without `api-origin`. An old plugin process can still be running across the upgrade, and an untagged file carries no origin to check. The cost is re-entering one code once.
+- **Pre-T72 paired, never fetched (GLM).**
+  - `load_identity` arms has-fetched (durable; exit 1 if it can't) whenever the claimed marker names the loaded device id, a rebound pre-T72 empty marker included. A deleted row then goes through the two-401 confirmation to idle.
+  - With that, has-fetched is armed only by `claim_succeeded` and `load_identity`; the round-6 arms in `acquire_token` (token 200, bound 503) could no longer fire and were removed.
+  - `unauth` (401 without has-fetched) remains a never-clear classification.
+- **Stub.**
+  - The challenge 200 carries `origin` = the configured signing origin; `/__ctl/auth {"advertise":false}` omits it, as a pre-round-4 server does.
+  - A malformed configured origin (`ORIGIN_RE`, http allowed only because the stub is plain http) gives the generic 503 on challenge, claim and token.
+  - Harness `stub_session` has `challenge_for` (server-side checks, no handshake) and `wchallenge` (the wrapper's own `get_signed_challenge`).
+
+**Tests added or changed**
+- **Wrapper harness, new cases.**
+  - `r7_legacy_migration_interrupted`: kill before publishing the origin, and between publishing it and the unlink.
+  - `r7_drop_tag_checked`, `r7_first_start_untagged_queued_code`, `r7_publisher_rename_after_origin_reset`.
+  - `r7_origin_mismatch_on_claim`, `r7_origin_mismatch_on_token_never_clears` (supervise, restart and a malformed server origin).
+  - `r7_origin_absent_pre_round4_server`, `r7_origin_match_signs`.
+  - `pre_t72_never_fetched_401_confirm_idle`, which replaces `pre_first_fetch_401_never_clears`.
+- **Wrapper harness, updated cases.**
+  - `r6_n6_bound_503_revoke_confirm_idle` (armed at load).
+  - `r6_n6_401_before_claim_success_never_clears` (the pre-T72 half moved to the new case).
+  - `r4_failed_fsync_has_fetched` (exit 1 at load).
+  - `r5_take_code_normalisation` (tagged drops, 512-byte bound).
+  - `r6_v1_rejections` (a malformed server origin gives 503).
+  - `r6_v1_relay_preview_to_prod` (the hostile preview advertises its own origin).
+- **P-1.** Tagged drop content; a missing, non-https or path-bearing api-base gives 409 `unavailable`; `server_mismatch` is non-pairable.
+
+**Results (local, Git Bash on Windows; real fsync, mawk and curl 7.64 unverified)**
+- **Wrapper harness: 542/542** (round 6: 510).
+  - Full run on the final code, taken before two test-only edits: the `DROP_UNTAGGED` knob and a no-hang guard in `r7_legacy_migration_interrupted`.
+  - Those two were re-run afterwards (13/13).
+- **Install: 41/41. P-1: 52/52.**
+- **Per-commit check.** Each intermediate commit was exported and its own cases run (item 1: 27/27, item 2: 29/29 + P-1 51/51, item 3: 46/46).
+- **Against `d674a99`.** Run with `WRAPPER_UNDER_TEST` and `DROP_UNTAGGED=1`; 20 checks fail in the new cases:
+  - `pre_t72_never_fetched_401_confirm_idle`: 4;
+  - `r7_legacy_migration_interrupted`: 4;
+  - `r7_first_start_untagged_queued_code`: 2;
+  - `r7_origin_mismatch_on_claim`: 2;
+  - `r7_origin_mismatch_on_token_never_clears`: 6. Round 6 signs for the wrong server origin, gets 401s, and the confirmed revoke clears the identity.
+  - `r7_origin_absent_pre_round4_server`: 2.
