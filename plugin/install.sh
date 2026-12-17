@@ -14,51 +14,112 @@
 #   4. places the root-owned tunnel wrapper (pinned cloudflared)
 #   5. creates the pairing drop dir + hardened systemd unit
 #
+# T72 privilege rule: the state dir (/var/lib/litgui-tunnel) and the
+# pairing dir are writable by unprivileged users once created. On every
+# (re)install root therefore NEVER writes, truncates, chowns or chmods
+# THROUGH a path component another UID can write: it only manages the
+# directory entries themselves (whose parents are root-owned), creates
+# new files in root-private staging and renames them in (rename never
+# follows a symlink), and refuses symlinks where it expects directories.
+# Root-trusted config lives under the root-owned /etc/litgui-tunnel.
+#
+# Plain POSIX sh (Volumio documents install.sh as a bash script, but
+# nothing here needs bash). LITGUI_INSTALL_LIB=1 makes the script define
+# its functions and do nothing else (tests/plugin/install.test.sh).
+#
 # Volumio watches stdout for the "plugininstallend" marker; the unit
 # stub hard-stops before it so an incomplete installer never reports
 # success.
 
 set -e
 
-echo "Installing LitGUI"
+TUNNEL_USER="litgui-tunnel"
+STATE_DIR="/var/lib/litgui-tunnel"
+KEY_FILE="$STATE_DIR/device.key"
+# Root-private staging for new files that end up in STATE_DIR: a sibling
+# in root-owned /var/lib, so the final rename stays on one filesystem.
+STAGING_PARENT="/var/lib"
+CONF_DIR="/etc/litgui-tunnel"
+API_BASE_FILE="$CONF_DIR/api-base"
+# Pre-T72 location (inside the service-writable state dir): migrated
+# once, then removed.
+LEGACY_API_BASE_FILE="$STATE_DIR/api-base"
+DEFAULT_API_BASE="https://litgui.com"
+PAIR_DIR="/var/lib/litgui-pair"
+WRAPPER_DST="/usr/local/sbin/litgui-tunnel-wrapper"
+UNIT_FILE="/etc/systemd/system/litgui-tunnel.service"
+PLUGIN_DIR=""
 
-PLUGIN_DIR="$(cd "$(dirname "$0")" && pwd)"
-cd "$PLUGIN_DIR" || exit 1
+die() {
+  echo "ERROR: $*" >&2
+  exit 1
+}
+
+# Create (if missing) and own a directory whose PARENT is root-owned.
+# A symlink in its place is refused: chown/chmod would follow it.
+ensure_dir() {  # <path> <mode> <owner:group>
+  if [ -L "$1" ]; then die "$1 is a symlink -- refusing"; fi
+  if [ ! -d "$1" ]; then (umask 077 && mkdir "$1"); fi
+  if [ -L "$1" ] || [ ! -d "$1" ]; then die "$1 is not a directory -- refusing"; fi
+  chown "$3" "$1"
+  chmod "$2" "$1"
+}
+
+# Accept only an https origin (scheme://host[:port], no path); anything
+# else -- including the first line of a file reached through a planted
+# symlink -- is rejected and never echoed.
+valid_api_base() {
+  printf '%s' "$1" | grep -Eq '^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?$'
+}
+
+# First 200 bytes of a regular, non-symlink file, whitespace stripped.
+# The -L/-f checks plus valid_api_base bound what a swap race can leak;
+# timeout bounds a FIFO swapped in after the check.
+read_small_file() {
+  if [ -L "$1" ] || [ ! -f "$1" ]; then return 1; fi
+  timeout 5 head -c 200 "$1" 2>/dev/null | tr -d '[:space:]'
+}
 
 # -- 1. Unprivileged tunnel user --------------------------------
 # cloudflared needs root to INSTALL, never to RUN. It runs as this
 # no-login system user. Idempotent. Absolute paths -- root's PATH may
 # omit /usr/sbin on some variants.
-TUNNEL_USER="litgui-tunnel"
-NOLOGIN_SHELL="/usr/sbin/nologin"
-[ -x "$NOLOGIN_SHELL" ] || NOLOGIN_SHELL="/bin/false"
-if id "$TUNNEL_USER" >/dev/null 2>&1; then
-  echo "User $TUNNEL_USER already exists, skipping"
-else
-  echo "Creating system user $TUNNEL_USER..."
-  /usr/sbin/useradd --system --no-create-home --shell "$NOLOGIN_SHELL" "$TUNNEL_USER"
-fi
+setup_user() {
+  nologin="/usr/sbin/nologin"
+  [ -x "$nologin" ] || nologin="/bin/false"
+  if id "$TUNNEL_USER" >/dev/null 2>&1; then
+    echo "User $TUNNEL_USER already exists, skipping"
+  else
+    echo "Creating system user $TUNNEL_USER..."
+    /usr/sbin/useradd --system --no-create-home --shell "$nologin" "$TUNNEL_USER"
+  fi
+}
 
 # -- 2. Device Ed25519 keypair (Model B identity) ---------------
 # litgui-tunnel holds the private key; the cloud stores only the public
-# key (registered by the SERVICE at launch, not here). Amendment 2:
-# key 0600 in a 0700 dir, both litgui-tunnel-owned, on a root-owned
-# ancestor (/var/lib -- persistent, overlay upperdir=/mnt/ext) so
-# volumio cannot traverse, rename, or substitute. Generated ONLY if
-# absent -- regenerating orphans a bound identity. Survives plugin
-# uninstall/reinstall. Perms re-asserted every run.
-KEY_DIR="/var/lib/litgui-tunnel"
-KEY_FILE="$KEY_DIR/device.key"
-mkdir -p "$KEY_DIR"
-if [ ! -f "$KEY_FILE" ]; then
+# key (registered by the SERVICE at claim time, not here). Key 0600 in a
+# 0700 dir, both litgui-tunnel-owned, on a root-owned ancestor
+# (/var/lib -- persistent, overlay upperdir=/mnt/ext) so volumio cannot
+# traverse, rename, or substitute. Generated ONLY if absent --
+# regenerating orphans a bound identity. Survives plugin
+# uninstall/reinstall. An existing key is the service's file and is
+# never touched by root (T72: no chown/chmod through the service dir).
+setup_key() {
+  ensure_dir "$STATE_DIR" 0700 "$TUNNEL_USER:$TUNNEL_USER"
+  if [ -e "$KEY_FILE" ] || [ -L "$KEY_FILE" ]; then
+    echo "Device key already present, preserving bound identity"
+    return 0
+  fi
   echo "Generating device Ed25519 keypair..."
-  openssl genpkey -algorithm ed25519 -out "$KEY_FILE"
-else
-  echo "Device key already present, preserving bound identity"
-fi
-chown "$TUNNEL_USER:$TUNNEL_USER" "$KEY_DIR" "$KEY_FILE"
-chmod 0700 "$KEY_DIR"
-chmod 0600 "$KEY_FILE"
+  stage="$(mktemp -d "$STAGING_PARENT/.litgui-install.XXXXXX")"
+  (umask 077 && openssl genpkey -algorithm ed25519 -out "$stage/device.key")
+  chown "$TUNNEL_USER:$TUNNEL_USER" "$stage/device.key"
+  chmod 0600 "$stage/device.key"
+  # rename(2): replaces whatever name sits there without following it;
+  # -T refuses to move INTO a directory planted at that name.
+  mv -T "$stage/device.key" "$KEY_FILE"
+  rmdir "$stage"
+}
 
 # -- 3. API base (root-owned; service never reads volumio paths) --
 # The SERVICE reads its API base from this root-owned file -- a
@@ -66,45 +127,57 @@ chmod 0600 "$KEY_FILE"
 # volumio point the service at a hostile API. Install-time override:
 # a one-line 'api-base' file dropped next to the plugin before
 # install, read ONCE here as root (install-time trust, same as this
-# script). Absent -> prod default. Re-asserted every install.
-API_BASE_FILE="$KEY_DIR/api-base"
-DEFAULT_API_BASE="https://litgui.com"
-OVERRIDE_FILE="$PLUGIN_DIR/api-base"
-if [ -f "$OVERRIDE_FILE" ]; then
-  API_BASE="$(head -c 200 "$OVERRIDE_FILE" | tr -d '[:space:]')"
-  echo "Using API base override: $API_BASE"
-else
-  API_BASE="$DEFAULT_API_BASE"
-fi
-printf '%s\n' "$API_BASE" > "$API_BASE_FILE"
-chown root:root "$API_BASE_FILE"
-chmod 0644 "$API_BASE_FILE"
+# script). Absent -> prod default, re-asserted every install, except
+# the ONE-TIME T72 migration: a pre-T72 install's value is carried over
+# from the legacy location when the new file doesn't exist yet.
+setup_api_base() {
+  ensure_dir "$CONF_DIR" 0755 root:root
+  value=""
+  if value="$(read_small_file "$PLUGIN_DIR/api-base")" && [ -n "$value" ]; then
+    source_name="override"
+  elif [ ! -e "$API_BASE_FILE" ] && value="$(read_small_file "$LEGACY_API_BASE_FILE")" && [ -n "$value" ]; then
+    source_name="pre-T72 install (migrated)"
+  else
+    value="$DEFAULT_API_BASE"
+    source_name="default"
+  fi
+  if ! valid_api_base "$value"; then
+    echo "WARNING: $source_name API base is not an https origin -- using $DEFAULT_API_BASE"
+    value="$DEFAULT_API_BASE"
+    source_name="default"
+  fi
+  echo "Using API base ($source_name): $value"
+  tmp="$(mktemp "$CONF_DIR/.api-base.XXXXXX")"
+  printf '%s\n' "$value" > "$tmp"
+  chmod 0644 "$tmp"
+  mv -f "$tmp" "$API_BASE_FILE"
+  # unlink only removes the entry (never follows a symlink).
+  rm -f "$LEGACY_API_BASE_FILE"
+}
 
 # -- 4. Tunnel wrapper (root-owned launcher) ---------------------
 # The unit's ExecStart. Root-owned in a root-owned dir: its pinned
 # cloudflared version+sha256 are tamper-proof. The wrapper (running
-# as litgui-tunnel) self-heals the binary into $KEY_DIR/bin -- no
+# as litgui-tunnel) self-heals the binary into $STATE_DIR/bin -- no
 # network needed at install.
-WRAPPER_SRC="$PLUGIN_DIR/litgui-tunnel-wrapper.sh"
-WRAPPER_DST="/usr/local/sbin/litgui-tunnel-wrapper"
-if [ ! -f "$WRAPPER_SRC" ]; then
-  echo "ERROR: litgui-tunnel-wrapper.sh missing from plugin package" >&2
-  exit 1
-fi
-cp "$WRAPPER_SRC" "$WRAPPER_DST"
-chown root:root "$WRAPPER_DST"
-chmod 0755 "$WRAPPER_DST"
-echo "Tunnel wrapper placed at $WRAPPER_DST"
+setup_wrapper() {
+  src="$PLUGIN_DIR/litgui-tunnel-wrapper.sh"
+  [ -f "$src" ] || die "litgui-tunnel-wrapper.sh missing from plugin package"
+  cp "$src" "$WRAPPER_DST"
+  chown root:root "$WRAPPER_DST"
+  chmod 0755 "$WRAPPER_DST"
+  echo "Tunnel wrapper placed at $WRAPPER_DST"
+}
 
 # -- 4b. Pairing drop dir -----------------------------------------
-# volumio's /api/pair writes the code file here; the SERVICE consumes
-# and deletes it (claim is signed in service context -- volumio never
-# touches the key). Owner volumio (writes), group litgui-tunnel
-# (deletes), 0775.
-PAIR_DIR="/var/lib/litgui-pair"
-mkdir -p "$PAIR_DIR"
-chown volumio:litgui-tunnel "$PAIR_DIR"
-chmod 0775 "$PAIR_DIR"
+# volumio's /api/pair writes the code file here (atomically, mode 0640);
+# the SERVICE consumes and deletes it (claim is signed in service
+# context -- volumio never touches the key). Owner volumio (writes),
+# group litgui-tunnel (reads + deletes); setgid so new files inherit
+# the litgui-tunnel group; no access for anyone else (2770).
+setup_pair_dir() {
+  ensure_dir "$PAIR_DIR" 2770 "volumio:$TUNNEL_USER"
+}
 
 # -- 5. Hardened systemd unit (systemd 252) -----------------------
 # Runs the wrapper as litgui-tunnel, never root. Restart=on-failure
@@ -112,8 +185,8 @@ chmod 0775 "$PAIR_DIR"
 # network); exit 0 on SIGTERM -> stopped. A server revoke no longer
 # exits (T72 D-1): the wrapper kills the tunnel, confirms the 401 and
 # returns to idle, waiting for a new pairing code.
-UNIT_FILE="/etc/systemd/system/litgui-tunnel.service"
-cat > "$UNIT_FILE" << 'UNIT'
+setup_unit() {
+  cat > "$UNIT_FILE" << 'UNIT'
 [Unit]
 Description=LitGUI Cloud Tunnel (cloudflared)
 After=network-online.target
@@ -143,11 +216,25 @@ MemoryDenyWriteExecute=yes
 [Install]
 WantedBy=multi-user.target
 UNIT
-chmod 0644 "$UNIT_FILE"
-systemctl daemon-reload
-systemctl enable litgui-tunnel.service
-systemctl restart litgui-tunnel.service
-echo "litgui-tunnel service enabled + started"
+  chmod 0644 "$UNIT_FILE"
+  systemctl daemon-reload
+  systemctl enable litgui-tunnel.service
+  systemctl restart litgui-tunnel.service
+  echo "litgui-tunnel service enabled + started"
+}
 
-# -- 6. Completion marker -----------------------------------------
-echo "plugininstallend"
+main() {
+  echo "Installing LitGUI"
+  PLUGIN_DIR="$(cd "$(dirname "$0")" && pwd)"
+  cd "$PLUGIN_DIR" || exit 1
+  setup_user
+  setup_key
+  setup_api_base
+  setup_wrapper
+  setup_pair_dir
+  setup_unit
+  # -- 6. Completion marker -----------------------------------------
+  echo "plugininstallend"
+}
+
+[ "${LITGUI_INSTALL_LIB:-}" = 1 ] || main "$@"
