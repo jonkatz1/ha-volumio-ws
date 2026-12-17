@@ -1760,11 +1760,14 @@ case_r8_legacy_identity_adopts_store() {
 
 # -- Round 9: store echo on claim and token; store in the claim record -------
 case_r9_store_echo_sent() {
+  WRAPPER_EXTRA="$CLAIM_DISPATCH_TRACE"
   check "pairs" pair_running
   check "a recheck happened" wait_for 30 reqs_at_least token 2 200
   local st; st="$(stub_store)"
   check "every claim and token request echoed the challenge's store" \
     eval '[ "$(grep -c "\"ep\":\"\(claim\|token\)\"" "$T/stub/requests.jsonl")" = "$(grep "\"ep\":\"\(claim\|token\)\"" "$T/stub/requests.jsonl" | grep -c "\"store\":\"$st\"")" ]'
+  check "the claim record held the store before the claim was sent" \
+    test "$(head -n1 "$T/dispatch.log" | awk '{print $NF}')" = "$st"
 }
 
 case_r9_split_routing_token_never_401() {
@@ -1778,6 +1781,29 @@ case_r9_split_routing_token_never_401() {
   ctl revoke "{\"deviceId\":\"$id\"}" > /dev/null
   check "token requests answered 503 by the other database" wait_for 60 eval '[ "$(reqs token 503)" -ge $(( t0 + 4 )) ]'
   check "never a 401; identity intact; tunnel up" eval '[ "$(reqs token 401)" = 0 ] && identity_intact && cf_running && ! log_has "REVOKED"'
+}
+
+case_r9_final_record_pins_store() {
+  # A confirmed claim whose store file was never written (restart in
+  # "final"): the record carries the store, so finalisation pins it and
+  # a wrong store before the first token 200 is a mismatch.
+  WRAPPER_EXTRA="$D1_TRACE"
+  pair_running || { bad "setup pair"; return; }
+  stop_wrapper
+  local id st t0 c0; id="$(device_id)"; st="$(stub_store)"; t0="$(reqs token)"; c0="$(reqs challenge)"
+  rm -f "$T/state/claimed" "$T/state/has-fetched" "$T/state/store" "$T/run/status.json"
+  printf 'v3 final %s %s PAIR1234 boot-1 %s %s 0 0 %s\n' "$BASE" "$id" $(( $(mono_harness) + 300 )) $(( $(date +%s) + 300 )) "$st" > "$T/state/claim"
+  ctl auth '{"store":"OTHERSTOREOTHERSTOREOTHERSTOREOTHERSTOREOTH"}' > /dev/null
+  start_wrapper
+  check "finalised locally with the record's store" wait_for 30 eval 'log_has "was confirmed -- finishing it" && [ "$(cat "$T/state/store" 2>/dev/null)" = "$id $st" ]'
+  check "wrong store before the first token 200: server_mismatch, no token request" \
+    wait_for 40 eval '[ "$(reqs challenge)" -ge $(( c0 + 4 )) ] && state_is server_mismatch && [ "$(reqs token)" = "$t0" ]'
+  check "identity intact; never treated as store-unknown" eval 'identity_intact && ! log_has "store unknown"'
+  stop_wrapper
+  printf 'v3 pending %s %s PAIR1234 boot-1 1 1 0 0 bad!store\n' "$BASE" "$id" > "$T/state/claim"
+  rm -f "$T/state/claimed"
+  start_wrapper
+  check "a v3 record with a malformed store is discarded" wait_for 20 eval 'log_has "Unreadable claim record" && [ ! -e "$T/state/claim" ]'
 }
 
 case_r9_stub_store_echo() {
@@ -2338,6 +2364,7 @@ ALL_CASES=(
   r8_legacy_identity_adopts_store
   r9_store_echo_sent
   r9_split_routing_token_never_401
+  r9_final_record_pins_store
   r9_stub_store_echo
   backward_clock_step_ignored
   argv_has_no_secrets

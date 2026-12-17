@@ -856,8 +856,12 @@ public_key_b64url() {
 
 # -- claim record (CLAIM_FILE) -----------------------------------------
 # One line, replaced atomically + fsynced (write_file_durable):
-#   v2 <state> <origin> <deviceId> <code> <bootId> <deadlineUptime>
-#      <deadlineWall> <ambiguous> <inflight>
+#   v3 <state> <origin> <deviceId> <code> <bootId> <deadlineUptime>
+#      <deadlineWall> <ambiguous> <inflight> <store>
+# <store> (T72 round 9) is the data store of the server the last claim
+# was signed for ("-" before any), persisted with inflight=1 BEFORE the
+# claim is sent, so a finalisation finished after a restart still pins
+# the identity to it. A v2 record (round 4-8; no store) still loads.
 # state pending|expired|final ("final": the server confirmed the claim,
 # publishing it locally is not finished -- no more network, no expiry,
 # no new code until it is). "inflight" is persisted as 1 BEFORE each
@@ -870,7 +874,7 @@ claim_vars_clear() {
 
 claim_save() {
   write_file_durable "$CLAIM_FILE" \
-    "v2 $CL_STATE $API_BASE $CL_ID $CL_CODE ${CL_BOOT:--} $CL_DLU $CL_DLW $CL_AMBIG $CL_INFLIGHT"
+    "v3 $CL_STATE $API_BASE $CL_ID $CL_CODE ${CL_BOOT:--} $CL_DLU $CL_DLW $CL_AMBIG $CL_INFLIGHT ${CL_STORE:--}"
 }
 
 claim_remove() {
@@ -888,11 +892,13 @@ claim_remove() {
 # wall deadline is kept. A record left "inflight" means a claim was sent
 # and its outcome never seen: it becomes ambiguous.
 claim_load() {
-  local v st origin id code boot dlu dlw amb infl rest remaining
+  local v st origin id code boot dlu dlw amb infl store rest remaining
   claim_vars_clear
   [ -e "$CLAIM_FILE" ] || return 1
-  read -r v st origin id code boot dlu dlw amb infl rest < "$CLAIM_FILE" || true
-  if [ "${v:-}" != v2 ] || ! [[ "${st:-}" =~ ^(pending|expired|final)$ ]] ||
+  read -r v st origin id code boot dlu dlw amb infl store rest < "$CLAIM_FILE" || true
+  if ! { { [ "${v:-}" = v2 ] && [ -z "${store:-}" ]; } ||
+         { [ "${v:-}" = v3 ] && { [ "${store:-}" = - ] || [[ "${store:-}" =~ $STORE_RE ]]; }; }; } ||
+     ! [[ "${st:-}" =~ ^(pending|expired|final)$ ]] ||
      ! [[ "${id:-}" =~ $UUID_RE ]] || ! [[ "${code:-}" =~ ^[A-Z0-9]{1,32}$ ]] ||
      ! [[ "${dlu:-}" =~ $DEC_RE ]] || ! [[ "${dlw:-}" =~ $DEC_RE ]] ||
      ! [[ "${amb:-}" =~ ^[01]$ ]] || ! [[ "${infl:-}" =~ ^[01]$ ]] || [ -n "${rest:-}" ]; then
@@ -907,6 +913,7 @@ claim_load() {
   fi
   CL_STATE="$st"; CL_ID="$id"; CL_CODE="$code"; CL_BOOT="$boot"
   CL_DLU="$dlu"; CL_DLW="$dlw"; CL_AMBIG="$amb"; CL_INFLIGHT="$infl"
+  if [ "${store:-}" = - ]; then CL_STORE=""; else CL_STORE="${store:-}"; fi
   local dirty=0
   if [ "$CL_INFLIGHT" = 1 ]; then CL_AMBIG=1; CL_INFLIGHT=0; dirty=1; fi
   if [ "$CL_STATE" = pending ]; then
@@ -962,7 +969,7 @@ pending_begin() {
   CL_DLU=$(( code_at + PAIR_CODE_TTL ))
   CL_DLW=$(( WALL + CL_DLU - NOW ))
   CL_INFLIGHT=0
-  if [ "$prev_state" = expired ] && [ "$prev_code" = "$code" ]; then CL_AMBIG="$prev_ambig"; else CL_AMBIG=0; fi
+  if [ "$prev_state" = expired ] && [ "$prev_code" = "$code" ]; then CL_AMBIG="$prev_ambig"; else CL_AMBIG=0; CL_STORE=""; fi
   if ! claim_save; then
     BEGIN_FAIL=storage; claim_load || true; return 1
   fi
@@ -993,7 +1000,8 @@ claim_attempt() {
     if [ -n "$SERVER_MISMATCH" ]; then CLAIM_OUTCOME=mismatch; else CLAIM_OUTCOME=retry; fi
     return 0
   fi
-  # The store of the server this claim goes to; recorded on success.
+  # The store of the server this claim goes to: persisted in the record
+  # with inflight=1, before the claim is sent; recorded on success.
   CL_STORE="$CHALLENGE_STORE"
   CL_INFLIGHT=1
   if ! claim_save; then
