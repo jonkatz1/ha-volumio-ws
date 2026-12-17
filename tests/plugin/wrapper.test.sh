@@ -1806,6 +1806,15 @@ case_r9_final_record_pins_store() {
   check "a v3 record with a malformed store is discarded" wait_for 20 eval 'log_has "Unreadable claim record" && [ ! -e "$T/state/claim" ]'
 }
 
+case_r9_store_unknown_logged_once() {
+  pair_running || { bad "setup pair"; return; }
+  stop_wrapper
+  rm -f "$T/state/store"
+  start_wrapper
+  check "adopted on the first token 200" wait_for 30 eval 'log_has "Recorded the server data store" && wait_for 10 reqs_at_least token 4 200'
+  check "store-unknown logged exactly once" test "$(grep -c "store unknown for this identity" "$T/wrapper.log")" = 1
+}
+
 case_r9_stub_store_echo() {
   local id out st; st="$(stub_store)"
   id="$(stub_session 'register')"
@@ -2365,6 +2374,7 @@ ALL_CASES=(
   r9_store_echo_sent
   r9_split_routing_token_never_401
   r9_final_record_pins_store
+  r9_store_unknown_logged_once
   r9_stub_store_echo
   backward_clock_step_ignored
   argv_has_no_secrets

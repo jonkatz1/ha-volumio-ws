@@ -1417,6 +1417,9 @@ confirm_revoke() {
 # arms on a token 200 and a bound 503 are gone.
 acquire_token() {
   store_load
+  # (once per identity pass: the window in which a wrong database behind
+  # the right origin could still answer the 401s that clear it)
+  [ -n "$STORE_ID" ] || log "Server data store unknown for this identity -- will adopt it on the first token 200"
   status_write waiting-tunnel "claimed; fetching token"
   local backoff=5 wait
   while :; do
