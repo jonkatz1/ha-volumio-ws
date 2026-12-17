@@ -177,12 +177,17 @@ json_escape() {
 # T72 L-6: every field is valid JSON (state/detail escaped, deviceId
 # only if it is a UUID, name already JSON content), and the file is
 # replaced atomically (tmp + mv) so /api/cloud never reads a partial.
+# T72 round 8: "origin" is the API origin this run has published
+# (ACTIVE_ORIGIN, set by check_origin; "" before that). /api/pair accepts
+# a code only when the SAME snapshot says idle/error AND names the
+# origin root's api-base names, and tags the drop with it.
+ACTIVE_ORIGIN=""
 status_write() {
   local id="" tmp="$RUN_DIR/.status.json.$$"
   [[ "$DEVICE_ID" =~ $UUID_RE ]] && id="$DEVICE_ID"
   {
-    printf '{"state":"%s","detail":"%s","deviceId":"%s","name":"%s"}\n' \
-      "$(json_escape "$1")" "$(json_escape "${2:-}")" "$id" "${DEVICE_NAME:-}" \
+    printf '{"state":"%s","detail":"%s","deviceId":"%s","name":"%s","origin":"%s"}\n' \
+      "$(json_escape "$1")" "$(json_escape "${2:-}")" "$id" "${DEVICE_NAME:-}" "$(json_escape "$ACTIVE_ORIGIN")" \
       > "$tmp" && mv -f "$tmp" "$RUN_DIR/status.json"
   } 2>/dev/null || rm -f "$tmp" 2>/dev/null || true
 }
@@ -675,6 +680,7 @@ check_origin() {
     durable_rm "$LEGACY_API_BASE_FILE" 2>/dev/null ||
       log "WARNING: could not remove the legacy api-base record (retried at next start)"
   fi
+  ACTIVE_ORIGIN="$API_BASE"
 }
 
 # check_origin, no published origin for API_BASE yet: decide whether the

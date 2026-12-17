@@ -1658,6 +1658,19 @@ case_r7_origin_match_signs() {
   check "stub advertises its configured origin" test "$got" = "$BASE"
 }
 
+# -- Round 8: pairing bound to the wrapper's active origin (CombReview2 P2) --
+case_r8_status_names_active_origin() {
+  start_wrapper
+  check "idle status names the published origin" wait_for 20 eval 'state_is idle && [ "$(status_get origin)" = "$BASE" ]'
+  stop_wrapper
+  echo "https://new-origin.invalid" > "$T/conf/api-base"
+  WRAPPER_EXTRA='eval "origc_$(declare -f check_origin)"; check_origin() { echo "$(status_get_raw)" > "$T/status.before-origin"; origc_check_origin; }; status_get_raw() { cat "$RUN_DIR/status.json"; }'
+  start_wrapper
+  check "after an api-base change the idle status names the new origin" wait_for 20 eval 'state_is idle && [ "$(status_get origin)" = "https://new-origin.invalid" ]'
+  check "before publishing, the status is non-pairable with no origin" \
+    eval 'grep -q "\"state\":\"starting\"" "$T/status.before-origin" && grep -q "\"origin\":\"\"" "$T/status.before-origin"'
+}
+
 # -- Round 2: clock, argv, epoch, TERM ----------------------------------------
 case_backward_clock_step_ignored() {
   # Bash SECONDS follows wall-clock steps on Bookworm. Step it back an
@@ -2195,6 +2208,7 @@ ALL_CASES=(
   r7_origin_mismatch_on_token_never_clears
   r7_origin_absent_pre_round4_server
   r7_origin_match_signs
+  r8_status_names_active_origin
   backward_clock_step_ignored
   argv_has_no_secrets
   confirm_200_without_epoch_keeps_baseline

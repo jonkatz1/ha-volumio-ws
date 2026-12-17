@@ -293,9 +293,17 @@ ControllerLitGUI.prototype._startExpress = function () {
       return res.status(400).json({ error: 'invalid code' });
     }
 
+    // ONE status snapshot decides both "waiting for a code" and the API
+    // origin the running service has published (T72 round 8). It must
+    // equal root's api-base: during an api-base change the old service
+    // can still say idle for the old origin, and its code must not be
+    // tagged for the new one -> 409 "transition". A client may send the
+    // origin it displayed ("origin"); a different one is stale -> 409.
+    // The drop is tagged from the validated snapshot.
     var state = 'unavailable';
+    var status = null;
     try {
-      var status = JSON.parse(fs.readFileSync(self.statusFile, 'utf8'));
+      status = JSON.parse(fs.readFileSync(self.statusFile, 'utf8'));
       if (status && status.state) state = status.state;
     } catch (e) {}
     if (state !== 'idle' && state !== 'error') {
@@ -305,9 +313,15 @@ ControllerLitGUI.prototype._startExpress = function () {
     if (!origin) {
       return res.status(409).json({ error: 'pairing unavailable', state: 'unavailable' });
     }
+    if (typeof status.origin !== 'string' || status.origin !== origin) {
+      return res.status(409).json({ error: 'pairing unavailable', state: 'transition' });
+    }
+    if (req.body.origin !== undefined && req.body.origin !== status.origin) {
+      return res.status(409).json({ error: 'pairing unavailable', state: 'stale' });
+    }
 
     try {
-      writePairCode(self.pairDir, origin, code);
+      writePairCode(self.pairDir, status.origin, code);
     } catch (e) {
       self.logger.warn(
         '[LitGUI] Could not write pairing code: ' + (e && e.message ? e.message : e)

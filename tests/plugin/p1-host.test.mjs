@@ -39,9 +39,11 @@ let apiBaseFile;
 const REAL_CODE_FILE = path.resolve("/var/lib/litgui-pair/code");
 const realCodeExistedBefore = fs.existsSync(REAL_CODE_FILE);
 
-function setStatus(state) {
+// origin: the API origin the service advertises (round 8); default the
+// fixture api-base, null = a pre-round-8 status without the field.
+function setStatus(state, origin = "https://preview.example") {
   if (state === null) fs.rmSync(statusFile, { force: true });
-  else fs.writeFileSync(statusFile, JSON.stringify({ state, detail: "", deviceId: "", name: "" }));
+  else fs.writeFileSync(statusFile, JSON.stringify({ state, detail: "", deviceId: "", name: "", ...(origin === null ? {} : { origin }) }));
 }
 const pairDirEntries = () => fs.readdirSync(pairDir).sort();
 
@@ -321,6 +323,52 @@ for (const [label, content] of [["missing", null], ["not https", "http://preview
     }
   });
 }
+
+// T72 round 8: the service's advertised origin (same status snapshot as
+// idle/error) must equal root's api-base; the tag comes from it.
+test("pair: installer flipped api-base while the old service still says idle -> 409 transition", async () => {
+  setStatus("idle", "https://preview.example");
+  fs.writeFileSync(apiBaseFile, "https://litgui.com\n");
+  try {
+    const r = await pair("localhost");
+    assert.equal(r.status, 409, r.body);
+    assert.equal(JSON.parse(r.body).state, "transition");
+    assert.deepEqual(pairDirEntries(), [], "no code tagged for an origin the running service is not on");
+  } finally {
+    fs.writeFileSync(apiBaseFile, "https://preview.example \nignored\n");
+    setStatus(null);
+  }
+});
+
+for (const [label, origin] of [["without an origin (pre-round-8 service)", null], ["with an empty origin", ""], ["with a non-string origin", 5]]) {
+  test(`pair: status ${label} -> 409 transition, nothing written`, async () => {
+    setStatus("error", origin);
+    try {
+      const r = await pair("localhost");
+      assert.equal(r.status, 409, r.body);
+      assert.equal(JSON.parse(r.body).state, "transition");
+      assert.deepEqual(pairDirEntries(), []);
+    } finally {
+      setStatus(null);
+    }
+  });
+}
+
+test("pair: client-sent origin must match the snapshot (stale -> 409; same -> 200)", async () => {
+  setStatus("idle");
+  try {
+    const stale = await pair("localhost", "application/json", '{"code":"ABCD1234","origin":"https://litgui.com"}');
+    assert.equal(stale.status, 409, stale.body);
+    assert.equal(JSON.parse(stale.body).state, "stale");
+    assert.deepEqual(pairDirEntries(), []);
+    const ok = await pair("localhost", "application/json", '{"code":"ABCD1234","origin":"https://preview.example"}');
+    assert.equal(ok.status, 200, ok.body);
+    assert.equal(fs.readFileSync(path.join(pairDir, "code"), "utf8"), "origin https://preview.example\nABCD1234\n");
+  } finally {
+    fs.rmSync(path.join(pairDir, "code"), { force: true });
+    setStatus(null);
+  }
+});
 
 test("pair: a failed publish (rename blocked) -> 500 and no temp file left", async () => {
   setStatus("idle");
