@@ -99,6 +99,16 @@ export function pairBlockedMessage(status) {
 }
 
 /**
+ * T70-L round 4: may a pairing code be submitted against this (latest) status? Only while the
+ * device waits for a code (idle / error) AND names its LitGUI server (origin). The submit gate;
+ * pairBlockedMessage() is for display only.
+ */
+export function pairAllowed(status) {
+  const state = cloudState(status);
+  return (state === "idle" || state === "error") && typeof status.origin === "string";
+}
+
+/**
  * Message for a refused POST /api/pair ({ ok, status, body } from submitPairCode). The plugin
  * answers 409 { state } when it isn't waiting for a code (or the API origin changed), 415/400 for
  * a malformed request, 500 when it could not store the code.
