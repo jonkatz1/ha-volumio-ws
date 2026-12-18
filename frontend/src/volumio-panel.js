@@ -804,9 +804,10 @@ class VolumioPanel extends LitElement {
       this._tapFailures += 1;
     };
     // Round 2: a tap dropped before any request (replaced, queue full, waited too long): the
-    // controls go back to the shown state, no toast.
-    this._adapter.onTapDropped = () => {
-      this._tapFailures += 1;
+    // controls go back to the shown state, no toast. Round 3: only a dropped volume tap touches the
+    // volume slider.
+    this._adapter.onTapDropped = ({ cmd }) => {
+      if (cmd === "volume") this._tapFailures += 1;
     };
     // Standalone: connect immediately. HA mode connects in willUpdate
     // when hass arrives.
