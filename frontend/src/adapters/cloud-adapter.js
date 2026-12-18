@@ -8,6 +8,9 @@
  * __Host-lgd cookie and the Worker checks Origin (pin 3). The Worker forwards exactly those three
  * routes through the Cloudflare tunnel to the device's :3000; https/wss on 443, never a port.
  *
+ * Page resume (visibility, pageshow, online, focus: probe or reconnect at once, stale marking) is
+ * the base adapter's (T70-W), shared with LAN mode.
+ *
  * Usage:
  *   const adapter = new CloudAdapter();
  *   await adapter.connect({ host });   // host must be location.host (the panel enforces it)
@@ -17,22 +20,6 @@
 import { VolumioAdapter } from "./volumio-adapter.js";
 
 export class CloudAdapter extends VolumioAdapter {
-  constructor() {
-    super();
-    this._resumeListening = false;
-  }
-
-  /** Connects to the page's own origin; also reconnects at once when the page resumes. */
-  async connect(opts = {}) {
-    this._listenForResume(true);
-    return super.connect(opts);
-  }
-
-  async disconnect() {
-    this._listenForResume(false);
-    return super.disconnect();
-  }
-
   /**
    * HTTP origin for REST and album art: the page's own origin (same-origin, cookie sent by
    * default; credentials stay "same-origin").
@@ -48,25 +35,6 @@ export class CloudAdapter extends VolumioAdapter {
    */
   _wsUrl() {
     return `wss://${window.location.host}/socket.io/?EIO=3&transport=websocket`;
-  }
-
-  /**
-   * T70 (stale state after idle): hidden tabs throttle the ping and reconnect timers, and a
-   * suspended page (bfcache, sleep) resumes with a dead socket. On visibility, network or
-   * page-show resume, reconnect immediately instead of waiting out the backoff.
-   */
-  _onResume = () => {
-    if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
-    this.reconnectNow();
-  };
-
-  _listenForResume(on) {
-    if (typeof window === "undefined" || on === this._resumeListening) return;
-    this._resumeListening = on;
-    const method = on ? "addEventListener" : "removeEventListener";
-    document[method]("visibilitychange", this._onResume);
-    window[method]("online", this._onResume);
-    window[method]("pageshow", this._onResume);
   }
 
   /**

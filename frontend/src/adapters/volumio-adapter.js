@@ -32,6 +32,8 @@
  *   - entity_id getter returns null
  *   - State is normalized from Volumio's pushState (25 fields), not HA entity attrs
  *   - REST helpers do direct fetch() — no HA proxy
+ *   - T70-W: `stale` + onStaleChange (state may be out of date after the page slept); player
+ *     commands are held while stale (see _command)
  */
 
 // ── Constants ─────────────────────────────────────────────
@@ -43,6 +45,12 @@ const HANDSHAKE_TIMEOUT_MS = 15000;
 const RESPONSE_TIMEOUT_MS = 10000;
 const RECONNECT_BASE_MS = 5000;
 const RECONNECT_MAX_MS = 60000;
+
+// T70-W (stale state after idle): page resume. A phone that sleeps drops the socket while the page
+// still thinks it is open; on resume the adapter re-asks for the state and probes the socket.
+const RESUME_DEBOUNCE_MS = 500;   // one resume per window (visibilitychange + focus + pageshow arrive together)
+const RESUME_PROBE_MS = 2500;     // no pushState / pong by then -> the socket is dead: reconnect at once
+const HELD_COMMAND_MS = 5000;     // a tap held while stale is dropped after this
 
 // Synthetic device ID for the single-device standalone case
 const STANDALONE_DEVICE_ID = "local";
@@ -198,6 +206,15 @@ export class VolumioAdapter {
     this._lastCloseCode = 0;
     this._fastRetryUsed = false;
 
+    // T70-W: page resume + stale marking (see _onResumeEvent, _setStale, _command).
+    this._resumeListening = false;
+    this._lastResumeAt = -Infinity;
+    this._resumeTrailTimer = null;
+    this._probeTimer = null;
+    this._stale = false;
+    this._staleListeners = new Set();
+    this._held = new Map(); // kind -> { event, data, uri, timer }; insertion order = tap order
+
     // Connect promise — resolved when "40" handshake ack arrives
     this._connectResolve = null;
     this._connectReject = null;
@@ -233,6 +250,7 @@ export class VolumioAdapter {
     this._baseUrl = this._httpBase();
     this._shuttingDown = false;
     this._reconnectAttempts = 0;
+    this._listenForResume(true);
     return this._open();
   }
 
@@ -249,7 +267,11 @@ export class VolumioAdapter {
   /** Clean shutdown — closes WS, stops timers, clears listeners. */
   async disconnect() {
     this._shuttingDown = true;
+    this._listenForResume(false);
     this._clearTimers();
+    this._dropHeld();
+    this._stale = false;
+    this._staleListeners.clear();
     this._failPendingConnect(new Error("disconnected"));
 
     if (this._ws) {
@@ -293,6 +315,14 @@ export class VolumioAdapter {
 
   get ready() {
     return this._handshakeComplete && this._firstPushStateReceived;
+  }
+
+  /**
+   * T70-W: true while the shown state may be out of date — from the page being hidden or the socket
+   * dropping until the first pushState after the page is visible again. onStaleChange reports flips.
+   */
+  get stale() {
+    return this._stale;
   }
 
   /** No HA entity in standalone — components that need this must tolerate null. */
@@ -511,11 +541,11 @@ export class VolumioAdapter {
   // ── Playback (direct WS emit, no service layer) ───────────
 
   async play() {
-    await this._emit("play");
+    await this._command("transport", "play");
   }
 
   async pause() {
-    await this._emit("pause");
+    await this._command("transport", "pause");
   }
 
   async playPause() {
@@ -528,15 +558,15 @@ export class VolumioAdapter {
   }
 
   async stop() {
-    await this._emit("stop");
+    await this._command("transport", "stop");
   }
 
   async next() {
-    await this._emit("next");
+    await this._command("transport", "next");
   }
 
   async prev() {
-    await this._emit("prev");
+    await this._command("transport", "prev");
   }
 
   /**
@@ -544,7 +574,7 @@ export class VolumioAdapter {
    */
   async seek(position) {
     // Volumio's seek event takes seconds (verified during T2/T4 testing).
-    await this._emit("seek", Math.floor(position));
+    await this._command("seek", "seek", Math.floor(position));
   }
 
   /**
@@ -552,12 +582,12 @@ export class VolumioAdapter {
    */
   async setVolume(level) {
     if (!this.getState().volumeEnabled) return;
-    await this._emit("volume", Math.max(0, Math.min(100, Math.round(level))));
+    await this._command("volume", "volume", Math.max(0, Math.min(100, Math.round(level))));
   }
 
   async mute(muted) {
     if (!this.getState().volumeEnabled) return;
-    await this._emit(muted ? "mute" : "unmute");
+    await this._command("volume", muted ? "mute" : "unmute");
   }
 
   async toggleMute() {
@@ -565,7 +595,7 @@ export class VolumioAdapter {
   }
 
   async setShuffle(shuffle) {
-    await this._emit("setRandom", { value: !!shuffle });
+    await this._command("shuffle", "setRandom", { value: !!shuffle });
   }
 
   async setRepeat(repeat) {
@@ -575,10 +605,68 @@ export class VolumioAdapter {
       console.warn(
         "[volumio-adapter] setRepeat('one') not supported (no WS command for repeatSingle)"
       );
-      await this._emit("setRepeat", { value: false });
+      await this._command("repeat", "setRepeat", { value: false });
       return;
     }
-    await this._emit("setRepeat", { value: repeat === "all" });
+    await this._command("repeat", "setRepeat", { value: repeat === "all" });
+  }
+
+  /**
+   * T70-W: send a player command (transport, seek, volume, shuffle, repeat). While the state is
+   * stale the socket is unverified, so the command is not sent: the LAST command of each kind is
+   * held for up to HELD_COMMAND_MS and sent once, when the first fresh pushState arrives
+   * (_flushHeld); otherwise it is dropped. Toggles are resolved by the caller at tap time.
+   */
+  async _command(kind, event, data) {
+    if (!this._stale) return this._emit(event, data);
+    const prev = this._held.get(kind);
+    if (prev) {
+      clearTimeout(prev.timer);
+      this._held.delete(kind);
+    }
+    const entry = { event, data, uri: this._state?.uri, timer: null };
+    entry.timer = setTimeout(() => {
+      if (this._held.get(kind) === entry) this._held.delete(kind);
+    }, HELD_COMMAND_MS);
+    this._held.set(kind, entry);
+    return false;
+  }
+
+  /** Sends the held commands once, in tap order. A seek aimed at another track is dropped. */
+  _flushHeld() {
+    const held = [...this._held.entries()];
+    this._held.clear();
+    for (const [kind, entry] of held) {
+      clearTimeout(entry.timer);
+      if (kind === "seek" && entry.uri !== this._state?.uri) continue;
+      this._send(entry.event, entry.data);
+    }
+  }
+
+  _dropHeld() {
+    for (const entry of this._held.values()) clearTimeout(entry.timer);
+    this._held.clear();
+  }
+
+  onStaleChange(callback) {
+    this._staleListeners.add(callback);
+  }
+
+  offStaleChange(callback) {
+    this._staleListeners.delete(callback);
+  }
+
+  _setStale(stale) {
+    if (this._stale === stale) return;
+    this._stale = stale;
+    for (const cb of this._staleListeners) {
+      try {
+        cb(stale);
+      } catch (err) {
+        console.error("[volumio-adapter] Stale listener error:", err);
+      }
+    }
+    if (!stale) this._flushHeld();
   }
 
   // ── Subscriptions ─────────────────────────────────────────
@@ -817,6 +905,8 @@ export class VolumioAdapter {
 
   _onMessage(raw) {
     if (!raw) return;
+    // T70-W: anything from the server proves the socket is alive.
+    this._clearProbe();
     const packetType = raw[0];
 
     if (packetType === "0") {
@@ -957,6 +1047,8 @@ export class VolumioAdapter {
       this._lastState = next;
       this._fireState(next);
     }
+    // T70-W: the first pushState while the page is visible is fresh; held commands go out now.
+    if (this._stale && !this._pageHidden()) this._setStale(false);
   }
 
   _onPushQueue(data) {
@@ -990,6 +1082,11 @@ export class VolumioAdapter {
    * callers use this to surface failures via _fireAndAck.
    */
   async _emit(event, data) {
+    return this._send(event, data);
+  }
+
+  /** Synchronous body of _emit. */
+  _send(event, data) {
     if (!this._ws || this._ws.readyState !== WebSocket.OPEN || !this._handshakeComplete) {
       console.warn(`[volumio-adapter] Cannot emit '${event}': not connected`);
       return false;
@@ -1132,6 +1229,9 @@ export class VolumioAdapter {
 
     this._handshakeComplete = false;
     this._stopPingLoop();
+    this._clearProbe();
+    // T70-W: the last state stays on screen, marked stale until a fresh pushState.
+    if (wasConnected) this._setStale(true);
 
     // Reject any pending connect() so caller doesn't hang.
     this._failPendingConnect(new Error("connection lost"));
@@ -1184,6 +1284,110 @@ export class VolumioAdapter {
     }
   }
 
+  // ── Page resume (T70-W) ───────────────────────────────────
+
+  /**
+   * Resume hooks, LAN and cloud alike: page hidden -> stale; visible again, bfcache pageshow,
+   * network back or window focus -> _resume() (debounced).
+   */
+  _listenForResume(on) {
+    if (typeof window === "undefined" || typeof document === "undefined") return;
+    if (on === this._resumeListening) return;
+    this._resumeListening = on;
+    const method = on ? "addEventListener" : "removeEventListener";
+    document[method]("visibilitychange", this._onVisibilityChange);
+    window[method]("pageshow", this._onResumeEvent);
+    window[method]("online", this._onResumeEvent);
+    window[method]("focus", this._onResumeEvent);
+  }
+
+  _pageHidden() {
+    return typeof document !== "undefined" && document.visibilityState === "hidden";
+  }
+
+  _onVisibilityChange = () => {
+    if (this._pageHidden()) this._setStale(true);
+    else this._onResumeEvent();
+  };
+
+  /**
+   * One resume per RESUME_DEBOUNCE_MS. An event inside the window leaves one trailing check at its
+   * end that resumes again only if still stale or not connected — so a network that comes back
+   * just after a failed attempt is not left to the backoff, and a quick hide/show inside the
+   * window still gets its probe.
+   */
+  _onResumeEvent = () => {
+    if (this._shuttingDown || this._pageHidden()) return;
+    const since = Date.now() - this._lastResumeAt;
+    if (since < RESUME_DEBOUNCE_MS) {
+      if (!this._resumeTrailTimer) {
+        this._resumeTrailTimer = setTimeout(() => {
+          this._resumeTrailTimer = null;
+          if (this._shuttingDown || this._pageHidden()) return;
+          if (this._stale || !this._handshakeComplete) {
+            this._lastResumeAt = Date.now();
+            this._resume();
+          }
+        }, RESUME_DEBOUNCE_MS - since);
+      }
+      return;
+    }
+    this._lastResumeAt = Date.now();
+    this._resume();
+  };
+
+  /**
+   * Connected (as far as the page knows): ask for the state now and probe the socket; any packet
+   * back within RESUME_PROBE_MS proves it alive (the pushState repaints), silence means it died
+   * while the page slept -> _reconnectFresh(). Not connected: reconnectNow().
+   */
+  _resume() {
+    if (!this._handshakeComplete || !this._ws) {
+      this.reconnectNow();
+      return;
+    }
+    if (this._probeTimer) return; // a probe is already out
+    if (!this._send("getState") || !this._sendRaw("2")) {
+      this._reconnectFresh();
+      return;
+    }
+    this._probeTimer = setTimeout(() => {
+      this._probeTimer = null;
+      console.warn(`[volumio-adapter] no answer ${RESUME_PROBE_MS}ms after resume — reconnecting`);
+      this._reconnectFresh();
+    }, RESUME_PROBE_MS);
+  }
+
+  _clearProbe() {
+    if (this._probeTimer) {
+      clearTimeout(this._probeTimer);
+      this._probeTimer = null;
+    }
+  }
+
+  /**
+   * The socket looks open but is dead: drop it (its late close event is ignored, see _open) and
+   * reconnect at once with the backoff reset. A single drop after a good connection, so no
+   * connection-trouble report (same as F3's first drop).
+   */
+  _reconnectFresh() {
+    if (this._shuttingDown) return;
+    this._clearProbe();
+    const ws = this._ws;
+    this._ws = null;
+    this._handshakeComplete = false;
+    this._stopPingLoop();
+    this._setStale(true);
+    if (ws) {
+      try {
+        ws.close();
+      } catch {
+        // ignore
+      }
+    }
+    this.reconnectNow();
+  }
+
   /**
    * T70: reconnect now (page resumed, network back) when not connected: drops any pending backoff
    * and resets it. A socket that is still opening is left alone.
@@ -1225,6 +1429,11 @@ export class VolumioAdapter {
 
   _clearTimers() {
     this._stopPingLoop();
+    this._clearProbe();
+    if (this._resumeTrailTimer) {
+      clearTimeout(this._resumeTrailTimer);
+      this._resumeTrailTimer = null;
+    }
     if (this._connectTimer) {
       clearTimeout(this._connectTimer);
       this._connectTimer = null;
