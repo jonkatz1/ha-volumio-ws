@@ -1464,8 +1464,9 @@ export class VolumioAdapter {
       this._traceT0 = Date.now();
       this._wt(`pageshow${e.persisted ? " (bfcache)" : ""}`);
     }
-    // T70-L: a wake (not online / focus) gets fast retries for a failed reconnect.
-    if (e?.type === "visibilitychange" || e?.type === "pageshow") {
+    // T70-L: a wake (visible again, bfcache restore; not online / focus, not the first load's
+    // pageshow) gets fast retries for a failed reconnect.
+    if (e?.type === "visibilitychange" || (e?.type === "pageshow" && e.persisted)) {
       this._wakeRetries = WAKE_RETRIES;
       this._wakeRetryUntil = Date.now() + WAKE_RETRY_WINDOW_MS;
     }
