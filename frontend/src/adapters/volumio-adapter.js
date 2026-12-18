@@ -189,6 +189,16 @@ export class VolumioAdapter {
     this._reconnectAttempts = 0;
     this._reconnectTimer = null;
 
+    // T70: connection-trouble reporting for the cloud host page. Hooks are set by the panel in
+    // cloud mode only (null elsewhere: nothing is reported). See _reportTrouble().
+    this.onConnected = null;          // () => void, after every handshake ack
+    this.onConnectionTrouble = null;  // ({ attempt, closeCode }) => void, once per episode
+    this.onUnauthorized = null;       // () => void, a same-origin REST call answered 401
+    this._everConnected = false;
+    this._troubleReported = false;
+    this._lastCloseCode = 0;
+    this._fastRetryUsed = false;
+
     // Connect promise — resolved when "40" handshake ack arrives
     this._connectResolve = null;
     this._connectReject = null;
@@ -604,7 +614,11 @@ export class VolumioAdapter {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ endpoint, data }),
       });
-      if (!resp.ok) return null;
+      if (!resp.ok) {
+        // T70: in cloud mode a 401 means the device-host cookie/session ended.
+        if (resp.status === 401 && this.onUnauthorized) this.onUnauthorized();
+        return null;
+      }
       const result = await resp.json();
       // Outer envelope mirrors what the HA backend returns.
       if (!result || result.success === false) return null;
@@ -723,15 +737,17 @@ export class VolumioAdapter {
    * null when the response has no JSON body. Never throws — failed
    * port discovery or a network failure resolves to
    * { ok: false, status: 0, body: null }.
+   * T70: `origin` is the API origin the last /api/cloud snapshot showed; when it is a string it is
+   * sent along, so the plugin refuses (409 "stale") a code typed against another server.
    */
-  async submitPairCode(code) {
+  async submitPairCode(code, origin) {
     const base = await this._cloudApiBase();
     if (!base) return { ok: false, status: 0, body: null };
     try {
       const resp = await fetch(`${base}/api/pair`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ code }),
+        body: JSON.stringify(typeof origin === "string" ? { code, origin } : { code }),
       });
       let body = null;
       const contentType = resp.headers.get("content-type") || "";
@@ -791,7 +807,10 @@ export class VolumioAdapter {
         console.warn("[volumio-adapter] WebSocket error:", err);
       });
 
-      ws.addEventListener("close", () => {
+      ws.addEventListener("close", (evt) => {
+        // A socket this adapter already dropped (and replaced) must not tear down its successor.
+        if (this._ws !== ws) return;
+        this._lastCloseCode = evt && typeof evt.code === "number" ? evt.code : 0;
         this._handleConnectionLost();
       });
     });
@@ -855,6 +874,16 @@ export class VolumioAdapter {
   _onHandshakeAck() {
     this._handshakeComplete = true;
     this._reconnectAttempts = 0;
+    this._everConnected = true;
+    this._troubleReported = false;
+    this._fastRetryUsed = false;
+    if (this.onConnected) {
+      try {
+        this.onConnected();
+      } catch (err) {
+        console.error("[volumio-adapter] onConnected hook error:", err);
+      }
+    }
 
     if (this._connectTimer) {
       clearTimeout(this._connectTimer);
@@ -1125,17 +1154,61 @@ export class VolumioAdapter {
       this._fireState(next);
     }
 
+    const closeCode = this._lastCloseCode;
+    this._lastCloseCode = 0;
+    this._reportTrouble(closeCode);
+    // T70: 4401 = the device host ended this session's socket; one immediate retry (the shell's
+    // session check decides whether a sign-in round trip is needed), then the normal backoff.
+    if (closeCode === 4401 && !this._fastRetryUsed) {
+      this._fastRetryUsed = true;
+      this._scheduleReconnect(0);
+      return;
+    }
     this._scheduleReconnect();
   }
 
-  _scheduleReconnect() {
+  /**
+   * T70: tell the host page (once per episode) that the connection is in trouble: the first
+   * connect failed, two consecutive reconnects failed, or the device host closed the socket with
+   * 4401 (session ended) / 4503 (session check unavailable). An episode ends at the next ack.
+   */
+  _reportTrouble(closeCode) {
+    if (!this.onConnectionTrouble || this._troubleReported) return;
+    const trouble =
+      !this._everConnected || this._reconnectAttempts >= 2 || closeCode === 4401 || closeCode === 4503;
+    if (!trouble) return;
+    this._troubleReported = true;
+    try {
+      this.onConnectionTrouble({ attempt: this._reconnectAttempts, closeCode });
+    } catch (err) {
+      console.error("[volumio-adapter] onConnectionTrouble hook error:", err);
+    }
+  }
+
+  /**
+   * T70: reconnect now (page resumed, network back) when not connected: drops any pending backoff
+   * and resets it. A socket that is still opening is left alone.
+   */
+  reconnectNow() {
+    if (this._shuttingDown || this._handshakeComplete || this._ws) return;
+    if (this._reconnectTimer) {
+      clearTimeout(this._reconnectTimer);
+      this._reconnectTimer = null;
+    }
+    this._reconnectAttempts = 0;
+    this._open().catch(() => {
+      // Failure already logged; next attempt scheduled by close handler.
+    });
+  }
+
+  _scheduleReconnect(delayOverride) {
     if (this._shuttingDown) return;
     if (this._reconnectTimer) return;
 
-    const delay = Math.min(
-      RECONNECT_BASE_MS * Math.pow(2, this._reconnectAttempts),
-      RECONNECT_MAX_MS
-    );
+    const delay =
+      typeof delayOverride === "number"
+        ? delayOverride
+        : Math.min(RECONNECT_BASE_MS * Math.pow(2, this._reconnectAttempts), RECONNECT_MAX_MS);
     this._reconnectAttempts += 1;
 
     console.info(

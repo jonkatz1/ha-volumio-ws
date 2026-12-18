@@ -1,0 +1,100 @@
+/**
+ * Cloud pairing labels (T70, T70-DESIGN.md §8.2) — pure functions, no Lit, so the settings panel
+ * and the tests share one table.
+ *
+ * Input is the litgui-tunnel wrapper's status snapshot from the plugin's GET /api/cloud
+ * ({ state, detail, deviceId, name?, origin? }). The detail strings are the wrapper's own
+ * (T72, frozen for the .26 test); an unknown detail falls back to "Error: <detail>" and an unknown
+ * state to its raw name, so a future wrapper never renders a blank row.
+ */
+
+const STATE_LABELS = {
+  unavailable: "Cloud service not running",
+  idle: "Not paired",
+  starting: "Starting…",
+  claiming: "Pairing…",
+  "waiting-tunnel": "Paired — connecting…",
+  running: "Connected",
+  revoked: "Access revoked — re-pair to restore",
+  unsupported: "Remote access isn't supported on this device (unsupported processor).",
+  server_mismatch:
+    "This device is set up for a different LitGUI server. Remote access is paused; your pairing is kept.",
+};
+
+const CODE_INVALID =
+  "That code isn't valid. It may have expired (codes last 15 minutes) or already been used, or your email isn't verified yet. Get a new code from your dashboard.";
+
+// Wrapper error details -> user copy. Exact strings first, then prefixes.
+const ERROR_EXACT = {
+  "claim failed HTTP 400": CODE_INVALID,
+  "claim failed HTTP 429": "Too many attempts. Wait a minute, then try again.",
+  "pairing code expired -- enter a new one":
+    "That code expired before it could be used. Get a new one from your dashboard.",
+  "enter the pairing code again": "Enter the pairing code again.",
+  "pairing code was for another server -- enter it again": "Enter the pairing code again.",
+  "claim prep failed (invalid code)": "That code isn't valid. Check it and try again.",
+  "401 pre-first-fetch":
+    "The server didn't recognise this device right after pairing. Remove it on your dashboard and pair again.",
+};
+
+/** Wrapper state, with null / missing state collapsed to "unavailable". */
+export function cloudState(status) {
+  return status && status.state ? status.state : "unavailable";
+}
+
+function errorLabel(detail) {
+  if (Object.prototype.hasOwnProperty.call(ERROR_EXACT, detail)) return ERROR_EXACT[detail];
+  const http = /^claim failed HTTP (\d{3})$/.exec(detail);
+  if (http) return `Couldn't reach the LitGUI server (HTTP ${http[1]}). Try again shortly.`;
+  if (detail.startsWith("pairing not confirmed -- ")) {
+    return "Pairing wasn't confirmed. Enter the code again, or get a new one.";
+  }
+  return "Error: " + (detail || "unknown");
+}
+
+/** The one-line description under "Remote access". */
+export function cloudStateLabel(status) {
+  const state = cloudState(status);
+  const detail = status && typeof status.detail === "string" ? status.detail : "";
+  if (state === "error") return errorLabel(detail);
+  if (state === "revoked" && detail.startsWith("verifying with server")) {
+    return "Verifying access with the server…";
+  }
+  // T57: a running status carries the dashboard-assigned device name (Lit text interpolation
+  // escapes it); no-name running falls through to the plain "Connected" label.
+  if (state === "running" && status && status.name) return 'Connected as "' + status.name + '"';
+  return STATE_LABELS[state] || state;
+}
+
+/** Status dot class. */
+export function cloudDotClass(status) {
+  const state = cloudState(status);
+  const detail = status && typeof status.detail === "string" ? status.detail : "";
+  if (state === "revoked" && detail.startsWith("verifying with server")) return "dot-amber";
+  const DOTS = {
+    running: "dot-green",
+    starting: "dot-amber",
+    claiming: "dot-amber",
+    "waiting-tunnel": "dot-amber",
+    revoked: "dot-red",
+    error: "dot-red",
+    server_mismatch: "dot-red",
+  };
+  // idle, unavailable, unsupported and unknown states read as inactive grey.
+  return DOTS[state] || "dot-grey";
+}
+
+/**
+ * Message for a refused POST /api/pair ({ ok, status, body } from submitPairCode). The plugin
+ * answers 409 { state } when it isn't waiting for a code (or the API origin changed), 415/400 for
+ * a malformed request, 500 when it could not store the code.
+ */
+export function pairErrorMessage(result) {
+  const status = result ? result.status : 0;
+  const state = result && result.body ? result.body.state : undefined;
+  if (status === 409 && state === "stale") return "The pairing server changed. Try again.";
+  if (status === 409) return "Pairing isn't available right now. Try again in a few seconds.";
+  if (status === 400 || status === 415) return "That code isn't valid. Check it and try again.";
+  if (status >= 500) return "The device couldn't save the code. Try again.";
+  return "Couldn't reach the device's pairing service. Try again.";
+}

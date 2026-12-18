@@ -15,6 +15,7 @@ import { detectQuality } from "./utils/quality-utils.js";
 import { resolveArt } from "./utils/format-utils.js";
 import { safeGet, safeSet, safeRemove } from "./utils/storage-utils.js";
 import { createAdapter } from "./adapters/index.js";
+import { pairErrorMessage } from "./utils/cloud-labels.js";
 import { APP_VERSION } from "./version.js";
 import "./components/litgui-icon.js";
 import "./components/top-bar.js";
@@ -640,14 +641,16 @@ class VolumioPanel extends LitElement {
     super();
     // Mode detection: standalone host page sets the `standalone` attribute
     // on <volumio-panel>. HA panel registration sets no such attribute.
-    // T57: cloud mode — the cloud-host attribute carries the tunnel
-    // hostname ({uuid}.litgui.com). Validated HERE, not just by the host
-    // page: a malformed or crafted attribute must not point the adapter
-    // anywhere (regex mirrors the tunnel-auth Worker's anchored UUIDv4).
-    const cloudHost = this.getAttribute("cloud-host") || "";
+    // T57/T70: cloud mode — the cloud-host attribute carries the device
+    // host ({uuid}.litgui.app / {uuid}.litgui.dev) the Worker-served shell
+    // runs on. Validated HERE, not just by the host page: it must be an
+    // anchored UUIDv4 device host AND the page's own host, so the panel can
+    // only ever talk to its own origin (one bundle serves both envs).
+    const cloudHost = (this.getAttribute("cloud-host") || "").toLowerCase();
     this._cloudHost =
-      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.litgui\.com$/i.test(cloudHost)
-        ? cloudHost.toLowerCase()
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.litgui\.(app|dev)$/.test(cloudHost) &&
+      cloudHost === window.location.host.toLowerCase()
+        ? cloudHost
         : null;
     if (cloudHost && !this._cloudHost) {
       console.error("[volumio-panel] Invalid cloud-host attribute — panel inert:", cloudHost);
@@ -787,12 +790,19 @@ class VolumioPanel extends LitElement {
     // 443, no port suffix. else-if: the hostname:3000 standalone path
     // below must be unreachable in cloud mode (S2).
     if (this._mode === "cloud") {
+      // T70: connection state for the shell (bubbling, composed): cloud-connected after every
+      // handshake, cloud-connection-trouble once per episode, litgui-unauthorized on a REST 401.
+      const emit = (type, detail) =>
+        this.dispatchEvent(new CustomEvent(type, { bubbles: true, composed: true, detail }));
+      this._adapter.onConnected = () => emit("cloud-connected", {});
+      this._adapter.onConnectionTrouble = (info) => emit("cloud-connection-trouble", info);
+      this._adapter.onUnauthorized = () => emit("litgui-unauthorized", {});
       this._adapter
         .connect({ host: this._cloudHost })
         .catch((err) => {
           console.error("[volumio-panel] Cloud adapter connect failed:", err);
-          // T57: surface the failure to the host page (player/index.html
-          // renders an error card). Composed so it crosses the shadow root.
+          // T57: surface the failure to the host page (the device-host
+          // shell checks the session). Composed so it crosses the shadow root.
           this.dispatchEvent(
             new CustomEvent("cloud-connect-failed", {
               bubbles: true,
@@ -2573,7 +2583,11 @@ class VolumioPanel extends LitElement {
     const { code } = e.detail || {};
     this._cloudPairPending = true;
     this._cloudPairError = "";
-    const result = await this._adapter.submitPairCode(code);
+    // T70: send the API origin the status snapshot showed (the plugin answers 409 "stale" if the
+    // device has since been pointed at another server).
+    const origin =
+      this._cloudStatus && typeof this._cloudStatus.origin === "string" ? this._cloudStatus.origin : undefined;
+    const result = await this._adapter.submitPairCode(code, origin);
     if (result && result.ok) {
       this._pairSubmittedAt = Date.now();
       // Optimistic: the wrapper hasn't seen the code file yet — render
@@ -2585,12 +2599,9 @@ class VolumioPanel extends LitElement {
       };
       this._fetchCloudStatus();
     } else {
-      const status = result ? result.status : 0;
-      const bodyError = result && result.body ? result.body.error : "";
-      let fallback = "Pairing failed";
-      if (status === 409) fallback = "Pairing not available right now";
-      else if (status === 400) fallback = "Invalid code";
-      this._cloudPairError = bodyError || fallback;
+      this._cloudPairError = pairErrorMessage(result);
+      // 409 (not waiting for a code / origin changed): show the device's current state.
+      if (result && result.status === 409) this._fetchCloudStatus();
     }
     this._cloudPairPending = false;
   }

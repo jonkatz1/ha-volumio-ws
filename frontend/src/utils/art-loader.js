@@ -119,6 +119,11 @@ async function fetchToBlobUrl(url, timeoutMs) {
   try {
     const resp = await fetch(url, { signal: controller.signal });
     if (!resp.ok) {
+      // T70: on the cloud device host a 401 means the __Host-lgd session ended; the shell checks
+      // /__litgui/session. Inert in standalone/HA, where art is never answered 401.
+      if (resp.status === 401 && typeof document !== "undefined") {
+        document.dispatchEvent(new CustomEvent("litgui-unauthorized"));
+      }
       throw new Error("loadArt: HTTP " + resp.status + " for " + url);
     }
     const blob = await resp.blob();

@@ -13,6 +13,7 @@
 import { LitElement, html, css } from "lit";
 import { unsafeHTML } from "lit/directives/unsafe-html.js";
 import { iconDark } from "../assets/branding/index.js";
+import { cloudState, cloudStateLabel, cloudDotClass } from "../utils/cloud-labels.js";
 
 class VolumioSettingsPanel extends LitElement {
   static get properties() {
@@ -589,48 +590,18 @@ class VolumioSettingsPanel extends LitElement {
     e.target.value = "";
   }
 
-  // Wrapper state, with null / missing state collapsed to "unavailable"
-  // so the mapping below never sees a blank.
+  // T70: one label/dot table (utils/cloud-labels.js, §8.2 of T70-DESIGN.md): starting,
+  // unsupported, server_mismatch, "verifying with server", and user copy for claim failures.
   _cloudState() {
-    return this.cloudStatus && this.cloudStatus.state
-      ? this.cloudStatus.state
-      : "unavailable";
+    return cloudState(this.cloudStatus);
   }
 
   _cloudStateLabel() {
-    const state = this._cloudState();
-    if (state === "error") {
-      return "Error: " + ((this.cloudStatus && this.cloudStatus.detail) || "unknown");
-    }
-    // T57: a running status carries the dashboard-assigned device name.
-    // Rendered via Lit text interpolation (auto-escaped); no-name
-    // running falls through to the plain "Connected" label.
-    if (state === "running" && this.cloudStatus && this.cloudStatus.name) {
-      return 'Connected as "' + this.cloudStatus.name + '"';
-    }
-    const LABELS = {
-      unavailable: "Cloud service not running",
-      idle: "Not paired",
-      claiming: "Pairing…",
-      "waiting-tunnel": "Paired — connecting…",
-      running: "Connected",
-      revoked: "Access revoked — re-pair to restore",
-    };
-    // Unknown states fall through as-is — future wrapper states show
-    // their raw name rather than a blank row.
-    return LABELS[state] || state;
+    return cloudStateLabel(this.cloudStatus);
   }
 
   _cloudDotClass() {
-    const DOTS = {
-      running: "dot-green",
-      claiming: "dot-amber",
-      "waiting-tunnel": "dot-amber",
-      revoked: "dot-red",
-      error: "dot-red",
-    };
-    // idle, unavailable, and unknown states all read as inactive grey.
-    return DOTS[this._cloudState()] || "dot-grey";
+    return cloudDotClass(this.cloudStatus);
   }
 
   _onPairInput(e) {
