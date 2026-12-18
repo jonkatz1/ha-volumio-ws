@@ -54,6 +54,19 @@ const FRESH_STATE_MS = 2500;      // alive but no pushState by then -> ask again
 const WS_CLOSING = 2;             // WebSocket.CLOSING (CLOSED = 3)
 const HELD_COMMAND_MS = 5000;     // a tap held while stale is dropped after this
 
+// T70-L: opt-in wake trace. localStorage["litgui.debug"] = "wake" turns it on (read at connect and
+// whenever the page becomes visible): timestamped console lines from the page waking up to the
+// first fresh pushState. Off by default; console only, nothing is sent anywhere.
+const WAKE_TRACE_KEY = "litgui.debug";
+
+function wakeTraceEnabled() {
+  try {
+    return typeof localStorage !== "undefined" && localStorage.getItem(WAKE_TRACE_KEY) === "wake";
+  } catch {
+    return false; // storage blocked
+  }
+}
+
 // Synthetic device ID for the single-device standalone case
 const STANDALONE_DEVICE_ID = "local";
 
@@ -223,6 +236,11 @@ export class VolumioAdapter {
     this._staleListeners = new Set();
     this._held = new Map(); // kind -> { event, data, uri, timer }; insertion order = tap order
 
+    // T70-L: wake trace (see wakeTraceEnabled). Times are relative to the last wake (_traceT0).
+    this._trace = false;
+    this._traceT0 = 0;
+    this._openedAt = 0;               // Date.now() when the current socket was created
+
     // Connect promise — resolved when "40" handshake ack arrives
     this._connectResolve = null;
     this._connectReject = null;
@@ -258,8 +276,17 @@ export class VolumioAdapter {
     this._baseUrl = this._httpBase();
     this._shuttingDown = false;
     this._reconnectAttempts = 0;
+    this._trace = wakeTraceEnabled();
+    this._traceT0 = Date.now();
     this._listenForResume(true);
     return this._open();
+  }
+
+  /** T70-L: one wake-trace line (no-op unless the trace is on). */
+  _wt(msg) {
+    if (!this._trace) return;
+    const now = Date.now();
+    console.info(`[litgui wake] +${now - this._traceT0}ms ${msg} @${new Date(now).toISOString().slice(11, 23)}`);
   }
 
   /** HTTP origin for REST, albumart, cloud-config. Subclass override point. */
@@ -663,8 +690,15 @@ export class VolumioAdapter {
     const now = Date.now();
     for (const [kind, entry] of held) {
       clearTimeout(entry.timer);
-      if (now > entry.expiresAt) continue;
-      if (kind === "seek" && (entry.uri !== this._state?.uri || entry.pos !== this._state?.position)) continue;
+      if (now > entry.expiresAt) {
+        this._wt(`held ${entry.event} dropped (older than ${HELD_COMMAND_MS}ms)`);
+        continue;
+      }
+      if (kind === "seek" && (entry.uri !== this._state?.uri || entry.pos !== this._state?.position)) {
+        this._wt("held seek dropped (another track now)");
+        continue;
+      }
+      this._wt(`held ${entry.event} sent`);
       this._send(entry.event, entry.data);
     }
   }
@@ -685,6 +719,7 @@ export class VolumioAdapter {
   _setStale(stale) {
     if (this._stale === stale) return;
     this._stale = stale;
+    this._wt(stale ? "stale (taps held)" : "fresh state shown");
     for (const cb of this._staleListeners) {
       try {
         cb(stale);
@@ -895,6 +930,8 @@ export class VolumioAdapter {
       }
 
       this._ws = ws;
+      this._openedAt = Date.now();
+      this._wt("socket opening");
       this._handshakeComplete = false;
       this._connectResolve = resolve;
       this._connectReject = reject;
@@ -912,6 +949,10 @@ export class VolumioAdapter {
         this._failPendingConnect(new Error(msg));
       }, HANDSHAKE_TIMEOUT_MS);
 
+      ws.addEventListener("open", () => {
+        if (this._ws === ws) this._wt(`socket open (${Date.now() - this._openedAt}ms after opening)`);
+      });
+
       ws.addEventListener("message", (evt) => {
         if (typeof evt.data === "string") this._onMessage(evt.data);
       });
@@ -924,6 +965,7 @@ export class VolumioAdapter {
         // A socket this adapter already dropped (and replaced) must not tear down its successor.
         if (this._ws !== ws) return;
         const code = evt && typeof evt.code === "number" ? evt.code : 0;
+        this._wt(`socket closed, code ${code} (${Date.now() - this._openedAt}ms after opening)`);
         this._lastCloseCode = code;
         // T70-W round 2: a resume / recovery that found this socket closing waited for this event
         // (and its code). The device host's session codes keep their own retry (4401 fast retry,
@@ -941,10 +983,12 @@ export class VolumioAdapter {
     const packetType = raw[0];
 
     if (packetType === "0") {
+      this._wt("EIO open packet");
       this._parseOpenPacket(raw);
       return;
     }
     if (raw === "40") {
+      this._wt("namespace connected (40)");
       this._onHandshakeAck();
       return;
     }
@@ -959,6 +1003,7 @@ export class VolumioAdapter {
       if (this._probeTimer) {
         clearTimeout(this._probeTimer);
         this._probeTimer = null;
+        this._wt("pong: socket alive, waiting for the fresh state");
         this._awaitFresh();
       }
       return;
@@ -1025,6 +1070,7 @@ export class VolumioAdapter {
     this._startPingLoop();
 
     // Mirror coordinator._on_connect — request initial state + sources.
+    this._wt("getState sent");
     this._emit("getState");
     this._emit("getBrowseSources");
     // T70-W round 2: after a reconnect the stale mark lifts only with a pushState: bound the wait.
@@ -1082,6 +1128,7 @@ export class VolumioAdapter {
     data._receivedAt = new Date().toISOString();
     this._state = data;
     this._firstPushStateReceived = true;
+    if (this._stale) this._wt(`pushState "${data.title || ""}"${this._pageHidden() ? " (page hidden)" : ""}`);
     this._clearProbe(); // T70-W: alive, and fresh
     this._freshFailures = 0;
 
@@ -1277,6 +1324,7 @@ export class VolumioAdapter {
   _handleConnectionLost(reconnectIn) {
     if (this._shuttingDown) return;
     const wasConnected = this._handshakeComplete;
+    this._wt(`connection lost${reconnectIn === undefined ? "" : ` (reconnect in ${reconnectIn}ms wanted)`}`);
 
     this._handshakeComplete = false;
     this._stopPingLoop();
@@ -1361,8 +1409,15 @@ export class VolumioAdapter {
   }
 
   _onVisibilityChange = () => {
-    if (this._pageHidden()) this._setStale(true);
-    else this._onResumeEvent();
+    if (this._pageHidden()) {
+      this._wt("page hidden");
+      this._setStale(true);
+      return;
+    }
+    this._trace = wakeTraceEnabled();
+    this._traceT0 = Date.now();
+    this._wt("page visible");
+    this._onResumeEvent({ type: "visibilitychange" });
   };
 
   /**
@@ -1373,8 +1428,13 @@ export class VolumioAdapter {
    */
   _onResumeEvent = (e) => {
     if (this._shuttingDown || this._pageHidden()) return;
+    if (e?.type === "pageshow" && this._trace) {
+      this._traceT0 = Date.now();
+      this._wt(`pageshow${e.persisted ? " (bfcache)" : ""}`);
+    }
     const since = Date.now() - this._lastResumeAt;
     if (since < RESUME_DEBOUNCE_MS) {
+      this._wt(`${e?.type || "resume"} folded into the ${RESUME_DEBOUNCE_MS}ms debounce`);
       if (e?.type === "online") this._trailOnline = true;
       if (!this._resumeTrailTimer) {
         this._resumeTrailTimer = setTimeout(() => {
@@ -1384,6 +1444,7 @@ export class VolumioAdapter {
           if (this._shuttingDown || this._pageHidden()) return;
           if (this._handshakeComplete ? this._stale : online) {
             this._lastResumeAt = Date.now();
+            this._wt("trailing resume check");
             this._resume();
           }
         }, RESUME_DEBOUNCE_MS - since);
@@ -1391,6 +1452,7 @@ export class VolumioAdapter {
       return;
     }
     this._lastResumeAt = Date.now();
+    this._wt(`resume (${e?.type || "resume"})`);
     this._resume();
   };
 
@@ -1402,23 +1464,27 @@ export class VolumioAdapter {
    */
   _resume() {
     if (!this._handshakeComplete || !this._ws) {
+      this._wt(`not connected (socket ${this._ws ? `readyState ${this._ws.readyState}, ${Date.now() - this._openedAt}ms old` : "none"}) -> reconnect now`);
       this.reconnectNow();
       return;
     }
     // Verification starts here: from now on taps are held (round 3: also when deferring below).
     this._setStale(true);
     if (this._ws.readyState >= WS_CLOSING) {
+      this._wt("socket closing -> wait for its close event");
       // Round 5: a resume never shortens a backoff a recovery already chose for this close.
       if (this._afterCloseDelay === null) this._afterCloseDelay = 0;
       return;
     }
     if (this._probeTimer || this._freshTimer) return; // verification already under way
+    this._wt("probe: getState + ping on the open socket");
     if (!this._send("getState") || !this._sendRaw("2")) {
       this._reconnectFresh();
       return;
     }
     this._probeTimer = setTimeout(() => {
       this._probeTimer = null;
+      this._wt(`probe deadline: no pong / pushState within ${RESUME_PROBE_MS}ms`);
       console.warn(`[volumio-adapter] no answer ${RESUME_PROBE_MS}ms after resume — reconnecting`);
       this._reconnectFresh();
     }, RESUME_PROBE_MS);
@@ -1468,6 +1534,7 @@ export class VolumioAdapter {
   _reconnectFresh(delay = 0) {
     if (this._shuttingDown) return;
     this._clearProbe();
+    this._wt(`replacing the socket, reconnect in ${delay}ms`);
     const ws = this._ws;
     if (ws && ws.readyState >= WS_CLOSING) {
       // Closing on its own meanwhile: let its close handler run with its code and then apply
@@ -1524,6 +1591,7 @@ export class VolumioAdapter {
     console.info(
       `[volumio-adapter] Reconnecting in ${delay}ms (attempt ${this._reconnectAttempts})`
     );
+    this._wt(`reconnect scheduled in ${delay}ms (attempt ${this._reconnectAttempts})`);
 
     this._reconnectTimer = setTimeout(() => {
       this._reconnectTimer = null;
