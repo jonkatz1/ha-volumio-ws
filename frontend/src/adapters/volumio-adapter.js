@@ -255,6 +255,11 @@ export class VolumioAdapter {
     this._wakeRetryPending = false;   // the pending reconnect timer is a wake retry
     this._authLatch = false;          // round 3: a 4401 / 4503 since the last handshake: no wake retries
     this._verifyArmedAt = 0;          // round 3: Date.now() when the probe / fresh-state timer was armed
+    // Round 4: pings sent / pongs received on the current socket, and the resume probe's ping number:
+    // only the pong to THAT ping proves the socket alive (an older one can be buffered).
+    this._pingSeq = 0;
+    this._pongSeq = 0;
+    this._probeSeq = 0;
 
     // Connect promise — resolved when "40" handshake ack arrives
     this._connectResolve = null;
@@ -703,6 +708,9 @@ export class VolumioAdapter {
    * and a seek aimed at another queue entry are dropped.
    */
   _flushHeld() {
+    // Round 4: nothing goes out on a socket that cannot carry it; the taps stay held (until they
+    // expire, or the next verified socket).
+    if (!this._ws || this._ws.readyState !== WebSocket.OPEN || !this._handshakeComplete) return;
     const held = [...this._held.entries()];
     this._held.clear();
     const now = Date.now();
@@ -950,6 +958,9 @@ export class VolumioAdapter {
       this._ws = ws;
       this._openedAt = Date.now();
       this._lastTxAt = this._openedAt; // the server's heartbeat runs from the connection
+      this._pingSeq = 0;
+      this._pongSeq = 0;
+      this._probeSeq = 0;
       this._wt("socket opening");
       this._handshakeComplete = false;
       this._connectResolve = resolve;
@@ -1022,14 +1033,16 @@ export class VolumioAdapter {
       return;
     }
     if (packetType === "3") {
+      this._pongSeq += 1;
       // PONG — clear the pong-timeout watchdog.
       if (this._pongTimer) {
         clearTimeout(this._pongTimer);
         this._pongTimer = null;
       }
-      // T70-W: a pong proves a resume probe's socket alive (so does a pushState); the fresh state
-      // must still follow (_awaitFresh). Other frames prove nothing.
-      if (this._probeTimer) {
+      // T70-W: a pong proves a resume probe's socket alive; the fresh state must still follow
+      // (_awaitFresh). Round 4: only the pong to the probe's own ping (pongs come in ping order):
+      // a pong to an earlier ping may have been buffered while the page was frozen.
+      if (this._probeTimer && this._pongSeq >= this._probeSeq) {
         clearTimeout(this._probeTimer);
         this._probeTimer = null;
         this._wt("pong: socket alive, waiting for the fresh state");
@@ -1160,17 +1173,32 @@ export class VolumioAdapter {
     data._receivedAt = new Date().toISOString();
     this._state = data;
     this._firstPushStateReceived = true;
-    if (this._stale) this._wt(`pushState "${data.title || ""}"${this._pageHidden() ? " (page hidden)" : ""}`);
-    this._clearProbe(); // T70-W: alive, and fresh
-    this._freshFailures = 0;
+    // Round 4: while the resume probe is unanswered (or the socket is closing), a pushState proves
+    // nothing: the browser may have buffered it before the page froze, on a socket that is dead
+    // now. It is shown, but verification goes on and held taps stay held. The probe pings BEFORE
+    // it asks for the state, so the server's answer to that getState comes after the probe's pong:
+    // the first pushState after that pong is fresh.
+    const unverified = !!this._probeTimer || (!!this._ws && this._ws.readyState >= WS_CLOSING);
+    if (this._stale) this._wt(`pushState "${data.title || ""}"${this._pageHidden() ? " (page hidden)" : ""}${unverified ? " (before the probe's pong: not fresh)" : ""}`);
+    if (!unverified) {
+      this._clearProbe(); // T70-W: alive, and fresh
+      this._freshFailures = 0;
+    }
 
     const next = normalizeState(this._state, this._baseUrl);
     if (stateChanged(this._lastState, next)) {
       this._lastState = next;
       this._fireState(next);
     }
-    // T70-W: the first pushState while the page is visible is fresh; held commands go out now.
-    if (this._stale && !this._pageHidden()) this._setStale(false);
+    // T70-W: the first verified pushState while the page is visible is fresh; held commands go out
+    // now. Round 4: they go out once, on a socket proven alive after the wake. Exactly-once beyond
+    // that is not possible here: Volumio's events carry no request id or acknowledgement, so if the
+    // socket dies right after the send, "never reached the server" and "processed, reply lost" look
+    // the same, and a resend could repeat a next / prev (T70-W: never twice). The loss window is
+    // bounded by that proof: from the probe's pong (and the state that answered the post-wake
+    // getState) to the server receiving the tap, about one round trip, the same exposure as a tap
+    // on a connection that never slept.
+    if (!unverified && this._stale && !this._pageHidden()) this._setStale(false);
   }
 
   _onPushQueue(data) {
@@ -1317,7 +1345,7 @@ export class VolumioAdapter {
         this._stopPingLoop();
         return;
       }
-      const sent = this._sendRaw("2");
+      const sent = this._sendPing();
       if (!sent) {
         this._stopPingLoop();
         return;
@@ -1335,6 +1363,13 @@ export class VolumioAdapter {
         this._handleConnectionLost();
       }, this._pingTimeoutMs);
     }, intervalMs);
+  }
+
+  /** Round 4: one EIO ping, numbered (see _pingSeq). */
+  _sendPing() {
+    if (!this._sendRaw("2")) return false;
+    this._pingSeq += 1;
+    return true;
   }
 
   _stopPingLoop() {
@@ -1553,7 +1588,7 @@ export class VolumioAdapter {
           if (this._handshakeComplete ? this._stale : online) {
             this._lastResumeAt = Date.now();
             this._wt("trailing resume check");
-            this._resume();
+            this._resume(online ? "online" : "trail");
           }
         }, RESUME_DEBOUNCE_MS - since);
       }
@@ -1561,7 +1596,7 @@ export class VolumioAdapter {
     }
     this._lastResumeAt = Date.now();
     this._wt(`resume (${e?.type || "resume"})`);
-    this._resume();
+    this._resume(e?.type || "resume");
   };
 
   /**
@@ -1571,9 +1606,17 @@ export class VolumioAdapter {
    * left to its close handler (its code matters: 4401). Not connected: reconnectNow().
    * T70-L: a socket the server has certainly dropped by the engine.io heartbeat is replaced at
    * once (no probe).
+   * @param {string} [reason] the event: "visibilitychange", "pageshow", "focus", "online", "trail"
    */
-  _resume() {
+  _resume(reason) {
     if (!this._handshakeComplete || !this._ws) {
+      // Round 4: a session close's auth backoff, once scheduled, is kept: a wake (or focus) does
+      // not cancel it, reset the attempt count or open at once. Only a network change (`online`)
+      // may still try now, as T70-W round 2 decided.
+      if (this._authLatch && this._reconnectTimer && reason !== "online") {
+        this._wt(`not connected; the auth backoff is pending -> kept (${reason})`);
+        return;
+      }
       this._wt(`not connected (socket ${this._ws ? `readyState ${this._ws.readyState}, ${Date.now() - this._openedAt}ms old` : "none"}) -> reconnect now`);
       this.reconnectNow();
       return;
@@ -1613,11 +1656,14 @@ export class VolumioAdapter {
       this._reconnectFresh();
       return;
     }
-    this._wt("probe: getState + ping on the open socket");
-    if (!this._send("getState") || !this._sendRaw("2")) {
+    // Round 4: ping first, then getState: the pong to THIS ping proves the socket alive, and the
+    // state answering this getState then arrives after it (frames before it may be buffered).
+    this._wt("probe: ping + getState on the open socket");
+    if (!this._sendPing() || !this._send("getState")) {
       this._reconnectFresh();
       return;
     }
+    this._probeSeq = this._pingSeq;
     this._verifyArmedAt = Date.now();
     this._probeTimer = setTimeout(() => {
       this._probeTimer = null;
@@ -1652,7 +1698,10 @@ export class VolumioAdapter {
     } catch {
       // ignore
     }
+    // Round 4: under a session close's auth backoff the replacement keeps the attempt count.
+    const attempts = this._reconnectAttempts;
     this.reconnectNow();
+    if (this._authLatch) this._reconnectAttempts = attempts;
     if (carry) {
       const { _connectResolve: resolve, _connectReject: reject } = this;
       this._connectResolve = (v) => {
