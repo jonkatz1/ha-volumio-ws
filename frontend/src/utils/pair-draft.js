@@ -7,8 +7,20 @@
  *   - the origin is captured when code ENTRY starts (empty -> non-empty) and never changes for the
  *     life of the draft (submit does not re-tag it);
  *   - when a different origin is confirmed, or the plugin answers "stale", the draft is cleared and a new
- *     code must be entered (it has to come from the new server's dashboard).
+ *     code must be entered (it has to come from the new server's dashboard);
+ *   - round 5: a draft begun while NO origin was shown is never submitted as is and never silently
+ *     takes the latest origin. Its text is kept; once a status names a server, the user must confirm
+ *     the code for that named server (confirm()) before it can be submitted.
  */
+/** The server a confirmation button names: the origin's host (e.g. "litgui.com"). */
+export function pairServerName(origin) {
+  try {
+    return new URL(origin).host;
+  } catch {
+    return String(origin);
+  }
+}
+
 export class PairDraft {
   constructor() {
     this.code = "";
@@ -37,7 +49,7 @@ export class PairDraft {
    * confirmed: the snapshot carries an origin and the draft was entered under another one. A
    * snapshot without an origin (the adapter's fallback for a failed poll, an older plugin) proves
    * nothing and keeps the draft (round 4). A draft entered while no origin was shown keeps no
-   * origin and is submitted without one. Returns true when the draft was cleared.
+   * origin until the user confirms a named server (round 5). Returns true when the draft was cleared.
    */
   observe(status) {
     const shown = PairDraft.originOf(status);
@@ -46,8 +58,22 @@ export class PairDraft {
     return true;
   }
 
-  /** The /api/pair submission ({ code, origin }); the draft keeps its origin. */
+  /** The draft has text but no server: a status now names one, and the user must confirm it. */
+  needsConfirmation(status) {
+    return !!this.code.trim() && this.origin === undefined && PairDraft.originOf(status) !== undefined;
+  }
+
+  /** The user confirmed the code for the server `status` names (an explicit action, never a poll). */
+  confirm(status) {
+    if (this.needsConfirmation(status)) this.origin = PairDraft.originOf(status);
+  }
+
+  canSubmit() {
+    return !!this.code.trim() && this.origin !== undefined;
+  }
+
+  /** The /api/pair submission ({ code, origin }), or null while the draft names no server. */
   submit() {
-    return { code: this.code, origin: this.origin };
+    return this.canSubmit() ? { code: this.code, origin: this.origin } : null;
   }
 }

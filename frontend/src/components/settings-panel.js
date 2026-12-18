@@ -14,7 +14,7 @@ import { LitElement, html, css } from "lit";
 import { unsafeHTML } from "lit/directives/unsafe-html.js";
 import { iconDark } from "../assets/branding/index.js";
 import { cloudState, cloudStateLabel, cloudDotClass, STALE_PAIR_MESSAGE } from "../utils/cloud-labels.js";
-import { PairDraft } from "../utils/pair-draft.js";
+import { PairDraft, pairServerName } from "../utils/pair-draft.js";
 
 class VolumioSettingsPanel extends LitElement {
   static get properties() {
@@ -502,10 +502,15 @@ class VolumioSettingsPanel extends LitElement {
               />
               <button
                 class="btn"
-                ?disabled=${!this._pairDraft.code.trim() || this.cloudPairPending}
+                ?disabled=${this.cloudPairPending || !(this._pairDraft.canSubmit() || this._pairDraft.needsConfirmation(this.cloudStatus))}
                 @click=${this._onPairClick}
-              >Pair</button>
+              >${this._pairDraft.needsConfirmation(this.cloudStatus) ? `Pair with ${pairServerName(this.cloudStatus.origin)}` : "Pair"}</button>
             </div>
+            ${this._pairDraft.needsConfirmation(this.cloudStatus) ? html`
+              <div class="setting-desc">This code will be sent to ${pairServerName(this.cloudStatus.origin)}. Pair only if it came from that server's dashboard.</div>
+            ` : this._pairDraft.code.trim() && !this._pairDraft.canSubmit() ? html`
+              <div class="setting-desc">Waiting for the device to report its LitGUI server…</div>
+            ` : ""}
             ${this.cloudPairError ? html`
               <div class="pair-error">${this.cloudPairError}</div>
             ` : ""}
@@ -622,9 +627,15 @@ class VolumioSettingsPanel extends LitElement {
     if (wasEmpty !== !this._pairDraft.code.trim()) this.requestUpdate();
   }
 
+  // T70 round 5: a draft typed while no server was shown is sent only after this click confirms the
+  // server the button names; it never silently takes the latest polled origin.
   _onPairClick() {
+    this._pairDraft.confirm(this.cloudStatus);
+    const detail = this._pairDraft.submit();
+    if (!detail) return;
+    this.requestUpdate();
     this.dispatchEvent(new CustomEvent("volumio-cloud-pair", {
-      detail: this._pairDraft.submit(),
+      detail,
       bubbles: true, composed: true,
     }));
   }
