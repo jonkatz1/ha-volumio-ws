@@ -2286,6 +2286,121 @@ case_arch_pins_match_release_digests() {
   done
 }
 
+# -- T71 B-1: token 402 lapsed ------------------------------------------------
+# Identity files as bytes (existence included): must never change while lapsed.
+ident_sum() {
+  local f
+  for f in device-id device.key claimed has-fetched store api-origin; do
+    if [ -e "$T/state/$f" ]; then echo "$f"; cat "$T/state/$f"; else echo "$f:absent"; fi
+  done | sha256sum | cut -d' ' -f1
+}
+# Every status write (state|detail) into $T/status.trace (no fetch tracing: combines with POLL_TRACE).
+STATUS_TRACE='eval "origs_$(declare -f status_write)"; status_write() { echo "$1|${2:-}" >> "$T/status.trace"; origs_status_write "$@"; }'
+set_access() { ctl access "{\"deviceId\":\"$(dev)\",\"access\":\"$1\"${2:+,\"retryAfter\":$2}}" > /dev/null; }
+# 1-based index of the first token request answered 402 (= its line in $T/polls).
+first_402() { grep '"ep":"token"' "$T/stub/requests.jsonl" | grep -n '"status":402' | head -n1 | cut -d: -f1; }
+
+case_t71_lapsed_first_fetch() {
+  WRAPPER_EXTRA="$POLL_TRACE"
+  pair_running || { bad "setup pair"; return; }
+  stop_wrapper
+  local before; before="$(ident_sum)"
+  set_access subscription_required
+  : > "$T/polls"
+  start_wrapper
+  check "first fetch 402 -> status lapsed, detail subscription_required" wait_for 30 eval 'state_is lapsed && [ "$(status_get detail)" = subscription_required ]'
+  check "keeps polling, no exit (no systemd restart loop)" wait_for 40 eval '[ "$(reqs token 402)" -ge 2 ] && wrapper_alive'
+  check "paced by the server's Retry-After 840 (got $(poll_delta 2))" in_range "$(poll_delta 2)" 840 846
+  check "no tunnel started while lapsed" test "$(cf_starts)" = 1
+  check "identity files byte-identical" test "$(ident_sum)" = "$before"
+  check "logged once per transition" test "$(grep -c 'Remote access suspended by the server (subscription_required)' "$T/wrapper.log")" = 1
+  set_access ok
+  check "next 200 -> tunnel starts, running" wait_for 40 eval 'cf_starts_at_least 2 && state_is running'
+  check "with that response's token" test "$(cf_last_token)" = "tok-$(dev)"
+  check "restoration logged" log_has "Remote access restored by the server"
+  check "identity still byte-identical" test "$(ident_sum)" = "$before"
+}
+
+case_t71_lapsed_recheck_stops_tunnel() {
+  WRAPPER_EXTRA="$POLL_TRACE"
+  pair_running || { bad "setup pair"; return; }
+  local before; before="$(ident_sum)"
+  set_access device_limit 300
+  check "recheck 402 -> cloudflared stopped, status lapsed / device_limit" wait_for 40 eval 'cf_none_running && state_is lapsed && [ "$(status_get detail)" = device_limit ]'
+  check "stop was SIGTERM-first (fake logs the stop)" grep -q "^stop pid=" "$FAKE_CF_LOG"
+  local k; k="$(first_402)"
+  check "next fetch only after the Retry-After (no immediate extra fetch)" wait_for 40 polls_at_least $(( k + 1 ))
+  check "  ... 300 s later (got $(poll_delta $(( k + 1 ))))" in_range "$(poll_delta $(( k + 1 )))" 300 306
+  check "no restart while lapsed" test "$(cf_starts)" = 1
+  check "identity files byte-identical" test "$(ident_sum)" = "$before"
+  check "wrapper alive" wrapper_alive
+  set_access ok
+  check "re-entitled: next 200 restarts the tunnel with that token, running" wait_for 40 eval 'cf_starts_at_least 2 && state_is running && [ "$(cf_last_token)" = "tok-$(dev)" ]'
+  check "no re-register, same device" test "$(reqs register)" = 1
+}
+
+case_t71_lapsed_confirm_revoke_not_cleared() {
+  WRAPPER_EXTRA="$POLL_TRACE"
+  pair_running || { bad "setup pair"; return; }
+  local before; before="$(ident_sum)"
+  script_token '[{"status":401,"body":{"error":"Unauthorized"}}]'
+  set_access subscription_required 120
+  check "401 then a 402 at the confirmation: revoke NOT confirmed" wait_for 40 log_has "Revoke NOT confirmed (402"
+  check "status lapsed, tunnel down" wait_for 10 eval 'state_is lapsed && cf_none_running'
+  check "identity kept (byte-identical), never cleared" test "$(ident_sum)" = "$before"
+  check "no 'Revoke CONFIRMED'" eval '! log_has "Revoke CONFIRMED"'
+  local k; k="$(first_402)"
+  check "token loop waits the 402's Retry-After before fetching" wait_for 40 polls_at_least $(( k + 1 ))
+  check "  ... 120 s (got $(poll_delta $(( k + 1 ))))" in_range "$(poll_delta $(( k + 1 )))" 120 126
+  set_access ok
+  check "resumes on 200" wait_for 40 eval 'cf_starts_at_least 2 && state_is running'
+}
+
+case_t71_402_without_flag_is_other() {
+  WRAPPER_EXTRA="$STATUS_TRACE"
+  pair_running || { bad "setup pair"; return; }
+  script_token '[{"status":402,"body":{"lapsed":true}},{"status":402,"body":{"lapsed":"true","code":"device_limit"}},{"status":402,"body":"{not json"},{"status":402,"body":{"lapsed":true,"code":7}},{"status":402,"body":{"error":"x","code":"device_limit"}}]'
+  check "five unflagged/malformed 402 rechecks consumed" wait_for 60 eval '[ "$(reqs token 402)" = 5 ]'
+  check "tunnel never touched (recheck 'other')" eval '[ "$(cf_starts)" = 1 ] && cf_running'
+  check "never treated as lapsed" eval '! log_has "Remote access suspended" && ! grep -q "^lapsed|" "$T/status.trace"'
+  stop_wrapper
+  script_token '[{"status":402,"body":{"error":"Payment required"}}]'
+  start_wrapper
+  check "first fetch: an unflagged 402 keeps today's 'other' path (exit 1)" wait_for 30 wrapper_exited
+  check "  exit code 1" test "$(exit_code)" = 1
+}
+
+case_t71_lapsed_retry_after_clamped() {
+  WRAPPER_EXTRA="$POLL_TRACE
+$STATUS_TRACE"
+  pair_running || { bad "setup pair"; return; }
+  stop_wrapper
+  : > "$T/polls"
+  local L='{"error":"Remote access suspended","code":"subscription_required","lapsed":true}'
+  script_token "[{\"status\":402,\"body\":$L,\"headers\":{\"Retry-After\":\"0\"}},{\"status\":402,\"body\":$L,\"headers\":{\"Retry-After\":\"99999\"}},{\"status\":402,\"body\":$L},{\"status\":402,\"body\":{\"error\":\"x\",\"code\":\"brand_new_reason\",\"lapsed\":true},\"headers\":{\"Retry-After\":\"90\"}}]"
+  start_wrapper
+  check "five fetches" wait_for 90 polls_at_least 5
+  check "Retry-After 0 -> 60 (got $(poll_delta 2))" in_range "$(poll_delta 2)" 60 66
+  check "Retry-After 99999 -> 3600 (got $(poll_delta 3))" in_range "$(poll_delta 3)" 3600 3606
+  check "absent -> RECHECK_INTERVAL (harness 20; got $(poll_delta 4))" in_range "$(poll_delta 4)" 20 26
+  check "Retry-After 90 honoured (got $(poll_delta 5))" in_range "$(poll_delta 5)" 90 96
+  check "unknown code -> detail 'suspended'" traced "lapsed|suspended"
+  check "running after the real 200" wait_for 30 eval 'cf_starts_at_least 2 && state_is running'
+}
+
+case_t71_inconclusive_while_lapsed_keeps_tunnel_down() {
+  WRAPPER_EXTRA="$POLL_TRACE"
+  pair_running || { bad "setup pair"; return; }
+  set_access subscription_required 60
+  check "lapsed at recheck, tunnel down" wait_for 40 eval 'state_is lapsed && cf_none_running'
+  script_token '[{"status":503,"body":{"error":"Service temporarily unavailable"},"headers":{"Retry-After":"5"}},{"status":503,"body":{"error":"Tunnel not provisioned","bound":true},"headers":{"Retry-After":"5"}}]'
+  check "two 503s answered while lapsed, then lapsed again" wait_for 60 eval '[ "$(reqs token 503)" -ge 2 ] && [ "$(reqs token 402)" -ge 2 ] && state_is lapsed'
+  check "tunnel never restarted on an inconclusive answer" eval '[ "$(cf_starts)" = 1 ] && cf_none_running'
+  check "identity kept" identity_intact
+  set_access ok
+  check "then 200 -> running" wait_for 40 eval 'cf_starts_at_least 2 && state_is running'
+}
+
 # ======================================================================
 ALL_CASES=(
   fresh_pair
@@ -2414,6 +2529,12 @@ ALL_CASES=(
   arch_unknown_fails_closed
   arch_existing_good_binary_kept
   arch_pins_match_release_digests
+  t71_lapsed_first_fetch
+  t71_lapsed_recheck_stops_tunnel
+  t71_lapsed_confirm_revoke_not_cleared
+  t71_402_without_flag_is_other
+  t71_lapsed_retry_after_clamped
+  t71_inconclusive_while_lapsed_keeps_tunnel_down
 )
 
 CASES=("$@")

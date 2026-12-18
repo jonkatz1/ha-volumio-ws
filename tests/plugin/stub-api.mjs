@@ -40,6 +40,10 @@
 //     C3: bound, no tunnel -> a provisioning attempt only when the device's
 //       rate limit allows; 503 {"error":"Tunnel not provisioned","bound":true}
 //       + Retry-After (s until the next eligible attempt)
+//     T71 B-1: a bound device whose access is suspended (/__ctl/access) ->
+//       402 {"error":"Remote access suspended","code":<access>,"lapsed":true}
+//       + Retry-After (default 840), AFTER signature verification and
+//       challenge consumption (and the revoke 401s) and BEFORE provisioning
 //   C4: a fault injected at challenge consumption (after the signature
 //     verified) throws -> the middleware's 503
 //       {"error":"Service temporarily unavailable"} + Retry-After: 5
@@ -79,6 +83,15 @@
 //   /__ctl/challenge-ttl {ms}                 challenge lifetime (default 120000)
 //   /__ctl/fault   {consume: n, batch: m}     the next n challenge consumptions / m claim
 //                                              burn+bind batches throw (C4)
+//   /__ctl/access  {deviceId, access, retryAfter?}  T71 B-1: "subscription_required" |
+//                                              "device_limit" (any other string passes through as
+//                                              the code) suspends the device's token fetches (402
+//                                              lapsed); "ok" clears it. retryAfter null = no header
+//   /__ctl/owner   {code, canAdd}             T71 B-1: canAdd false = the code's owner may not add a
+//                                              device (lapsed / at the limit): a staged claim of it
+//                                              answers the byte-identical 400 code_invalid and the
+//                                              code is expired (tombstone kept), as the server's
+//                                              claim batch does
 //   /__ctl/forget-staged, /__ctl/revoke {deviceId}, /__ctl/set {deviceId, epoch?, name?, token?},
 //   /__ctl/throttle {ms}, /__ctl/state
 // Every device-API request is appended to <dir>/requests.jsonl, plus events
@@ -116,6 +129,7 @@ let issuance = 0;
 let batchFaults = 0;
 const scripts = new Map(); // endpoint -> [entries]
 const provisioning = new Map(); // deviceId -> {left, intervalMs, last}
+const access = new Map(); // T71: deviceId -> {access, retryAfter} (suspended token fetches)
 let throttleMs = 0;
 let challengeTtlMs = 120000;
 let consumeFaults = 0;
@@ -263,6 +277,12 @@ function real(endpoint, body, entry) {
       if (!dev) return [401, { error: "Unauthorized" }];
       if (!verifySig(dev.pub, body, "token")) return [401, { error: "Unauthorized" }];
       if (!consume(body.deviceId, body.challenge)) return [401, { error: "Unauthorized" }];
+      // T71 B-1: suspended -> 402 lapsed, after the proof, before provisioning.
+      const acc = access.get(body.deviceId);
+      if (acc) {
+        return [402, { error: "Remote access suspended", code: acc.access, lapsed: true },
+          acc.retryAfter === null ? undefined : { "Retry-After": String(acc.retryAfter) }];
+      }
       if (!dev.token) {
         // C3: provisioning attempt only when the per-device limit allows.
         // T69 round 3: one provisioning attempt per device per 60 s.
@@ -333,6 +353,9 @@ function claimCommit(h, entry) {
     throw new Fault("claim batch failed");
   }
   const c = h.row;
+  // T71 B-1: the server's claim batch first expires a live issuance whose
+  // owner may not add a device; the burn then fails (code_invalid).
+  if (!h.legacy && codes.get(h.code) === c && usable(c) && c.ownerBlocked) c.expiresAt = Date.now() - 1;
   if (codes.get(h.code) === c && usable(c) && h.pub && staged.get(h.id) === h.pub) {
     c.claimed = true;
     c.claimedBy = h.id;
@@ -453,6 +476,13 @@ const server = http.createServer((req, res) => {
         for (const [k, v] of codes) if (v.claimed) codes.delete(k);
       } else if (op === "script") {
         scripts.set(body.endpoint, (body.replace ? [] : scripts.get(body.endpoint) || []).concat(body.responses));
+      }
+      else if (op === "access") {
+        if (body.access === "ok") access.delete(body.deviceId);
+        else access.set(body.deviceId, { access: String(body.access), retryAfter: body.retryAfter === undefined ? 840 : body.retryAfter });
+      } else if (op === "owner") {
+        const c = codes.get(normCode(body.code));
+        if (c) c.ownerBlocked = body.canAdd === false;
       }
       else if (op === "forget-staged") staged.clear();
       else if (op === "revoke") bound.delete(body.deviceId);

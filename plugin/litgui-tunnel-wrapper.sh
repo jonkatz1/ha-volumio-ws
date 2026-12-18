@@ -16,6 +16,10 @@
 # after REVOKE_CONFIRM_DELAY a second 401 on a fresh challenge clears
 # identity and returns to idle; 200 or 503 resumes; anything else
 # retries and never clears.
+# T71 B-1: a token 402 {"lapsed":true,"code":...} (owner not entitled, or
+# the device beyond the plan's limit) stops the tunnel and KEEPS
+# identity; the wrapper polls at the server's Retry-After (clamped
+# 60-3600 s) and resumes on the next 200. It is never a revoke.
 #
 # Structure (T72): every phase is a function and main() runs them.
 # main() only runs when this file is EXECUTED; sourcing it (the
@@ -105,6 +109,18 @@ TOKEN_RESULT=""
 # 1 when a token 503 carries a top-level "bound": true (authenticated:
 # key bound, tunnel not provisioned yet -- contract C3).
 TOKEN_BOUND=""
+# T71 B-1 (token 402 lapsed): the server's reason (subscription_required |
+# device_limit | suspended), the poll wait it asked for (Retry-After
+# clamped to [LAPSED_WAIT_MIN, LAPSED_WAIT_MAX], RECHECK_INTERVAL when
+# absent), the reason last logged ("" = not lapsed; one log line per
+# transition), and a wait still owed before the next token fetch when
+# supervise / confirm_revoke hand over to the token loop.
+LAPSED_CODE=""
+LAPSED_WAIT=0
+LAPSED_STATE=""
+LAPSED_PENDING=""
+LAPSED_WAIT_MIN=60
+LAPSED_WAIT_MAX=3600
 # Claim record (CLAIM_FILE). CL_STATE "" = none, else pending|expired.
 CL_STATE=""
 CL_ID=""
@@ -1269,12 +1285,15 @@ claim_gate() {
 #   nochallenge challenge request failed (network/limiter/5xx)
 #   mismatch    the challenge 200 named no / another signing origin:
 #               nothing was signed or sent (never a 401, never clears)
-#   other       anything else (network 000, other 4xx/5xx)
-# T71 HOOK (B-1): the distinct lapsed/over-cap token status becomes ONE
-# new arm in handle_token_response (TOKEN_RESULT=lapsed) plus its action
-# in acquire_token/supervise: stop the tunnel, KEEP identity, keep
-# polling, resume on the next ok. It must never map to "revoked": only
-# the confirmed revoke 401 may clear identity (T58b D-1 ruling).
+#   lapsed      (T71 B-1) 402 with a top-level "lapsed": true and a string
+#               "code": authenticated, remote access suspended (account
+#               not entitled, or the device beyond the plan's limit).
+#               LAPSED_CODE / LAPSED_WAIT are set. Callers stop the
+#               tunnel, KEEP identity, poll at LAPSED_WAIT and resume on
+#               the next ok. Never "revoked": only the confirmed revoke
+#               401 may clear identity (T58b D-1 ruling).
+#   other       anything else (network 000, other 4xx/5xx, a 402
+#               without the flag)
 handle_token_response() {
   NEW_EPOCH=""
   TOKEN_BOUND=""
@@ -1309,8 +1328,33 @@ handle_token_response() {
         TOKEN_BOUND=1
       fi
       ;;
+    402)
+      TOKEN_RESULT=other
+      if json_parse "$HTTP_BODY" lapsed code && [ "${JT[lapsed]:-}" = true ] && [ "${JT[code]:-}" = string ]; then
+        TOKEN_RESULT=lapsed
+        if json_str_is code subscription_required; then LAPSED_CODE=subscription_required
+        elif json_str_is code device_limit; then LAPSED_CODE=device_limit
+        else LAPSED_CODE=suspended; fi
+        LAPSED_WAIT="$RECHECK_INTERVAL"
+        if [ -n "$HTTP_RETRY_AFTER" ]; then
+          LAPSED_WAIT="$HTTP_RETRY_AFTER"
+          if [ "$LAPSED_WAIT" -lt "$LAPSED_WAIT_MIN" ]; then LAPSED_WAIT="$LAPSED_WAIT_MIN"; fi
+          if [ "$LAPSED_WAIT" -gt "$LAPSED_WAIT_MAX" ]; then LAPSED_WAIT="$LAPSED_WAIT_MAX"; fi
+        fi
+      fi
+      ;;
     *)   TOKEN_RESULT=other ;;
   esac
+}
+
+# T71 B-1: record a lapsed answer (tunnel already down): status
+# "lapsed" with the reason as detail; one log line per transition.
+lapsed_enter() {
+  if [ "$LAPSED_STATE" != "$LAPSED_CODE" ]; then
+    log "Remote access suspended by the server ($LAPSED_CODE) -- tunnel stopped, identity kept; checking again every ${LAPSED_WAIT}s"
+    LAPSED_STATE="$LAPSED_CODE"
+  fi
+  status_write lapsed "$LAPSED_CODE"
 }
 
 # Fresh challenge -> signed token request -> handle_token_response.
@@ -1357,7 +1401,9 @@ conn_epoch_changed() {
 #   cleared  second 401: identity cleared, back to idle
 #   ok       200: spurious 401; token/name/epoch set, resume
 #   token    503: back to the token loop (ruled) -- after the server's
-#            Retry-After when it is a bound 503 (capped)
+#            Retry-After when it is a bound 503 (capped); or (T71) a 402
+#            lapsed: authenticated, so the revoke is not confirmed --
+#            identity kept, the token loop waits LAPSED_WAIT first
 # Anything else is inconclusive: retry at the same pace, never clear.
 confirm_revoke() {
   log "Device REVOKED by server (401) -- tunnel stopped; confirming in ${REVOKE_CONFIRM_DELAY}s"
@@ -1370,6 +1416,7 @@ confirm_revoke() {
       revoked)
         log "Revoke CONFIRMED (second 401) -- clearing identity; re-pair with a new code"
         clear_identity
+        LAPSED_STATE=""
         IDLE_DETAIL="access revoked -- enter a new pairing code"
         CONFIRM_RESULT=cleared
         return 0
@@ -1396,6 +1443,13 @@ confirm_revoke() {
         CONFIRM_RESULT=token
         return 0
         ;;
+      lapsed)
+        log "Revoke NOT confirmed (402: authenticated, remote access suspended) -- identity kept"
+        lapsed_enter
+        LAPSED_PENDING="$LAPSED_WAIT"
+        CONFIRM_RESULT=token
+        return 0
+        ;;
       mismatch) report_mismatch "$REVOKE_CONFIRM_DELAY" revoked ;;
       *)
         log "Revoke confirmation inconclusive ($TOKEN_RESULT, HTTP $HTTP_CODE) -- identity kept, retrying"
@@ -1410,6 +1464,10 @@ confirm_revoke() {
 #                      ok -> token held; token(503) -> keep looping
 #   unauth          -> log + slow retry (has-fetched vanished after
 #                      load_identity armed it; never clears anything)
+#   lapsed (T71)    -> status lapsed, wait LAPSED_WAIT, fetch again: no
+#                      exit, no backoff growth, identity kept; a wait
+#                      handed over by supervise/confirm_revoke
+#                      (LAPSED_PENDING) is served before the first fetch
 #   mismatch        -> server_mismatch (non-pairable), backoff
 #   retry/nochallenge -> backoff (a bound 503's Retry-After, capped, wins)
 # has-fetched is already armed here: by claim_succeeded, or by
@@ -1420,22 +1478,39 @@ acquire_token() {
   # (once per identity pass: the window in which a wrong database behind
   # the right origin could still answer the 401s that clear it)
   [ -n "$STORE_ID" ] || log "Server data store unknown for this identity -- will adopt it on the first token 200"
-  status_write waiting-tunnel "claimed; fetching token"
+  # (a lapsed device keeps its "lapsed" status until another answer)
+  [ -n "$LAPSED_PENDING" ] || status_write waiting-tunnel "claimed; fetching token"
   local backoff=5 wait
   while :; do
+    if [ -n "$LAPSED_PENDING" ]; then
+      wait="$LAPSED_PENDING"
+      LAPSED_PENDING=""
+      sleep_for "$wait"
+    fi
     fetch_token
     if [ "$TOKEN_RESULT" = "revoked" ]; then
       confirm_revoke
       case "$CONFIRM_RESULT" in
         cleared) LOOP_NEXT=claim; return 0 ;;
         ok)      TOKEN_RESULT=ok ;;
-        token)   status_write waiting-tunnel "tunnel not provisioned"; continue ;;
+        token)
+          [ -n "$LAPSED_PENDING" ] || status_write waiting-tunnel "tunnel not provisioned"
+          continue
+          ;;
       esac
     fi
     case "$TOKEN_RESULT" in
       ok)
         conn_epoch_changed "$NEW_EPOCH" || true
+        if [ -n "$LAPSED_STATE" ]; then
+          log "Remote access restored by the server -- starting the tunnel"
+          LAPSED_STATE=""
+        fi
         return 0
+        ;;
+      lapsed)
+        lapsed_enter
+        sleep_for "$LAPSED_WAIT"
         ;;
       unauth)
         log "401 before first fetch (unexpected under claim gate) -- slow retry"
@@ -1554,6 +1629,9 @@ restart_tunnel() {
 #   revoked        -> kill cloudflared NOW, then confirm_revoke (D-1):
 #                     cleared -> back to idle (LOOP_NEXT=claim); ok ->
 #                     restart with the new token; 503 -> token loop
+#   lapsed (T71)   -> stop cloudflared, status lapsed, identity kept;
+#                     the token loop takes over after LAPSED_WAIT (no
+#                     extra fetch) and restarts the tunnel on its 200
 #   anything else  -> cloud-side trouble; NEVER sever a healthy tunnel;
 #                     next poll after RECHECK_RETRY, or after a bound
 #                     503's Retry-After (capped) when that is later
@@ -1605,6 +1683,13 @@ supervise() {
         status_write running "tunnel healthy"
         mono_now
         next=$(( NOW + RECHECK_INTERVAL ))
+        ;;
+      lapsed)
+        stop_tunnel
+        lapsed_enter
+        LAPSED_PENDING="$LAPSED_WAIT"
+        LOOP_NEXT=token
+        return 0
         ;;
       *)
         bound_retry_wait "$RECHECK_RETRY"
