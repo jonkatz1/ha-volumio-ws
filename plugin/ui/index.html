@@ -68,6 +68,12 @@
         overflow: hidden; /* panel manages its own scrolling regions */
       }
 
+      /* T70-L: as tall as the visible viewport, following the mobile browser toolbar as it shows
+         and retracts; browsers without dvh keep the 100% above (the toolbar-shown height). */
+      html {
+        height: 100dvh;
+      }
+
       volumio-panel {
         display: block;
         height: 100%;
