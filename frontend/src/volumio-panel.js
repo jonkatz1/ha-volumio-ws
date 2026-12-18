@@ -791,7 +791,7 @@ class VolumioPanel extends LitElement {
     // below must be unreachable in cloud mode (S2).
     if (this._mode === "cloud") {
       // T70: connection state for the shell (bubbling, composed): cloud-connected after every
-      // handshake, cloud-connection-trouble once per episode, litgui-unauthorized on a REST 401.
+      // handshake, cloud-connection-trouble on each failure while in trouble, litgui-unauthorized on a REST 401.
       const emit = (type, detail) =>
         this.dispatchEvent(new CustomEvent(type, { bubbles: true, composed: true, detail }));
       this._adapter.onConnected = () => emit("cloud-connected", {});

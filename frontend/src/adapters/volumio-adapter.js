@@ -192,10 +192,9 @@ export class VolumioAdapter {
     // T70: connection-trouble reporting for the cloud host page. Hooks are set by the panel in
     // cloud mode only (null elsewhere: nothing is reported). See _reportTrouble().
     this.onConnected = null;          // () => void, after every handshake ack
-    this.onConnectionTrouble = null;  // ({ attempt, closeCode }) => void, once per episode
+    this.onConnectionTrouble = null;  // ({ attempt, closeCode }) => void, each failure while in trouble
     this.onUnauthorized = null;       // () => void, a same-origin REST call answered 401
     this._everConnected = false;
-    this._troubleReported = false;
     this._lastCloseCode = 0;
     this._fastRetryUsed = false;
 
@@ -875,7 +874,6 @@ export class VolumioAdapter {
     this._handshakeComplete = true;
     this._reconnectAttempts = 0;
     this._everConnected = true;
-    this._troubleReported = false;
     this._fastRetryUsed = false;
     if (this.onConnected) {
       try {
@@ -1168,16 +1166,17 @@ export class VolumioAdapter {
   }
 
   /**
-   * T70: tell the host page (once per episode) that the connection is in trouble: the first
-   * connect failed, two consecutive reconnects failed, or the device host closed the socket with
-   * 4401 (session ended) / 4503 (session check unavailable). An episode ends at the next ack.
+   * T70: tell the host page that the connection is in trouble: the first connect failed, two
+   * consecutive reconnects failed, or the device host closed the socket with 4401 (session ended)
+   * / 4503 (session check unavailable). Round 2 (#8): reported on EVERY failure while in trouble
+   * (paced by the reconnect backoff), not once per episode, so the host page re-probes the session
+   * while the device stays unreachable; it debounces. An episode ends at the next ack.
    */
   _reportTrouble(closeCode) {
-    if (!this.onConnectionTrouble || this._troubleReported) return;
+    if (!this.onConnectionTrouble) return;
     const trouble =
       !this._everConnected || this._reconnectAttempts >= 2 || closeCode === 4401 || closeCode === 4503;
     if (!trouble) return;
-    this._troubleReported = true;
     try {
       this.onConnectionTrouble({ attempt: this._reconnectAttempts, closeCode });
     } catch (err) {
