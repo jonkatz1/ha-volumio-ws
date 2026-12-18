@@ -253,6 +253,8 @@ export class VolumioAdapter {
     this._wakeRetries = 0;            // fast retries left for the current wake (WAKE_RETRY_MS)
     this._wakeRetryUntil = 0;
     this._wakeRetryPending = false;   // the pending reconnect timer is a wake retry
+    this._authLatch = false;          // round 3: a 4401 / 4503 since the last handshake: no wake retries
+    this._verifyArmedAt = 0;          // round 3: Date.now() when the probe / fresh-state timer was armed
 
     // Connect promise — resolved when "40" handshake ack arrives
     this._connectResolve = null;
@@ -324,6 +326,7 @@ export class VolumioAdapter {
     this._freshFailures = 0;
     this._replacedWs = null;
     this._wakeRetryPending = false;
+    this._authLatch = false;
     this._staleListeners.clear();
     this._failPendingConnect(new Error("disconnected"));
 
@@ -1073,6 +1076,7 @@ export class VolumioAdapter {
     this._handshakeComplete = true;
     this._reconnectAttempts = 0;
     this._wakeRetries = 0; // T70-L: connected: the wake is over
+    this._authLatch = false; // round 3: the device host accepted us again
     this._replacedWs = null;
     this._everConnected = true;
     this._fastRetryUsed = false;
@@ -1384,7 +1388,11 @@ export class VolumioAdapter {
     this._lastCloseCode = 0;
     // T70-L round 2: a session close ends the wake's fast retries: the next upgrades are likely
     // refused by the device host (HTTP 401, seen as 1006) and keep the auth backoff below.
-    if (closeCode === 4401 || closeCode === 4503) this._wakeRetries = 0;
+    // Round 3: latched until the next handshake, so a wake in between does not re-arm them.
+    if (closeCode === 4401 || closeCode === 4503) {
+      this._authLatch = true;
+      this._wakeRetries = 0;
+    }
     // T70-L round 2: the first connect attempt after a wake that fails may be the device host
     // refusing an ended session: its HTTP 401 upgrade reads as 1006, and a page that was frozen can
     // lose its old socket's 4401 (Chrome reports a close received while frozen as 1006). Report it
@@ -1440,6 +1448,7 @@ export class VolumioAdapter {
     if (code !== 4401 && code !== 4503) return;
     if (this._shuttingDown || this._handshakeComplete) return;
     this._wt(`the replaced socket closed with ${code} -> session path`);
+    this._authLatch = true;
     this._wakeRetries = 0;
     this._fastRetryUsed = true;
     this._reconnectAttempts = Math.max(this._reconnectAttempts, 1);
@@ -1525,7 +1534,9 @@ export class VolumioAdapter {
     // been pending since before it.
     if (e?.type === "visibilitychange" || (e?.type === "pageshow" && e.persisted)) {
       this._visibleAt = Date.now();
-      this._wakeRetries = WAKE_RETRIES;
+      // Round 3: not while a session close's auth backoff is latched (a 4401 handled just before
+      // the page became visible keeps its backoff for the refused upgrade that follows).
+      this._wakeRetries = this._authLatch ? 0 : WAKE_RETRIES;
       this._wakeRetryUntil = this._visibleAt + WAKE_RETRY_WINDOW_MS;
       this._replaceStaleAttempt();
     }
@@ -1575,17 +1586,30 @@ export class VolumioAdapter {
       if (this._afterCloseDelay === null) this._afterCloseDelay = 0;
       return;
     }
-    if (this._probeTimer || this._freshTimer) return; // verification already under way
+    if (this._probeTimer || this._freshTimer) {
+      // Verification already under way since this wake: let it run.
+      if (this._verifyArmedAt >= this._visibleAt) return;
+      // Round 3: armed before this wake (e.g. by a reconnect that completed its handshake while
+      // the page was hidden, before it froze): it may have slept through the freeze. Check the
+      // socket again from now, like any other wake.
+      this._wt("verification armed before the wake -> checked again");
+      this._clearProbe();
+    }
     // T70-L: engine.io 3 drops a client that sent nothing for pingInterval + pingTimeout, renewing
     // that deadline on every packet it RECEIVES (round 2: receive silence proves nothing; a ping
-    // sent just before a freeze can have its pong still queued). Our last frame may have taken up
-    // to pingTimeout to arrive: nothing sent for longer than pingInterval + 2 x pingTimeout means
-    // the server has dropped this socket whatever its readyState says (a frozen page sends no
-    // pings). Replace it now instead of waiting out the probe; otherwise probe it.
+    // sent just before a freeze can have its pong still queued). Round 3: send() timestamps when a
+    // frame was queued, not when the server got it, so this is a bound, not proof: the shortcut
+    // assumes our last frame reached the server within pingInterval + pingTimeout of being queued
+    // (30 s on Volumio, six times the 5 s pong timeout after which a running client drops a socket
+    // itself). Nothing sent for longer than 2 x (pingInterval + pingTimeout) (60 s on Volumio)
+    // -> the server has dropped this socket whatever its readyState says (a frozen page sends no
+    // pings): replace it now. Below that, probe it (worst case 2.5 s more). A wrong guess costs a
+    // reconnect, never a duplicate command: taps stay held until the new socket's fresh state and
+    // the replaced socket's frames are ignored.
     const quietMs = Date.now() - this._lastTxAt;
-    const limitMs = this._pingIntervalMs + 2 * this._pingTimeoutMs;
+    const limitMs = 2 * (this._pingIntervalMs + this._pingTimeoutMs);
     if (quietMs > limitMs) {
-      this._wt(`nothing sent for ${quietMs}ms (server drops us after ${limitMs}ms) -> socket gone`);
+      this._wt(`nothing sent for ${quietMs}ms (heartbeat bound ${limitMs}ms) -> socket gone`);
       this._reconnectFresh();
       return;
     }
@@ -1594,6 +1618,7 @@ export class VolumioAdapter {
       this._reconnectFresh();
       return;
     }
+    this._verifyArmedAt = Date.now();
     this._probeTimer = setTimeout(() => {
       this._probeTimer = null;
       this._wt(`probe deadline: no pong / pushState within ${RESUME_PROBE_MS}ms`);
@@ -1650,6 +1675,7 @@ export class VolumioAdapter {
    */
   _awaitFresh(missed = 0) {
     if (!this._stale || this._freshTimer) return;
+    this._verifyArmedAt = Date.now();
     this._freshTimer = setTimeout(() => {
       this._freshTimer = null;
       if (!this._stale) return;
