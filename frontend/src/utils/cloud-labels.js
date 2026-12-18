@@ -52,11 +52,21 @@ function errorLabel(detail) {
   return "Error: " + (detail || "unknown");
 }
 
+const LAPSED_LABELS = {
+  subscription_required:
+    "Remote access paused: your LitGUI subscription isn't active. Renew from your litgui.com dashboard; this device reconnects within 15 minutes.",
+  device_limit:
+    "Remote access paused: your account has more devices than your plan allows. Remove a device or change your plan on your litgui.com dashboard; this device reconnects within 15 minutes.",
+  suspended: "Remote access paused by your LitGUI account. See your litgui.com dashboard.",
+};
+
 /** The one-line description under "Remote access". */
 export function cloudStateLabel(status) {
   const state = cloudState(status);
   const detail = status && typeof status.detail === "string" ? status.detail : "";
   if (state === "error") return errorLabel(detail);
+  // T71 B-1: the wrapper's "lapsed" state (token 402); detail = the server's reason.
+  if (state === "lapsed") return LAPSED_LABELS[detail] || LAPSED_LABELS.suspended;
   if (state === "revoked" && detail.startsWith("verifying with server")) {
     return "Verifying access with the server…";
   }
@@ -77,6 +87,7 @@ export function cloudDotClass(status) {
     claiming: "dot-amber",
     "waiting-tunnel": "dot-amber",
     revoked: "dot-red",
+    lapsed: "dot-red",
     error: "dot-red",
     server_mismatch: "dot-red",
   };
