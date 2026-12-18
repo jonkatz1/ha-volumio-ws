@@ -784,6 +784,12 @@ class VolumioPanel extends LitElement {
     this._adapter.onStateChange(() => {
       this.requestUpdate();
     });
+    // T70-W: volumio/cloud adapters mark the state stale after the page slept or the socket
+    // dropped; now-playing and the player bar dim and freeze progress until fresh state arrives.
+    // HAAdapter has no stale flag.
+    this._adapter.onStaleChange?.(() => {
+      this.requestUpdate();
+    });
     // Standalone: connect immediately. HA mode connects in willUpdate
     // when hass arrives.
     // T57: cloud connects to the validated tunnel host — https/wss on
@@ -1039,6 +1045,7 @@ class VolumioPanel extends LitElement {
 
         <volumio-player-bar
           player-state="${s.state}"
+          ?stale=${!!this._adapter.stale}
           title="${s.title}"
           artist="${s.artist}"
           album-art="${artUrl}"
@@ -1192,6 +1199,7 @@ class VolumioPanel extends LitElement {
         <volumio-player-bar
           mini
           player-state="${s.state}"
+          ?stale=${!!this._adapter.stale}
           title="${s.title}"
           artist="${s.artist}"
           album-art="${artUrl}"
@@ -1373,6 +1381,7 @@ class VolumioPanel extends LitElement {
         return html`
           <volumio-now-playing
             player-state="${s.state}"
+            ?stale=${!!this._adapter.stale}
             title="${s.title}"
             artist="${s.artist}"
             album="${s.album}"

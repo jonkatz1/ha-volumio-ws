@@ -16,6 +16,8 @@
  *   quality: object - QualityInfo
  *   source: string - service name
  *   volumeEnabled: boolean - whether volume control is available
+ *   stale: boolean - T70-W: state may be out of date (page slept / socket dropped); dims the
+ *     track, shows "Updating…" and freezes the progress interpolation until fresh state arrives
  *
  * Events:
  *   volumio-command: { command, value }
@@ -44,6 +46,7 @@ class VolumioPlayerBar extends LitElement {
       volumeEnabled: { type: Boolean, attribute: "volume-enabled" },
       isFavorite: { type: Boolean, attribute: "is-favorite" },
       mini: { type: Boolean },
+      stale: { type: Boolean, reflect: true },
       _displayPosition: { type: Number, state: true },
       _isDragging: { type: Boolean, state: true },
       _miniVolOpen: { type: Boolean, state: true },
@@ -609,6 +612,22 @@ class VolumioPlayerBar extends LitElement {
         color: var(--secondary-text-color);
         font-size: 12px;
       }
+
+      /* T70-W: stale state (page slept / socket dropped) until fresh state arrives */
+      :host([stale]) .art,
+      :host([stale]) .art-placeholder,
+      :host([stale]) .track-title,
+      :host([stale]) .progress-row,
+      :host([stale]) .mini-art,
+      :host([stale]) .mini-title,
+      :host([stale]) .mini-progress {
+        opacity: 0.45;
+        filter: grayscale(1);
+        transition: opacity 0.2s;
+      }
+      .stale-hint {
+        font-style: italic;
+      }
     `;
   }
 
@@ -630,6 +649,7 @@ class VolumioPlayerBar extends LitElement {
     this.volumeEnabled = true;
     this.isFavorite = false;
     this.mini = false;
+    this.stale = false;
     this._displayPosition = 0;
     this._isDragging = false;
     this._rafId = null;
@@ -659,7 +679,8 @@ class VolumioPlayerBar extends LitElement {
 
   _startProgressAnimation() {
     const tick = () => {
-      if (this.playerState === "playing" && !this._isDragging && this.positionUpdatedAt) {
+      // T70-W: frozen while stale — resumes from the fresh seek when the next state arrives.
+      if (this.playerState === "playing" && !this._isDragging && this.positionUpdatedAt && !this.stale) {
         const updatedAt = new Date(this.positionUpdatedAt).getTime();
         const elapsed = (Date.now() - updatedAt) / 1000;
         const interpolated = (this.position || 0) + elapsed;
@@ -731,7 +752,9 @@ class VolumioPlayerBar extends LitElement {
         <div class="track-info-wrap">
           <div class="track-info" @click=${this._goToNowPlaying}>
             <div class="track-title">${this.title || "—"}</div>
-            <div class="track-artist">${this.artist || ""}</div>
+            <div class="track-artist">${this.stale
+              ? html`<span class="stale-hint" role="status">Updating…</span>`
+              : this.artist || ""}</div>
           </div>
           <button
             class="fav-btn ${this.isFavorite ? "active" : ""}"
@@ -844,7 +867,9 @@ class VolumioPlayerBar extends LitElement {
             : html`<div class="mini-art mini-art-ph"><litgui-icon icon="mdi:music-note"></litgui-icon></div>`}
           <div class="mini-info">
             <div class="mini-title">${this.title || "—"}</div>
-            <div class="mini-artist">${this.artist || ""}</div>
+            <div class="mini-artist">${this.stale
+              ? html`<span class="stale-hint" role="status">Updating…</span>`
+              : this.artist || ""}</div>
           </div>
         </div>
         <div class="mini-controls">

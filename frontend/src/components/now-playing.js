@@ -10,6 +10,8 @@
  *   quality: object - QualityInfo
  *   source: string
  *   isFavorite: boolean
+ *   stale: boolean - T70-W: state may be out of date (page slept / socket dropped); dims the
+ *     view and shows "Updating…" until fresh state arrives
  *
  * Events:
  *   volumio-command: { command, value }
@@ -31,6 +33,7 @@ class VolumioNowPlaying extends LitElement {
       quality: { type: Object },
       source: { type: String },
       isFavorite: { type: Boolean, attribute: "is-favorite" },
+      stale: { type: Boolean, reflect: true },
       _dominantColor: { type: String, state: true },
       _showLightbox: { type: Boolean, state: true },
     };
@@ -54,6 +57,28 @@ class VolumioNowPlaying extends LitElement {
         padding: var(--volumio-space-xl, 32px);
         position: relative;
         z-index: 1;
+      }
+
+      /* T70-W: stale state (page slept / socket dropped) until fresh state arrives */
+      :host([stale]) .container,
+      :host([stale]) .ultra-blur {
+        opacity: 0.45;
+        filter: grayscale(1);
+        transition: opacity 0.2s;
+      }
+      .stale-hint {
+        position: absolute;
+        top: var(--volumio-space-md, 16px);
+        left: 50%;
+        transform: translateX(-50%);
+        z-index: 2;
+        padding: 4px 12px;
+        border-radius: 12px;
+        background: rgba(0, 0, 0, 0.6);
+        color: var(--primary-text-color, #fff);
+        font-size: 13px;
+        font-style: italic;
+        pointer-events: none;
       }
 
       /* ── UltraBlur background ──────────────────── */
@@ -333,6 +358,7 @@ class VolumioNowPlaying extends LitElement {
     this.quality = null;
     this.source = "";
     this.isFavorite = false;
+    this.stale = false;
     this._dominantColor = null;
     this._showLightbox = false;
     this._canvas = null;
@@ -365,6 +391,8 @@ class VolumioNowPlaying extends LitElement {
         ></div>
         <div class="ultra-blur-overlay"></div>
       </div>
+
+      ${this.stale ? html`<div class="stale-hint" role="status">Updating…</div>` : ""}
 
       <div class="container">
         <div class="art-container" @click=${this._toggleLightbox}>
