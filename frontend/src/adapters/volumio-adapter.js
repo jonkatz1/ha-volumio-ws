@@ -60,7 +60,8 @@ const WS_CLOSING = 2;             // WebSocket.CLOSING (CLOSED = 3)
 const TAP_TIMEOUT_MS = 10000;     // the cloud Worker gives up on the device after 8 s, so it answers first
 const TAP_WAIT_MAX_MS = 5000;     // a tap that waited longer than this (wall clock) is dropped
 const TAP_QUEUE_MAX = 8;          // waiting taps; a tap beyond this is dropped
-const TRANSITION_CHECK_MS = 3000; // round 3: a track change with no answer yet -> ask for the state
+const SOCKET_OUTCOME_MS = 3000;   // round 4: a socket track change counts as done this long after its send
+const STATE_REPLY_MS = 3000;      // round 4: a state request not answered by then is re-sent
 const REFRESH_BARRIER_MS = 3000;  // round 3: after an unknown outcome, new taps wait this long for fresh state
 // T70-T round 2: the values a tap may carry (anything else is dropped before any request).
 const TAP_VALUE = {
@@ -301,10 +302,17 @@ export class VolumioAdapter {
     this._unavailable = false;
     this._tapQueue = [];              // T70-T: waiting taps { cmd, value, at, uri, pos, resolve }
     this._tapInFlight = false;
-    // T70-T round 3: track-changing sends (next, prev, play from queue, replace-and-play, play
-    // playlist) not verified yet: { from: identity visible when sent, asked: a fresh state was
-    // requested for it, timer }. See _beginTransition / _verifyTransitions / _seekStillValid.
-    this._transitions = [];
+    // T70-T round 4: a global transition epoch. Every track-changing send (next, prev, play from
+    // queue, replace-and-play, play playlist) increments _epoch; _outcomeEpoch = the latest epoch
+    // whose outcome is known (answer, or SOCKET_OUTCOME_MS after a socket send); _verifiedEpoch =
+    // the epoch at the time of the state request whose reply (accepted as fresh) came back. Pushes
+    // never verify anything. See _seekStillValid, _requestVerified, _onPushState.
+    this._epoch = 0;
+    this._outcomeEpoch = 0;
+    this._verifiedEpoch = 0;
+    this._stateReq = null;            // the state request in flight: { epoch, timer }
+    this._needState = false;          // a request is owed but could not be sent (socket not fresh)
+    this._socketOutcomeTimer = null;
     // Round 3: after an unknown outcome, new taps wait for the requested fresh state:
     // { promise, resolve, timer } or null.
     this._barrier = null;
@@ -394,8 +402,11 @@ export class VolumioAdapter {
     this._stale = false;
     this._verifyPending = false;
     this._unavailable = false;
-    for (const tr of this._transitions) clearTimeout(tr.timer);
-    this._transitions = [];
+    clearTimeout(this._stateReq?.timer);
+    this._stateReq = null;
+    this._needState = false;
+    clearTimeout(this._socketOutcomeTimer);
+    this._socketOutcomeTimer = null;
     this._endBarrier(false);
     this._afterCloseDelay = null;
     this._trailOnline = false;
@@ -807,7 +818,7 @@ export class VolumioAdapter {
    */
   _seekStillValid(tap) {
     const id = this._identity();
-    return !this._stale && id === tap.id && !this._transitions.some((tr) => tr.from === tap.id);
+    return !this._stale && this._verifiedEpoch === this._epoch && id === tap.id;
   }
 
   /** Round 3: the visible track identity (uri + queue position). */
@@ -816,57 +827,49 @@ export class VolumioAdapter {
     return s ? `${s.uri ?? ""}|${s.position ?? ""}` : null;
   }
 
+  /** Round 4: a track-changing send. */
+  _bumpEpoch() {
+    this._epoch += 1;
+    return this._epoch;
+  }
+
+  /** Round 4: the outcome of the send at `epoch` is known; ask for a state that verifies it. */
+  _outcomeKnown(epoch) {
+    if (epoch !== this._epoch) return; // a later track change is still out
+    this._outcomeEpoch = epoch;
+    this._requestVerified();
+  }
+
   /**
-   * Round 3: a track-changing send starts here. It stays unverified until a pushed state shows an
-   * identity other than `from`. The device is asked for its state after the answer (or after
-   * TRANSITION_CHECK_MS); a reply still showing `from` (the command had no effect yet, or none at
-   * all, e.g. Next on the last track) keeps it, and it is asked once more TRANSITION_CHECK_MS later:
-   * the reply to that second request ends it whatever it shows.
+   * Round 4: one state request whose reply (the next pushState accepted as fresh) verifies the
+   * epoch it was sent at and releases the refresh barrier. Only requests actually sent count; a
+   * request owed while the socket is not fresh is sent at the next opportunity (fresh state, a
+   * handshake). No reply within STATE_REPLY_MS -> sent again. A timeout never verifies.
    */
-  _beginTransition() {
-    const tr = { from: this._identity(), asked: 0, replyDue: false, timer: null };
-    tr.timer = setTimeout(() => this._askTransition(tr), TRANSITION_CHECK_MS);
-    this._transitions.push(tr);
-    return tr;
+  _requestVerified() {
+    clearTimeout(this._stateReq?.timer);
+    this._stateReq = null;
+    if (this._stale || !this._handshakeComplete || !this._ws || this._ws.readyState !== WebSocket.OPEN || !this._send("getState")) {
+      this._needState = true;
+      return;
+    }
+    this._needState = false;
+    const req = { epoch: this._outcomeEpoch, timer: null };
+    req.timer = setTimeout(() => {
+      if (this._stateReq !== req) return;
+      this._stateReq = null;
+      this._wt("state request unanswered: sent again");
+      this._requestVerified();
+    }, STATE_REPLY_MS);
+    this._stateReq = req;
   }
 
-  /** The command answered (or the bound passed): ask the device for its current state. */
-  _askTransition(tr, request = true) {
-    clearTimeout(tr.timer);
-    tr.timer = null;
-    if (!this._transitions.includes(tr) || tr.replyDue) return;
-    tr.asked += 1;
-    tr.replyDue = true;
-    if (request) this._requestState();
-  }
-
-  /** Its own command never reached the device: nothing to verify. Other commands never end it. */
-  _endTransition(tr) {
-    clearTimeout(tr.timer);
-    this._transitions = this._transitions.filter((x) => x !== tr);
-  }
-
-  _verifyTransitions(id) {
-    this._transitions = this._transitions.filter((tr) => {
-      if (id !== tr.from || (tr.replyDue && tr.asked >= 2)) {
-        clearTimeout(tr.timer);
-        return false;
-      }
-      if (tr.replyDue) {
-        // the reply still shows the old track: ask once more later
-        tr.replyDue = false;
-        clearTimeout(tr.timer);
-        tr.timer = setTimeout(() => this._askTransition(tr), TRANSITION_CHECK_MS);
-      }
-      return true;
-    });
-  }
-
-  /** Round 3: a track-changing socket send (play from queue, replace-and-play, play playlist). */
+  /** Round 4: a track-changing socket send (play from queue, replace-and-play, play playlist). */
   async _trackSend(send) {
-    const tr = this._beginTransition();
+    const epoch = this._bumpEpoch();
     const r = await send();
-    if (r?.response?.success === false) this._endTransition(tr);
+    clearTimeout(this._socketOutcomeTimer);
+    this._socketOutcomeTimer = setTimeout(() => this._outcomeKnown(epoch), SOCKET_OUTCOME_MS);
     return r;
   }
 
@@ -920,21 +923,20 @@ export class VolumioAdapter {
           this._tapDropped(tap.cmd);
           continue;
         }
-        const tr = tap.cmd === "next" || tap.cmd === "prev" ? this._beginTransition() : null;
+        const epoch = tap.cmd === "next" || tap.cmd === "prev" ? this._bumpEpoch() : 0;
         const outcome = await this._sendTap(tap.cmd, tap.value);
         this._wt(`tap ${tap.cmd}: ${outcome}`);
         tap.resolve(outcome);
-        if (tr) {
-          // Not delivered: nothing to verify. Otherwise ask for the device's state now.
-          if (outcome === "not_delivered" || outcome === "refused" || outcome === "limited" || outcome === "auth") this._endTransition(tr);
-          else if (outcome === "ok") this._askTransition(tr);
-          else this._askTransition(tr, false); // unknown: the failure path below asks once
-        }
+        // Round 4: every outcome of a track change (also a refusal) is known now: verify it.
+        if (epoch) this._outcomeKnown(epoch);
         if (outcome === "ok") continue;
         // Round 2: an unknown outcome (may have acted) stops the queue too: what waits was aimed at a
         // state that may be gone; the screen catches up with fresh state first.
         if (outcome === "auth" || outcome === "limited" || outcome === "unknown") this._dropWaitingTaps();
-        if (outcome === "unknown") this._startBarrier();
+        if (outcome === "unknown") {
+          this._startBarrier();
+          if (!this._stateReq) this._requestVerified(); // its reply releases the barrier
+        }
         if (outcome === "auth") {
           if (this.onUnauthorized) this.onUnauthorized();
           continue;
@@ -946,7 +948,7 @@ export class VolumioAdapter {
             console.error("[volumio-adapter] onTapFailed hook error:", err);
           }
         }
-        this._requestState();
+        if (outcome !== "unknown" && !this._stateReq) this._requestState();
       }
     } finally {
       this._tapInFlight = false;
@@ -1408,6 +1410,7 @@ export class VolumioAdapter {
     // T70-W round 2: after a reconnect the stale mark lifts only with a pushState: bound the wait.
     this._afterCloseDelay = null;
     if (this._stale) this._awaitFresh();
+    else if (this._needState) this._requestVerified(); // round 4
   }
 
   _dispatchEvent(raw) {
@@ -1461,9 +1464,6 @@ export class VolumioAdapter {
     this._state = data;
     this._firstPushStateReceived = true;
     this._unavailable = false; // T70-T (T7): real state again (the diff below fires it)
-    // Round 3: a different identity (or the state asked for after the command) verifies a track change.
-    this._verifyTransitions(this._identity());
-    this._endBarrier(true);
     // Round 4: while the resume probe is unanswered (or the socket is closing), a pushState proves
     // nothing: the browser may have buffered it before the page froze, on a socket that is dead
     // now. It is shown, but verification goes on. The probe pings BEFORE it asks for the state, so
@@ -1474,6 +1474,15 @@ export class VolumioAdapter {
     const unverified =
       !!this._probeTimer || this._verifyPending || (!!this._ws && this._ws.readyState >= WS_CLOSING);
     if (this._stale) this._wt(`pushState "${data.title || ""}"${this._pageHidden() ? " (page hidden)" : ""}${unverified ? " (before the probe's pong: not fresh)" : ""}`);
+    // Round 4: the reply to our state request, accepted as fresh (after any wake-probe check),
+    // verifies the epoch it was sent at and releases the refresh barrier. Nothing else does.
+    if (!unverified && this._stateReq && !this._pageHidden()) {
+      const req = this._stateReq;
+      clearTimeout(req.timer);
+      this._stateReq = null;
+      this._verifiedEpoch = Math.max(this._verifiedEpoch, req.epoch);
+      this._endBarrier(true);
+    }
     if (!unverified) {
       this._clearProbe(); // T70-W: alive, and fresh
       this._freshFailures = 0;
@@ -1488,6 +1497,8 @@ export class VolumioAdapter {
     // socket (T70-T). The socket's frames carry no ack; a send after the probe's pong reaches the
     // server typically within one round trip, but no bound is enforced.
     if (!unverified && this._stale && !this._pageHidden()) this._setStale(false);
+    // Round 4: a state request owed while the socket was not fresh goes now.
+    if (this._needState && !this._stale && !this._stateReq) this._requestVerified();
   }
 
   _onPushQueue(data) {

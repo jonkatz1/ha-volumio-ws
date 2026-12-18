@@ -880,7 +880,7 @@ class VolumioPlayerBar extends LitElement {
                 .value=${String(this.volume)}
                 @input=${this._onVolumeInput}
                 @change=${this._onVolumeChange}
-                @pointercancel=${this._onVolumeDragEnd} @blur=${this._onVolumeDragEnd}
+                @pointerup=${this._onVolumePointerUp} @pointercancel=${this._onVolumePointerUp} @blur=${this._onVolumeDragEnd}
                 aria-label="Volume: ${this.volume}%"
               />
             </div>
@@ -952,7 +952,7 @@ class VolumioPlayerBar extends LitElement {
               <input class="mini-vol-slider" type="range" min="0" max="100"
                 .value=${String(this.volume)}
                 @input=${this._onVolumeInput} @change=${this._onVolumeChange}
-                @pointercancel=${this._onVolumeDragEnd} @blur=${this._onVolumeDragEnd}
+                @pointerup=${this._onVolumePointerUp} @pointercancel=${this._onVolumePointerUp} @blur=${this._onVolumeDragEnd}
                 aria-label="Volume: ${this.volume}%" />
             </div>
           ` : ""}
@@ -1021,7 +1021,15 @@ class VolumioPlayerBar extends LitElement {
     this._command("volume_set", val);
   }
 
-  /** Round 3: the drag ended without a change event (cancelled, focus left): apply a waiting resync. */
+  /**
+   * Round 4: pointer released / cancelled. The native `change` (if the value moved) commits first;
+   * one tick later a drag that is still open ended on its starting value: close it.
+   */
+  _onVolumePointerUp() {
+    setTimeout(() => this._onVolumeDragEnd(), 0);
+  }
+
+  /** Round 3: the drag ended without a change event (released on its start value, cancelled, focus left): apply a waiting resync. */
   _onVolumeDragEnd() {
     if (!this._volDragging) return;
     this._volDragging = false;
