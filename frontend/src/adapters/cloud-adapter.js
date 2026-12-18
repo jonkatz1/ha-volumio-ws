@@ -50,6 +50,7 @@ export class CloudAdapter extends VolumioAdapter {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
         credentials: "same-origin",
+        redirect: "error", // round 3: never followed (the Worker never redirects a tap)
       },
     ];
   }

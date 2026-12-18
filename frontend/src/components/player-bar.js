@@ -673,6 +673,8 @@ class VolumioPlayerBar extends LitElement {
     this._rafId = null;
     this._miniVolOpen = false;
     this._miniMenuOpen = false;
+    this._volDragging = false;     // round 3: the user is moving a volume slider
+    this._volResyncPending = false;
   }
 
   connectedCallback() {
@@ -701,6 +703,12 @@ class VolumioPlayerBar extends LitElement {
   }
 
   _resyncVolume() {
+    // Round 3: never under the user's finger; applied when the drag ends without a new value.
+    if (this._volDragging) {
+      this._volResyncPending = true;
+      return;
+    }
+    this._volResyncPending = false;
     for (const el of this.renderRoot?.querySelectorAll?.(".vol-slider, .mini-vol-slider") || []) {
       el.value = String(this.volume);
     }
@@ -872,6 +880,7 @@ class VolumioPlayerBar extends LitElement {
                 .value=${String(this.volume)}
                 @input=${this._onVolumeInput}
                 @change=${this._onVolumeChange}
+                @pointercancel=${this._onVolumeDragEnd} @blur=${this._onVolumeDragEnd}
                 aria-label="Volume: ${this.volume}%"
               />
             </div>
@@ -943,6 +952,7 @@ class VolumioPlayerBar extends LitElement {
               <input class="mini-vol-slider" type="range" min="0" max="100"
                 .value=${String(this.volume)}
                 @input=${this._onVolumeInput} @change=${this._onVolumeChange}
+                @pointercancel=${this._onVolumeDragEnd} @blur=${this._onVolumeDragEnd}
                 aria-label="Volume: ${this.volume}%" />
             </div>
           ` : ""}
@@ -999,12 +1009,23 @@ class VolumioPlayerBar extends LitElement {
   }
 
   _onVolumeInput(e) {
-    // Live preview while dragging (no command yet)
+    // Live preview while dragging (no command yet). Round 3: a drag is under way.
+    this._volDragging = true;
   }
 
   _onVolumeChange(e) {
+    // Round 3: the drag ends with a new value; it supersedes a resync that waited for it.
+    this._volDragging = false;
+    this._volResyncPending = false;
     const val = parseInt(e.target.value, 10);
     this._command("volume_set", val);
+  }
+
+  /** Round 3: the drag ended without a change event (cancelled, focus left): apply a waiting resync. */
+  _onVolumeDragEnd() {
+    if (!this._volDragging) return;
+    this._volDragging = false;
+    if (this._volResyncPending) this._resyncVolume();
   }
 
   _goToNowPlaying() {

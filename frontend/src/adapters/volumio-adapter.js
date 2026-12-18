@@ -60,6 +60,8 @@ const WS_CLOSING = 2;             // WebSocket.CLOSING (CLOSED = 3)
 const TAP_TIMEOUT_MS = 10000;     // the cloud Worker gives up on the device after 8 s, so it answers first
 const TAP_WAIT_MAX_MS = 5000;     // a tap that waited longer than this (wall clock) is dropped
 const TAP_QUEUE_MAX = 8;          // waiting taps; a tap beyond this is dropped
+const TRANSITION_CHECK_MS = 3000; // round 3: a track change with no answer yet -> ask for the state
+const REFRESH_BARRIER_MS = 3000;  // round 3: after an unknown outcome, new taps wait this long for fresh state
 // T70-T round 2: the values a tap may carry (anything else is dropped before any request).
 const TAP_VALUE = {
   seek: (v) => Number.isInteger(v) && v >= 0 && v <= 86400,
@@ -299,9 +301,13 @@ export class VolumioAdapter {
     this._unavailable = false;
     this._tapQueue = [];              // T70-T: waiting taps { cmd, value, at, uri, pos, resolve }
     this._tapInFlight = false;
-    // T70-T round 2: a next / prev was sent and its effect is not in the shown state yet: null |
-    // "sent" | "answered" (cleared by the first pushState after the answer).
-    this._trackTap = null;
+    // T70-T round 3: track-changing sends (next, prev, play from queue, replace-and-play, play
+    // playlist) not verified yet: { from: identity visible when sent, asked: a fresh state was
+    // requested for it, timer }. See _beginTransition / _verifyTransitions / _seekStillValid.
+    this._transitions = [];
+    // Round 3: after an unknown outcome, new taps wait for the requested fresh state:
+    // { promise, resolve, timer } or null.
+    this._barrier = null;
 
     // T70-L: wake trace (see wakeTraceEnabled). Times are relative to the last wake (_traceT0).
     this._trace = false;
@@ -388,7 +394,9 @@ export class VolumioAdapter {
     this._stale = false;
     this._verifyPending = false;
     this._unavailable = false;
-    this._trackTap = null;
+    for (const tr of this._transitions) clearTimeout(tr.timer);
+    this._transitions = [];
+    this._endBarrier(false);
     this._afterCloseDelay = null;
     this._trailOnline = false;
     this._freshFailures = 0;
@@ -553,9 +561,9 @@ export class VolumioAdapter {
       case "queue_clear":
         return this._fireAndAck("clearQueue");
       case "queue_play_index":
-        return this._fireAndAck("play", { value: data.index });
+        return this._trackSend(() => this._fireAndAck("play", { value: data.index }));
       case "replace_and_play":
-        return this._fireAndAck("replaceAndPlay", data);
+        return this._trackSend(() => this._fireAndAck("replaceAndPlay", data));
       case "save_queue_to_playlist":
         return this._fireAndAck("saveQueueToPlaylist", { name: data.name });
 
@@ -577,7 +585,7 @@ export class VolumioAdapter {
       case "playlist_remove_track":
         return this._fireAndAck("removeFromPlaylist", this._playlistTrackPayload(data));
       case "playlist_play":
-        return this._fireAndAck("playPlaylist", { name: data.name });
+        return this._trackSend(() => this._fireAndAck("playPlaylist", { name: data.name }));
       case "playlist_enqueue":
         return this._fireAndAck("enqueue", { name: data.name });
 
@@ -777,8 +785,7 @@ export class VolumioAdapter {
         resolve("dropped");
         return;
       }
-      const s = this._state;
-      this._tapQueue.push({ cmd, value, at: Date.now(), uri: s?.uri, pos: s?.position, resolve });
+      this._tapQueue.push({ cmd, value, at: Date.now(), id: this._identity(), resolve });
       this._pumpTaps();
     });
   }
@@ -799,8 +806,87 @@ export class VolumioAdapter {
    * it is still waiting to show its effect.
    */
   _seekStillValid(tap) {
+    const id = this._identity();
+    return !this._stale && id === tap.id && !this._transitions.some((tr) => tr.from === tap.id);
+  }
+
+  /** Round 3: the visible track identity (uri + queue position). */
+  _identity() {
     const s = this._state;
-    return !this._stale && this._trackTap === null && s?.uri === tap.uri && s?.position === tap.pos;
+    return s ? `${s.uri ?? ""}|${s.position ?? ""}` : null;
+  }
+
+  /**
+   * Round 3: a track-changing send starts here. It stays unverified until a pushed state shows an
+   * identity other than `from`. The device is asked for its state after the answer (or after
+   * TRANSITION_CHECK_MS); a reply still showing `from` (the command had no effect yet, or none at
+   * all, e.g. Next on the last track) keeps it, and it is asked once more TRANSITION_CHECK_MS later:
+   * the reply to that second request ends it whatever it shows.
+   */
+  _beginTransition() {
+    const tr = { from: this._identity(), asked: 0, replyDue: false, timer: null };
+    tr.timer = setTimeout(() => this._askTransition(tr), TRANSITION_CHECK_MS);
+    this._transitions.push(tr);
+    return tr;
+  }
+
+  /** The command answered (or the bound passed): ask the device for its current state. */
+  _askTransition(tr, request = true) {
+    clearTimeout(tr.timer);
+    tr.timer = null;
+    if (!this._transitions.includes(tr) || tr.replyDue) return;
+    tr.asked += 1;
+    tr.replyDue = true;
+    if (request) this._requestState();
+  }
+
+  /** Its own command never reached the device: nothing to verify. Other commands never end it. */
+  _endTransition(tr) {
+    clearTimeout(tr.timer);
+    this._transitions = this._transitions.filter((x) => x !== tr);
+  }
+
+  _verifyTransitions(id) {
+    this._transitions = this._transitions.filter((tr) => {
+      if (id !== tr.from || (tr.replyDue && tr.asked >= 2)) {
+        clearTimeout(tr.timer);
+        return false;
+      }
+      if (tr.replyDue) {
+        // the reply still shows the old track: ask once more later
+        tr.replyDue = false;
+        clearTimeout(tr.timer);
+        tr.timer = setTimeout(() => this._askTransition(tr), TRANSITION_CHECK_MS);
+      }
+      return true;
+    });
+  }
+
+  /** Round 3: a track-changing socket send (play from queue, replace-and-play, play playlist). */
+  async _trackSend(send) {
+    const tr = this._beginTransition();
+    const r = await send();
+    if (r?.response?.success === false) this._endTransition(tr);
+    return r;
+  }
+
+  _startBarrier() {
+    this._endBarrier(false);
+    let resolve;
+    const promise = new Promise((r) => (resolve = r));
+    const b = { promise, resolve, timer: null };
+    b.timer = setTimeout(() => {
+      if (this._barrier === b) this._endBarrier(false);
+    }, REFRESH_BARRIER_MS);
+    this._barrier = b;
+  }
+
+  _endBarrier(fresh) {
+    const b = this._barrier;
+    if (!b) return;
+    this._barrier = null;
+    clearTimeout(b.timer);
+    b.resolve(fresh);
   }
 
   async _pumpTaps() {
@@ -808,7 +894,18 @@ export class VolumioAdapter {
     this._tapInFlight = true;
     try {
       while (this._tapQueue.length) {
+        // Round 3: after an unknown outcome, a newly entered tap waits for the fresh state; none
+        // within REFRESH_BARRIER_MS -> the waiting taps are dropped (no toast).
+        if (this._barrier) {
+          const fresh = await this._barrier.promise;
+          if (!fresh) {
+            this._wt("no fresh state after the unknown outcome: waiting taps dropped");
+            this._dropWaitingTaps();
+            continue;
+          }
+        }
         const tap = this._tapQueue.shift();
+        if (!tap) continue;
         if (Date.now() - tap.at > TAP_WAIT_MAX_MS) {
           // The user has moved on: no toast; the screen catches up with the real state.
           this._wt(`tap ${tap.cmd} dropped (waited more than ${TAP_WAIT_MAX_MS}ms)`);
@@ -823,23 +920,21 @@ export class VolumioAdapter {
           this._tapDropped(tap.cmd);
           continue;
         }
-        const trackTap = tap.cmd === "next" || tap.cmd === "prev";
-        if (trackTap) this._trackTap = "sent";
+        const tr = tap.cmd === "next" || tap.cmd === "prev" ? this._beginTransition() : null;
         const outcome = await this._sendTap(tap.cmd, tap.value);
         this._wt(`tap ${tap.cmd}: ${outcome}`);
         tap.resolve(outcome);
-        if (trackTap) {
-          // Not delivered: nothing to wait for. Otherwise the next pushState shows the effect.
-          if (outcome === "not_delivered" || outcome === "refused" || outcome === "limited" || outcome === "auth") this._trackTap = null;
-          else if (this._trackTap === "sent") {
-            this._trackTap = "answered";
-            if (outcome === "ok") this._requestState(); // a failure asks below
-          }
+        if (tr) {
+          // Not delivered: nothing to verify. Otherwise ask for the device's state now.
+          if (outcome === "not_delivered" || outcome === "refused" || outcome === "limited" || outcome === "auth") this._endTransition(tr);
+          else if (outcome === "ok") this._askTransition(tr);
+          else this._askTransition(tr, false); // unknown: the failure path below asks once
         }
         if (outcome === "ok") continue;
         // Round 2: an unknown outcome (may have acted) stops the queue too: what waits was aimed at a
         // state that may be gone; the screen catches up with fresh state first.
         if (outcome === "auth" || outcome === "limited" || outcome === "unknown") this._dropWaitingTaps();
+        if (outcome === "unknown") this._startBarrier();
         if (outcome === "auth") {
           if (this.onUnauthorized) this.onUnauthorized();
           continue;
@@ -860,6 +955,7 @@ export class VolumioAdapter {
 
   _dropWaitingTaps() {
     for (const tap of this._tapQueue.splice(0)) {
+      this._wt(`tap ${tap.cmd}: dropped`);
       tap.resolve("dropped");
       this._tapDropped(tap.cmd);
     }
@@ -1365,7 +1461,9 @@ export class VolumioAdapter {
     this._state = data;
     this._firstPushStateReceived = true;
     this._unavailable = false; // T70-T (T7): real state again (the diff below fires it)
-    if (this._trackTap === "answered") this._trackTap = null; // round 2: the next / prev shows now
+    // Round 3: a different identity (or the state asked for after the command) verifies a track change.
+    this._verifyTransitions(this._identity());
+    this._endBarrier(true);
     // Round 4: while the resume probe is unanswered (or the socket is closing), a pushState proves
     // nothing: the browser may have buffered it before the page froze, on a socket that is dead
     // now. It is shown, but verification goes on. The probe pings BEFORE it asks for the state, so
