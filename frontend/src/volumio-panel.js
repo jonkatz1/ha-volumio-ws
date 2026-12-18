@@ -803,6 +803,11 @@ class VolumioPanel extends LitElement {
       );
       this._tapFailures += 1;
     };
+    // Round 2: a tap dropped before any request (replaced, queue full, waited too long): the
+    // controls go back to the shown state, no toast.
+    this._adapter.onTapDropped = () => {
+      this._tapFailures += 1;
+    };
     // Standalone: connect immediately. HA mode connects in willUpdate
     // when hass arrives.
     // T57: cloud connects to the validated tunnel host — https/wss on
