@@ -85,6 +85,20 @@ export function cloudDotClass(status) {
 }
 
 /**
+ * T70-L round 2: a device waiting for a code (idle / error) whose status names no LitGUI server
+ * runs a plugin older than T72 round 8 (the first to report `origin` in /api/cloud). A code can't
+ * be tied to a server there, so pairing stays off: this says why and what to do. "" otherwise.
+ */
+export const PAIR_UPDATE_MESSAGE =
+  "This device's LitGUI plugin needs an update before it can be paired. Update LitGUI on the device (Volumio → Plugins), then enter the pairing code.";
+
+export function pairBlockedMessage(status) {
+  const state = cloudState(status);
+  if (state !== "idle" && state !== "error") return "";
+  return status && typeof status.origin === "string" ? "" : PAIR_UPDATE_MESSAGE;
+}
+
+/**
  * Message for a refused POST /api/pair ({ ok, status, body } from submitPairCode). The plugin
  * answers 409 { state } when it isn't waiting for a code (or the API origin changed), 415/400 for
  * a malformed request, 500 when it could not store the code.

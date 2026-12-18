@@ -13,7 +13,7 @@
 import { LitElement, html, css } from "lit";
 import { unsafeHTML } from "lit/directives/unsafe-html.js";
 import { iconDark } from "../assets/branding/index.js";
-import { cloudState, cloudStateLabel, cloudDotClass, STALE_PAIR_MESSAGE } from "../utils/cloud-labels.js";
+import { cloudState, cloudStateLabel, cloudDotClass, pairBlockedMessage, STALE_PAIR_MESSAGE } from "../utils/cloud-labels.js";
 import { PairDraft, pairServerName } from "../utils/pair-draft.js";
 
 class VolumioSettingsPanel extends LitElement {
@@ -508,8 +508,8 @@ class VolumioSettingsPanel extends LitElement {
             </div>
             ${this._pairDraft.needsConfirmation(this.cloudStatus) ? html`
               <div class="setting-desc">This code will be sent to ${pairServerName(this.cloudStatus.origin)}. Pair only if it came from that server's dashboard.</div>
-            ` : this._pairDraft.code.trim() && !this._pairDraft.canSubmit() ? html`
-              <div class="setting-desc">Waiting for the device to report its LitGUI server…</div>
+            ` : pairBlockedMessage(this.cloudStatus) ? html`
+              <div class="setting-desc pair-blocked">${pairBlockedMessage(this.cloudStatus)}</div>
             ` : ""}
             ${this.cloudPairError ? html`
               <div class="pair-error">${this.cloudPairError}</div>
