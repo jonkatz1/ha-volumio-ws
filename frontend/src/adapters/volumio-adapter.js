@@ -216,7 +216,9 @@ export class VolumioAdapter {
     this._freshTimer = null;          // round 2: liveness proven, waiting for a fresh pushState
     this._trailOnline = false;        // round 2: an `online` was folded into the debounce window
     this._freshFailures = 0;          // round 3: reconnects since the last pushState for lack of one
-    this._resumeAfterClose = false;   // round 2: a resume found the socket already closing
+    // round 2: a resume / recovery found the socket already closing: the reconnect delay it wanted
+    // (0 = now; round 4: a no-state backoff), applied by the close handler. null = none pending.
+    this._afterCloseDelay = null;
     this._stale = false;
     this._staleListeners = new Set();
     this._held = new Map(); // kind -> { event, data, uri, timer }; insertion order = tap order
@@ -277,7 +279,7 @@ export class VolumioAdapter {
     this._clearTimers();
     this._dropHeld();
     this._stale = false;
-    this._resumeAfterClose = false;
+    this._afterCloseDelay = null;
     this._trailOnline = false;
     this._freshFailures = 0;
     this._staleListeners.clear();
@@ -924,12 +926,20 @@ export class VolumioAdapter {
         const code = evt && typeof evt.code === "number" ? evt.code : 0;
         this._lastCloseCode = code;
         this._handleConnectionLost();
-        // T70-W round 2: a resume that found this socket closing waited for this event (and its
-        // code). The device host's session codes keep their own retry (4401 fast retry, backoff);
-        // anything else reconnects now, as the resume would have.
-        if (this._resumeAfterClose) {
-          this._resumeAfterClose = false;
-          if (code !== 4401 && code !== 4503) this.reconnectNow();
+        // T70-W round 2: a resume / recovery that found this socket closing waited for this event
+        // (and its code). The device host's session codes keep their own retry (4401 fast retry,
+        // backoff); anything else reconnects as the deferred caller wanted: now, or (round 4) after
+        // its no-state backoff.
+        const after = this._afterCloseDelay;
+        this._afterCloseDelay = null;
+        if (after !== null && code !== 4401 && code !== 4503) {
+          if (after > 0) {
+            clearTimeout(this._reconnectTimer);
+            this._reconnectTimer = null;
+            this._scheduleReconnect(after);
+          } else {
+            this.reconnectNow();
+          }
         }
       });
     });
@@ -1027,7 +1037,7 @@ export class VolumioAdapter {
     this._emit("getState");
     this._emit("getBrowseSources");
     // T70-W round 2: after a reconnect the stale mark lifts only with a pushState: bound the wait.
-    this._resumeAfterClose = false;
+    this._afterCloseDelay = null;
     if (this._stale) this._awaitFresh();
   }
 
@@ -1399,7 +1409,7 @@ export class VolumioAdapter {
     // Verification starts here: from now on taps are held (round 3: also when deferring below).
     this._setStale(true);
     if (this._ws.readyState >= WS_CLOSING) {
-      this._resumeAfterClose = true;
+      this._afterCloseDelay = 0;
       return;
     }
     if (this._probeTimer || this._freshTimer) return; // verification already under way
@@ -1460,8 +1470,9 @@ export class VolumioAdapter {
     this._clearProbe();
     const ws = this._ws;
     if (ws && ws.readyState >= WS_CLOSING) {
-      // Closing on its own meanwhile: let its close handler run with its code (see _open).
-      this._resumeAfterClose = true;
+      // Closing on its own meanwhile: let its close handler run with its code and then apply
+      // this delay (see _open).
+      this._afterCloseDelay = delay;
       return;
     }
     this._ws = null;
