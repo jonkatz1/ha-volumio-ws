@@ -1544,6 +1544,15 @@ acquire_token() {
         backoff=$(( backoff * 2 )); if [ "$backoff" -gt 60 ]; then backoff=60; fi
         ;;
       *)
+        # T71 round 2: once a flagged 402 is known, an inconclusive answer (429, 5xx,
+        # timeout, network, malformed) never restarts the service: the connector stays
+        # stopped and the token is fetched again after the lapsed wait.
+        if [ -n "$LAPSED_STATE" ]; then
+          log "token fetch inconclusive while suspended ($TOKEN_RESULT, HTTP $HTTP_CODE) -- tunnel stays down, retry in ${LAPSED_WAIT}s"
+          status_write lapsed "$LAPSED_STATE"
+          sleep_for "$LAPSED_WAIT"
+          continue
+        fi
         log "ERROR: token fetch failed ($TOKEN_RESULT, HTTP $HTTP_CODE)"
         exit 1
         ;;

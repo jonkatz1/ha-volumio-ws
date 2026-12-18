@@ -2401,6 +2401,22 @@ case_t71_inconclusive_while_lapsed_keeps_tunnel_down() {
   check "then 200 -> running" wait_for 40 eval 'cf_starts_at_least 2 && state_is running'
 }
 
+case_t71r2_lapsed_429_and_network_stay_in_process() {
+  WRAPPER_EXTRA="$POLL_TRACE
+HTTP_MAX_TIME=2"
+  pair_running || { bad "setup pair"; return; }
+  set_access subscription_required 60
+  check "lapsed at recheck, tunnel down" wait_for 40 eval 'state_is lapsed && cf_none_running'
+  # next fetches: a 429, then a hung request (curl times out -> network failure 000), then the real 402
+  script_token '[{"status":429,"body":{"error":"Too many requests"},"headers":{"Retry-After":"10"}},{"hangMs":4000}]'
+  check "the 429 and the timed-out fetch were both answered while lapsed" wait_for 90 eval '[ "$(reqs token 429)" -ge 1 ] && log_has "token fetch inconclusive while suspended (other, HTTP 000)"'
+  check "never exit 1 (no systemd restart loop): wrapper alive" wrapper_alive
+  check "status stays lapsed, tunnel down, identity kept" eval 'state_is lapsed && cf_none_running && identity_intact'
+  check "  ... and the 402 comes back after the lapsed wait" wait_for 60 eval '[ "$(reqs token 402)" -ge 2 ]'
+  set_access ok
+  check "then 200 -> running" wait_for 60 eval 'cf_starts_at_least 2 && state_is running'
+}
+
 # ======================================================================
 ALL_CASES=(
   fresh_pair
@@ -2535,6 +2551,7 @@ ALL_CASES=(
   t71_402_without_flag_is_other
   t71_lapsed_retry_after_clamped
   t71_inconclusive_while_lapsed_keeps_tunnel_down
+  t71r2_lapsed_429_and_network_stay_in_process
 )
 
 CASES=("$@")
