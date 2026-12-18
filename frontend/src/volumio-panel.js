@@ -103,6 +103,8 @@ class VolumioPanel extends LitElement {
       _toastOpen: { type: Boolean, state: true },
       _toastUndo: { type: String, state: true },
       _toastUndoData: { type: Object, state: true },
+      // T70-T: failed player taps so far (the player bar resyncs its volume thumb on a change)
+      _tapFailures: { type: Number, state: true },
       // Queue panel state
       _queueConfirmClear: { type: Boolean, state: true },
       _queueSaveOpen: { type: Boolean, state: true },
@@ -711,6 +713,7 @@ class VolumioPanel extends LitElement {
     this._toastOpen = false;
     this._toastUndo = null;
     this._toastUndoData = null;
+    this._tapFailures = 0;
     // Queue panel state
     this._queueConfirmClear = false;
     this._queueSaveOpen = false;
@@ -790,6 +793,16 @@ class VolumioPanel extends LitElement {
     this._adapter.onStaleChange?.(() => {
       this.requestUpdate();
     });
+    // T70-T: volumio/cloud adapters send each player tap as one HTTPS request and report the ones
+    // that did not succeed. The screen only ever shows pushed state; the toast is the tap's feedback.
+    this._adapter.onTapFailed = ({ outcome }) => {
+      this._showToast(
+        outcome === "unknown"
+          ? "Your player didn't answer. Check what's playing."
+          : "Couldn't reach your player."
+      );
+      this._tapFailures += 1;
+    };
     // Standalone: connect immediately. HA mode connects in willUpdate
     // when hass arrives.
     // T57: cloud connects to the validated tunnel host — https/wss on
@@ -1060,6 +1073,7 @@ class VolumioPanel extends LitElement {
           source="${s.source}"
           .volumeEnabled=${s.volumeEnabled}
           .isFavorite=${this._isFavorite}
+          .tapFailures=${this._tapFailures}
           @volumio-command=${this._onCommand}
           @volumio-navigate=${this._onNavigate}
           @volumio-toggle-favorite=${this._onToggleFavorite}
@@ -1200,6 +1214,7 @@ class VolumioPanel extends LitElement {
           mini
           player-state="${s.state}"
           ?stale=${!!this._adapter.stale}
+          .tapFailures=${this._tapFailures}
           title="${s.title}"
           artist="${s.artist}"
           album-art="${artUrl}"

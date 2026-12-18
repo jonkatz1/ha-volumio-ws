@@ -47,6 +47,8 @@ class VolumioPlayerBar extends LitElement {
       isFavorite: { type: Boolean, attribute: "is-favorite" },
       mini: { type: Boolean },
       stale: { type: Boolean, reflect: true },
+      // T70-T: bumped by the panel when a tap failed: the volume thumb goes back to the shown value.
+      tapFailures: { type: Number },
       _displayPosition: { type: Number, state: true },
       _isDragging: { type: Boolean, state: true },
       _miniVolOpen: { type: Boolean, state: true },
@@ -665,12 +667,12 @@ class VolumioPlayerBar extends LitElement {
     this.isFavorite = false;
     this.mini = false;
     this.stale = false;
+    this.tapFailures = 0;
     this._displayPosition = 0;
     this._isDragging = false;
     this._rafId = null;
     this._miniVolOpen = false;
     this._miniMenuOpen = false;
-    this._volResyncTimer = null;
   }
 
   connectedCallback() {
@@ -681,8 +683,6 @@ class VolumioPlayerBar extends LitElement {
   disconnectedCallback() {
     super.disconnectedCallback();
     this._stopProgressAnimation();
-    clearTimeout(this._volResyncTimer);
-    this._volResyncTimer = null;
   }
 
   updated(changed) {
@@ -694,6 +694,8 @@ class VolumioPlayerBar extends LitElement {
     // T70-W round 2: fresh state after stale -> the sliders show it, even when the volume value is
     // unchanged (Lit leaves a user-moved thumb alone if the bound value did not change).
     if (changed.has("stale") && changed.get("stale") === true && !this.stale) this._resyncVolume();
+    // T70-T: a failed tap -> the slider shows the real (shown) volume again.
+    if (changed.has("tapFailures") && changed.get("tapFailures") !== undefined) this._resyncVolume();
   }
 
   _resyncVolume() {
@@ -986,6 +988,8 @@ class VolumioPlayerBar extends LitElement {
   }
 
   _onProgressClick(e) {
+    // T70-T (T10): inert while "Updating…": the shown track may not be the playing one.
+    if (this.stale) return;
     const rect = e.currentTarget.getBoundingClientRect();
     const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
     const seekTo = Math.floor(pct * (this.duration || 0));
@@ -999,15 +1003,6 @@ class VolumioPlayerBar extends LitElement {
   _onVolumeChange(e) {
     const val = parseInt(e.target.value, 10);
     this._command("volume_set", val);
-    // T70-W round 2: while stale the adapter holds this change for at most 5 s and then drops it;
-    // if the state is still stale then, put the thumb back on the shown volume.
-    if (this.stale) {
-      clearTimeout(this._volResyncTimer);
-      this._volResyncTimer = setTimeout(() => {
-        this._volResyncTimer = null;
-        if (this.stale) this._resyncVolume();
-      }, 5000);
-    }
   }
 
   _goToNowPlaying() {

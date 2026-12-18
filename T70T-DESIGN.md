@@ -1,6 +1,6 @@
 # T70-T design — player taps as one HTTPS request (cloud through the Worker, and LAN)
 
-Status: **PROPOSAL, waiting for Jon.** Design only; nothing built. No code before Jon approves §0.
+Status: **APPROVED and BUILT.** Jon approved T1–T11 exactly as recommended (ruling 2026-12-18, QUICKREF "Jon rulings 2026-12-18 (leans, do J1-J4)"). Built as written; the differences are listed in §11 (build deltas).
 Branches: ha-volumio-ws `feat/T70T-https-taps` (from `feat/T70W-wake-refresh` @ `7f060a4`); litgui-site `feat/T70T-https-taps` (from E `5795e12` + the two T70-L `shell-src` files from `72edfe7`, commit `c0c9f80`; cloud bundle sha256 `4d8715e4…` = what preview serves).
 Tags: **[V]** verified by reading code or by running against `.26` in this session; **[I]** inference, not verified; **[U]** unverified, must be proven by a named test.
 
@@ -392,3 +392,35 @@ New scratch harness `C:\dev\t70t-harness`, a copy of `C:\dev\t70w-harness` (outs
 - **Carried to T59:** the T9 binding in prod `wrangler.toml` (namespace id); the plugin release carries the rebuilt LAN bundle; merging E's and T70-W's `T70-DESIGN.md` (§0); Safari/iOS evidence.
 - **Carried to Phase 9:** §7 (bearer branch, `toggle`, state without a socket, Capacitor origin, ATS).
 - **Session incident:** §1.6 (one unplanned HEAD executed `volume NaN` on `.26`; no effect; logged).
+
+---
+
+## 11. Build deltas (what the build did differently from, or added to, §1–§10)
+
+Built 2026-12-18 on both `feat/T70T-https-taps` branches. Everything not listed here was built as written.
+
+### 11.1 Corrections to the Step 0 facts
+1. **§1.8 / T7, the "unavailable" guard.** The design said a socket close blanks the player and the panel then refuses every tap (`volumio-panel.js:3445`). Reading the code again: the close did fire an "unavailable" state event, but the panel renders from `adapter.getState()`, which kept returning the last pushState, so the screen kept the last state and the guard never fired after a close. Taps were not refused; they were held (T70-W). The build therefore implements T7 in the adapter: `getState()` returns "unavailable" only while the connection is in trouble (`_unavailable`, set by the `_reportTrouble` condition, lifted by the next pushState). Before T70-T the screen never showed "unavailable" once it had a state; now it does, on trouble only.
+2. **T7 on LAN.** `_reportTrouble` used to return early without a hook (LAN sets none). The trouble condition is now evaluated first, so LAN also shows "unavailable" on trouble (first connect failed, two reconnects failed in a row); the hook call stays cloud-only.
+
+### 11.2 Client details the design left open
+3. **Queue details (§4.4).** A replaced waiting tap is removed and the newer one goes to the end of the queue (it keeps its own tap order). When 8 taps are already waiting, the new tap is dropped (no toast).
+4. **Outcomes.** LAN: 200 + `"<cmd> Success"` → ok; a body with `Error` → refused; anything else (network error, timeout, unreadable or other answer) → unknown. Cloud: 200 without `{"ok":true}` and any status outside the §2.2 table → unknown. Toast copy: unknown → "Your player didn't answer. Check what's playing."; not_delivered, refused and limited → "Couldn't reach your player." (T6 has two strings; refused and limited use the first).
+5. **Client timeout.** The 10 s limit is the adapter's own timer + `AbortController` (not `AbortSignal.timeout`), so it also covers reading the answer and follows the page's clock.
+6. **T10 in two places.** `adapter.seek()` sends nothing while stale (this also covers the panel's keyboard seek), and the player bar's progress bar ignores clicks while stale. Seek is clamped to 0…shown duration (0…86400 when the duration is unknown).
+7. **Volume thumb resync.** The panel counts failed taps (`_tapFailures`) and binds it to both player bars (`.tapFailures`); a change resyncs the sliders. The 5 s `_volResyncTimer` is gone.
+8. **`stop()`** is outside the tap allowlist (T3) and unused by the panel; it now emits the socket event directly (it used to go through the held-tap path).
+9. **Unit cases rewritten** beyond the §5.2 list: L7, L8, L10, L11 and R1 also asserted a tap "sent once, through the socket"; they now assert one HTTPS request and no socket frame. R6 (held seek keyed to the queue entry) became the T10 case.
+
+### 11.3 Worker details
+10. **Upstream mapping (§2.3).** Statuses are checked in this order: `DOWN_STATUSES` → 502 `device_unreachable`; any 3xx → 502 `upstream_redirect`; media type not `application/json` → 502 `bad_upstream_content_type`; then the bounded body. A non-200 JSON answer without `Error` (for example a 404) → 502 `bad_upstream_content_type`. The 8 s abort covers reading the body too.
+11. **Body decoding.** The tap body must be valid UTF-8 (`TextDecoder` fatal) before `JSON.parse`; `cmd` must be a string and an own key of the command table (`__proto__`, `toString` → 400).
+12. **Logging.** `tap <deviceId> <cmd> <status>` is logged for the upstream outcome and for 429; never the value or the cookie.
+13. **`namespace_id`** (T9: "Jon picks"): the build uses `"7001"` (preview) and `"7002"` (prod), the design's examples. Jon confirms they are unique in the account before the first deploy.
+14. **Miniflare `ratelimits` [U → V].** `wrangler dev` 4.116.0 simulates the binding locally (`env.TAP_LIMITER (30 requests/10s) Rate Limit local`); T-W8 ran against it.
+
+### 11.4 Tests (scratch harness `C:\dev\t70t-harness`, outside the repos)
+- A copy of `t70w-harness` (frontend wake suites, browser suites, fake Volumio); the server-side T69/T70 suites, helpers and D1 state come from `t70e-harness`, because the litgui-site branch is E-based.
+- New: `t70t-tap-unit.mjs` (W-T1–W-T9), `t70t-worker-http.mjs` (T-W1–T-W8), BRT1–BRT6 in `t70-browser.mjs`, LBRT1–LBRT2 in `t70l-lan-browser.mjs`. `fake-volumio.mjs` gained `GET /api/v1/commands/` (journal + switchable answers) and a journal of every socket event a page sends; `harness-worker.js` gained a stub for the device's command API (`/__harness/tap`, `/__harness/tapcalls`).
+- BRT2 [I → V]: Chromium sends `Origin: https://{device}` on the shell's same-origin `fetch()` POST under `Referrer-Policy: no-referrer` (read from the headers Chrome sent, CDP `requestWillBeSentExtraInfo`).
+- `t70e-http.mjs` (E's Pages challenge suite) was not run: it needs E's step-3 `CHALLENGE_KEYS` dev setup, and T70-T changes no Pages code.
