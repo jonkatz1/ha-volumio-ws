@@ -1,0 +1,394 @@
+# T70-T design — player taps as one HTTPS request (cloud through the Worker, and LAN)
+
+Status: **PROPOSAL, waiting for Jon.** Design only; nothing built. No code before Jon approves §0.
+Branches: ha-volumio-ws `feat/T70T-https-taps` (from `feat/T70W-wake-refresh` @ `7f060a4`); litgui-site `feat/T70T-https-taps` (from E `5795e12` + the two T70-L `shell-src` files from `72edfe7`, commit `c0c9f80`; cloud bundle sha256 `4d8715e4…` = what preview serves).
+Tags: **[V]** verified by reading code or by running against `.26` in this session; **[I]** inference, not verified; **[U]** unverified, must be proven by a named test.
+
+Ruled and not reopened: taps go as one HTTPS request and the WebSocket stays for state (pushState, queue, browse); every new device path goes through the Worker with the pin 3 `Origin` check and the `__Host-lgd` session/ownership check (one D1 query), pin 1 headers, explicit allowlist (everything else 404); Worker 401 = sign-in round trip, 503 = retry; locked device-auth semantics unchanged; **no tap is ever sent twice; a tap that cannot be delivered is dropped and the UI shows the real state, never a guess.**
+
+---
+
+## 0. Decisions for Jon (each with recommendation and tradeoff)
+
+| # | Item | Recommendation | Tradeoff |
+|---|------|----------------|----------|
+| **T1** | Cloud route | A **Worker-owned `POST /__litgui/cmd`** with a JSON body `{cmd, value?}`. The Worker checks it and builds the device request itself: `GET /api/v1/commands/?cmd=…`, Volumio's stock REST command API (every Volumio has it; no plugin change). | New Worker code and one allowlist entry. Rejected: (b) forwarding the device path as is: the device path is GET-only [V], a same-origin GET carries no `Origin`, so pin 3 can't apply, and the client's query string would reach the device. (c) A LitGUI `pluginEndpoint` command: needs a plugin release (T59), and taps stop working whenever the plugin isn't running. |
+| **T2** | LAN route | **Directly to Volumio**: `GET http://{host}:3000/api/v1/commands/?cmd=…` from the LAN page. This is the same origin the LAN page already uses for its socket and `pluginEndpoint`. Volumio answers with `Access-Control-Allow-Origin: *` [V], so the `:7777` page can read the response. No `plugin/index.js` change. | Volumio's REST API is unauthenticated GET on the LAN. Any page in any browser on the LAN can already fire it (`<img src>` is enough), and that is a stock Volumio exposure LitGUI doesn't change. Rejected: a `:7777` proxy route. It adds plugin code and a plugin release, and buys no security because `:3000` stays open. |
+| **T3** | Command set (explicit allowlist) | **`play`, `pause`, `next`, `prev`, `seek`, `volume`, `mute`, `unmute`, `random`, `repeat`**: exactly what the panel sends through `_command` today [V]. Excluded: `stop`, `toggle`, `clearQueue`, `playplaylist`, `play` with `N`, the airplay/usb commands. Queue, browse, favourites and play-from-queue stay on the WebSocket. | Phase 9 headset buttons may want `toggle`; add it then (one table row). |
+| **T4** | Play/pause | **Settled at tap time from the shown state into an explicit `play` or `pause`** (today's `playPause()`). | Explicit commands are idempotent, and they do what the icon showed. With a stale display, a tap can be a no-op (pause when the device is already paused). The fresh state then shows the truth and the next tap works. `toggle` would instead do the opposite of what the user saw. |
+| **T5** | Delivery | **Exactly one request per tap; nothing resends it** (not the adapter, the shell or the Worker), whatever the outcome (503, 502, 504, timeout, network error). **One tap in flight per page.** Taps that arrive meanwhile wait in order. A waiting tap is replaced by a newer one of the same absolute kind: volume (`volume`/`mute`/`unmute`), seek, play/pause, random, repeat. `next`/`prev` are never merged. A tap that has waited > 5 s is dropped. | Strict order (no reordered pause→play). On a slow link a double Next takes about 2 × RTT instead of about 1 × RTT. A user who taps faster than the device answers loses intermediate volume steps, never the last one. |
+| **T6** | What the UI shows | **No optimistic state**: the shown state changes only by pushState, as today. The tap's own outcome drives feedback only. If it failed, a toast appears, the volume thumb returns to the shown value, and fresh state is requested. Copy: not delivered → "Couldn't reach your player."; outcome unknown → "Your player didn't answer. Check what's playing." | The response is the per-tap feedback. State still waits for pushState, which after a wake comes within the existing ≈ 2 s verification. Optimistic display was rejected: Volumio answers "Success" even when the command failed inside [V], and a pause on webradio becomes a stop [V], so a local guess can be wrong. |
+| **T7** | State during a reconnect | Today a socket close blanks the player to "unavailable", and the panel then refuses every tap (`volumio-panel.js:3445`). **Keep the last real state, marked "Updating…", while the adapter reconnects.** Switch to "unavailable" only when the adapter reports connection trouble: first connect failed, two reconnects failed in a row, or 4401/4503 (the existing `_reportTrouble` signal). | Taps work during a reconnect, which is the brief's main gap. If the device is really down, a tap fails with a toast within the timeout, and the shell's "Device offline" card follows on trouble. The shown state is labelled as unverified, never presented as current. |
+| **T8** | A Worker 503 on a tap (D1 blip) | **Dropped, with a toast.** No automatic tap retry, although a 503 is decided before forwarding (never delivered). "503 = retry" stays the session layer's meaning: the shell's banner and session re-check. | A D1 blip costs a tap, and the user taps again. The alternative is one retry after `Retry-After: 5`, which is safe for at-most-once but fires a tap 5 s late, which surprises more. **This interprets a ruled item; Jon confirms.** |
+| **T9** | Abuse limit | **Workers Rate Limiting binding** (`ratelimits`, no D1), keyed **per device lane** `dev:{id}` and charged **after** auth: **30 taps per 10 s per device** → 429 + `Retry-After: 10`. This needs one new binding per env in `wrangler.toml` (a Cloudflare binding change). | Counts are per Cloudflare location and approximate. The hot path stays at one D1 query. Rejected: a D1 lane (a second query plus a write per tap). The alternative is no limit: the route adds no capability the WebSocket lacks, and the WebSocket has no limit. |
+| **T10** | Seek while "Updating…" | **The seek bar doesn't send while the state is stale** (it may be the wrong track). Every other tap goes at once. | Seek is the only tap whose meaning depends on which track is playing. It is blocked only for the about 2 s "Updating…" window. Today's held seek was dropped on a track change for the same reason. |
+| **T11** | Phase 9 seam (record, don't build) | The tap route's auth is one function: cookie + exact `Origin` today. Phase 9 adds an `Authorization: Bearer <device-scoped token>` branch (option B). Requests that carry no ambient credential are exempt from the `Origin` check (CSRF needs a cookie). The wire body is identical. | Nothing to build now. Recording it keeps native controls on the same route and allowlist instead of a second command path. |
+
+Not for Jon (inside scope, built as stated): removal of held taps; the P2 fix (§5.4); the P3 wording (§5.5); the Worker check order and status codes (§2–§3).
+
+Cross-task: **T71** rebases onto T70-T's `worker.js` (new route + binding; QUICKREF already notes it). The **T70-W `T70-DESIGN.md` §8.3** text lives on litgui-site `feat/T70W-wake-refresh` (`72edfe7`), not on E (`5795e12`; merge-base `7f83ee0`). E's and T70-W's `T70-DESIGN.md` have diverged, and whoever merges them for T59 combines §8.3 with §15–16. T70-T's pointer (§17 on this branch) refers to §8.3 by name.
+
+---
+
+## 1. Facts established (Step 0)
+
+1. **Volumio REST command API [V]** (`.26`, `/volumio/app/plugins/user_interface/rest_api/{index,playback}.js`, read over SSH).
+   - `GET /api/v1/commands/?cmd=<c>[&param]`. The router is mounted recursively (`api.use('/api', api)`, `api.use('/v1', api)`), so `/api/commands`, `/api/v1/v1/commands` etc. reach the same handler. The Worker builds the exact path itself.
+   - Commands: `play` (optional `N` = queue index), `toggle`, `stop`, `pause`, `clearQueue`, `prev`, `next`, `volume` (`volume` = integer, `plus`, `minus`, `mute`, `unmute`, `toggle`), `playplaylist` (`name`), `seek` (`position` = integer seconds, `plus`, `minus`), `repeat` (`value` = `true`/`false`, absent = toggle), `random` (same), and `startAirplayPlayback`, `stopAirplayPlayback`, `airplayActive`, `airplayInactive`, `usbAudioAttach`, `usbAudioDetach`.
+   - Values are `parseInt`ed with no validation: `volume=abc` reaches ALSA as `NaN` [V, see 6].
+2. **Response [V].** `200 application/json; charset=utf-8`.
+   - The handler answers in `.done()` after the command router's promise settles: `{"time":<ms>,"response":"<cmd> Success"}`.
+   - A command whose promise **rejects** is logged by `pushError` and still answers "Success" (`.fail(pushError).done(…)`).
+   - An unknown or empty `cmd` answers `200 {"Error":"command not recognized"}`; an exception answers `200 {"Error":"Failed to execute command"}`.
+   - `play` with `N` has no `.fail`; a rejection there leaves the request unanswered [V by reading; not exercised].
+   - So: 200 + "Success" = **Volumio processed the request**, not "it had the effect".
+3. **REST and WebSocket do the same thing [V].** The socket handlers (`websocket/index.js:176-311`) and the REST handlers call the same `commandRouter` functions: `volumioPlay`, `volumioPause`, `volumioNext`, `volumioPrevious`, `volumioSeek`, `volumiosetvolume`, `volumioRandom`, `volumioRepeat`. The differences:
+   - REST answers per request; the socket has no ack or id.
+   - REST `repeat` always passes `repeatSingle=false`. The adapter never sends `repeatSingle` either, so nothing changes.
+   - REST logs `Client requests Volumio <cmd>` to the journal for every command (`logStart`). The socket logs only `CoreCommandRouter::…`, which gives the phone test an exact per-tap count (§8.4).
+4. **Idempotency [V by reading `statemachine.js`].**
+   - `pause` acts only from `play` (webradio: `play`→`stop`).
+   - `play` acts only from `stop` or `pause`; while playing it is a no-op, apart from `unSetVolatile()`, which the socket path does too.
+   - Absolute `volume`/`seek`/`random=<v>`/`repeat=<v>` and `mute`/`unmute` are idempotent. **`next`, `prev` and `toggle` are not.**
+5. **Live pair (the one allowed state change, logged in `C:\dev\t70t-evidence\playpause-log.txt`) [V].** A read-only EIO3 socket listened while `.26` played "All Of You":
+   - `cmd=pause` → 200 "pause Success" in **7.1 ms**; one pushState `pause` 7 ms after the response.
+   - 2 s later `cmd=play` → 200 in **5.0 ms**; one pushState `play`.
+   - Final state `play`, same track: restored.
+   - **Each command acted once** (2 pushStates, 2 journal lines). LAN `cmd=` (unknown) round trips 2.9–5.3 ms.
+6. **Incident (logged in the same file) [V].** A probe meant to be read-only, `curl --head "…/commands/?cmd=volume&volume=abc"`, was executed by Volumio: Express routes HEAD to GET handlers. Journal: `Client requests Volume NaN`, `VolumeController::SetAlsaVolumeNaN`, one pushState.
+   - No effect: `.26` has `disableVolumeControl: true`; afterwards volume 100, mute false, still playing the same track. Nothing to restore.
+   - Lessons built into §3: the Worker only ever sends the device a GET it builds itself (never HEAD, never a client query); every value is validated before it reaches the device.
+7. **Cloud host today [V].**
+   - Unauthenticated `GET /robots.txt` → 200 in 154 ms from this workstation (edge round trip).
+   - `GET /api/v1/commands/?cmd=` and `/api/v1/getState` → **404** (allowlist holds); `POST /api/v1/pluginEndpoint` without a cookie → 401.
+   - The tunnel leg's latency is **[U]** (needs a signed-in browser).
+8. **Panel tap paths [V].**
+   - `volumio-panel.js:3442 _onCommand` → adapter `playPause/next/prev/seek/setVolume/toggleMute/setShuffle/setRepeat` → `_command(kind, event, data)` (`volumio-adapter.js:684`).
+   - That holds the tap while stale (`_held`, `HELD_COMMAND_MS` 5 s, `_flushHeld` on the first verified pushState) or emits it on the socket.
+   - `_onCommand` returns early when the state is `"unavailable"`, which `_handleConnectionLost` publishes on every close of a connected socket (`volumio-adapter.js:1415`).
+   - `player-bar.js` snaps the volume thumb back after 5 s when a stale-held change was dropped (`_volResyncTimer`).
+9. **Worker [V].**
+   - `handle()` (`worker.js:456`) matches exact method and path.
+   - `originRefusal()` (`:310`) refuses a missing, `null` or foreign Origin with 403 before any D1 read.
+   - `authenticate()` (`:298`) is the one-query join plus the conditional `waitUntil` bump.
+   - `forward()` (`:619`) applies `redirect: "manual"`, `DOWN_STATUSES` → 502, the pin 1 media-type check, the pin 1 headers and the response header allowlist.
+   - `restRoute()` (`:661`) is the pattern the tap route follows: Origin → content type → size → auth → bounded body → forward.
+   - The Worker has no rate limiting today; the D7 lanes are Pages middleware over D1 (`lib/device-lanes.js`).
+10. **`Origin` on a same-origin fetch [I, Fetch spec].**
+    - A `fetch()` POST (mode `cors`) carries the real origin even under the shell's `Referrer-Policy: no-referrer`. The "no-referrer → `Origin: null`" rule applies only to non-CORS modes: forms, which is why T70 round 6 gave the form pages `strict-origin`.
+    - A same-origin **GET** carries no `Origin`, so a tap must be a POST for pin 3 to apply.
+    - Must be proven in a real browser (BRT2).
+11. **Rate Limiting binding [V by schema].** wrangler 4.116.0 `config-schema.json` has `ratelimits: [{ name, namespace_id, simple: { limit, period: 10 | 60 } }]`. Miniflare support in the harness is **[U]**.
+12. **LAN page origin [V].** `connect({ host: location.hostname, port: 3000 })` (`volumio-panel.js:823`); `_httpBase()` = `http://{host}:3000`. The `:7777` page already talks cross-origin to `:3000` for the socket and `pluginEndpoint`. Volumio sends `Access-Control-Allow-Origin: *` and `Keep-Alive: timeout=5` [V].
+
+---
+
+## 2. Command set and wire format
+
+### 2.1 Commands (client → route → device)
+
+| `cmd` | `value` (JSON) | Bounds (Worker, 400 otherwise) | Device query (built by the Worker / LAN client) | Idempotent |
+|---|---|---|---|---|
+| `play` | absent | — | `cmd=play` | yes |
+| `pause` | absent | — | `cmd=pause` | yes |
+| `next` | absent | — | `cmd=next` | **no** |
+| `prev` | absent | — | `cmd=prev` | **no** |
+| `seek` | integer | 0 ≤ v ≤ 86400 (s) | `cmd=seek&position=<v>` | yes |
+| `volume` | integer | 0 ≤ v ≤ 100 | `cmd=volume&volume=<v>` | yes |
+| `mute` | absent | — | `cmd=volume&volume=mute` | yes |
+| `unmute` | absent | — | `cmd=volume&volume=unmute` | yes |
+| `random` | boolean | `true`/`false` | `cmd=random&value=true\|false` | yes |
+| `repeat` | boolean | `true`/`false` | `cmd=repeat&value=true\|false` | yes |
+
+- "Integer" means `Number.isInteger(v)`: no strings, no fractions, no exponent tricks after `JSON.parse`.
+- The body is an object whose keys are exactly `cmd` (+ `value` where listed); any other key, or `value` on a no-value command, is a 400.
+- The client clamps volume to 0–100 and seek to 0…shown duration (it already rounds or floors).
+- The Worker can't see the track, so it bounds seek to one day. A seek past the end is Volumio's business, the same as on the socket.
+- Adapter mapping from today's events: `transport/play|pause|next|prev`, `seek` (seconds), `volume` (integer | `"mute"` | `"unmute"`), `setRandom {value}` → `random`, `setRepeat {value}` → `repeat`. `setRepeat("one")` keeps today's documented gap (`repeat=false`).
+
+### 2.2 Cloud: browser → Worker
+
+```
+POST /__litgui/cmd                          (exact path, empty query string)
+Host: {uuid}.litgui.dev | {uuid}.litgui.app
+Origin: https://{uuid}.litgui.dev           (exactly the device origin)
+Content-Type: application/json              (media type; parameters ignored)
+Cookie: __Host-lgd=…                        (sent by the browser; fetch credentials "same-origin")
+Content-Length: ≤ 256
+
+{"cmd":"next"}   {"cmd":"volume","value":42}   {"cmd":"random","value":true}
+```
+
+| Status | Body | Meaning for the client | Reached the device? |
+|---|---|---|---|
+| 200 | `{"ok":true}` | Volumio processed it (`"<cmd> Success"`) | yes |
+| 400 | `{"error":"bad_command"}` | bug or tampering | no |
+| 401 | `{"error":"Unauthorized"}` | `onUnauthorized` → shell session check → sign-in round trip | no |
+| 403 | `{"error":"origin_required"\|"origin_mismatch"}` | — | no |
+| 404 | `{"error":"not_found"}` | any other method (incl. HEAD, OPTIONS) or a query string | no |
+| 413 | `{"error":"payload_too_large"}` | — | no |
+| 415 | `{"error":"Content-Type must be application/json"}` | — | no |
+| 429 | `{"error":"Too many requests"}` + `Retry-After` | toast, drop the waiting taps | no |
+| 503 | `{"error":"unavailable"}` + `Retry-After: 5` | toast (T8) | no |
+| 502 | `{"error":"device_unreachable"}` | toast | **unknown** (see §4.2) |
+| 502 | `{"error":"device_refused"}` | Volumio answered `{"Error":…}`: not executed | no (refused) |
+| 502 | `{"error":"bad_upstream_content_type"}` / `{"error":"upstream_redirect"}` | toast | unknown |
+| 504 | `{"error":"upstream_timeout"}` | toast "didn't answer" | **unknown** |
+
+Response headers (every status): the Worker JSON set (`X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, HSTS, `X-Robots-Tag`, `X-Frame-Options`, COOP, Permissions-Policy, `Cache-Control: no-store`). The 200 and the device-derived 502s also carry the pin 1 set `Content-Security-Policy: default-src 'none'; sandbox` and `Cross-Origin-Resource-Policy: same-origin`. No `Access-Control-*` header ever; no device header passes (the body is the Worker's, never device bytes).
+
+### 2.3 Cloud: Worker → device
+
+`GET https://{uuid}.{DEVICE_DOMAIN}/api/v1/commands/?<query from §2.1>`: a same-zone subrequest that goes to the tunnel origin, as `/albumart` and `pluginEndpoint` already do [V].
+- Headers: `Accept: application/json` only; no Cookie, Authorization or Origin.
+- `redirect: "manual"`, timeout 8 s (client 10 s, so the Worker answers first), **one attempt**.
+- Response: media type must be `application/json` (pin 1, else 502). Body read bounded to 1 KiB; `response === "<cmd> Success"` → 200 `{"ok":true}`; an `Error` key → 502 `device_refused`; anything else → 502 `bad_upstream_content_type`.
+- `DOWN_STATUSES` → 502 `device_unreachable`; timeout → 504.
+
+### 2.4 LAN: page → Volumio
+
+`fetch("http://{host}:3000/api/v1/commands/?<query>", { method: "GET", cache: "no-store", credentials: "omit", signal: AbortSignal.timeout(10000) })`.
+- A CORS "simple" request (no preflight); the response is readable through Volumio's `ACAO: *` [V]. When the page is served by Volumio's own `:3000` (third-party UI) it is same-origin.
+- Outcomes are mapped as in §2.2: 200 + Success = delivered, 200 + `Error` = refused, a network error or timeout = unknown.
+- No `plugin/index.js` change. The rebuilt LAN bundle (`plugin/ui/litgui-panel.js`) is the whole LAN deliverable.
+
+---
+
+## 3. The Worker route (`tunnel-auth-worker/worker.js`)
+
+`handle()` gains one line before the fall-through 404:
+`if (p === "/__litgui/cmd" && m === "POST" && url.search === "") return tapRoute(request, env, ctx, deviceId, origin);`
+
+`tapRoute` checks in this order (cheap and D1-free first, as `restRoute`):
+1. `originRefusal()`: 403, no D1.
+2. Media type `application/json`: 415.
+3. Declared `Content-Length` > 256: 413; then `readBounded(body, 256)`: 413.
+4. `JSON.parse` + the §2.1 table: 400 `bad_command`. Nothing about the session is revealed.
+5. `authenticate()`: **the one D1 query** (+ the existing conditional bump under `waitUntil`); 401 / 503 (DbError).
+6. `env.TAP_LIMITER.limit({ key: "dev:" + deviceId })` → `{ success:false }` → 429 `Retry-After: 10`. A missing binding fails closed: 503 + log `config-invalid: TAP_LIMITER`.
+7. One upstream GET (§2.3) and the response mapping. Log `tap <deviceId> <cmd> <status>`: never the value, never the cookie.
+
+The routing table in `T70-DESIGN.md` §3.2 gains one row, `POST /__litgui/cmd | cookie + Origin + JSON ≤ 256 B | Worker builds GET /api/v1/commands/ (§T70-T)`. The file header's allowlist comment names it. `wrangler.toml` per env (T9):
+```toml
+[[env.preview.ratelimits]]
+name = "TAP_LIMITER"
+namespace_id = "<Jon picks, unique per account>"   # e.g. "7001" preview, "7002" prod
+simple = { limit = 30, period = 10 }
+```
+`/__litgui/cmd` is not forwarded under its own name. The device sees only `/api/v1/commands/`, which stays off the browser-facing allowlist (still 404 if requested directly).
+
+---
+
+## 4. At-most-once delivery
+
+### 4.1 One request per tap, one upstream call per request
+- **Client:** a tap becomes exactly one `fetch`. No code path calls it again: no retry on any status or exception, and nothing is held for later (held taps are removed, §5.2).
+- **Worker:** exactly one `fetch` to the device per accepted request. No retry; a timeout aborts the subrequest and answers 504.
+- **Device:** Volumio executes each request it receives once [V, §1.5].
+- **Rejections before forwarding** (400/401/403/404/413/415/429/503) are decided before any upstream byte is sent; the device never sees them.
+
+### 4.2 When the outcome is unknown
+A timeout (504, or the client's 10 s abort), a 502 after forwarding, or a network error mid-request. The tap may or may not have acted. Volumio has no request id, so this can't be resolved by asking. The client then:
+- never resends;
+- shows "Your player didn't answer. Check what's playing.";
+- requests state: `getState` on the socket if it is open and verified, otherwise the running wake/reconnect verification delivers it;
+- shows the truth when the pushState comes.
+
+This replaces T70-L's residual, which was invisible: a held tap could be lost in the window after the probe's pong, with no signal to anyone. Now every tap has its own outcome, and the unknown case is shown, not silent.
+
+### 4.3 Transport-level resends [I/U]
+Below the app, a browser may resend a request it believes was never processed:
+- a reused keep-alive connection the server had already closed (LAN: Volumio's `Keep-Alive: timeout=5` [V]);
+- an HTTP/2 GOAWAY or REFUSED_STREAM for an unprocessed stream (Cloudflare edge).
+
+In both, the server hadn't read the request, so a resend isn't a second delivery **[I]**. Whether Cloudflare or cloudflared ever replay a subrequest to the origin after sending it is **[U]**: the Workers docs say a lost connection surfaces as an exception for the caller to handle, and we never retry. Two mitigations come for free:
+- every tap except `next`/`prev` is idempotent by construction (T3/T4: explicit play/pause, absolute volume/seek/random/repeat), so a duplicate below the app would be harmless;
+- POST is never sent as TLS 1.3 / QUIC 0-RTT early data by browsers, and Cloudflare refuses non-GET early data **[I]**, so a network attacker can't replay a captured tap.
+
+The `.26` journal counts every REST command (`Client requests Volumio <cmd>`), so the phone test measures duplicates directly (§8.4).
+
+### 4.4 Ordering and the per-page queue (T5)
+Parallel requests could reach the device out of order: separate HTTP/2 streams, separate Worker isolates. A fast pause→play could then end paused. So the adapter keeps **one tap in flight**:
+- A waiting tap of the same absolute kind is replaced by the newer one (last volume, last seek, last play/pause, last random, last repeat). `next`/`prev` each keep their own place.
+- At most 8 waiting.
+- A tap that waited > 5 s (wall clock, checked when its turn comes) is dropped with no toast (the user has moved on) and a state request.
+- A 401 or 429 drops every waiting tap.
+
+### 4.5 Rate limits per device lane (D7, T9)
+D7's lesson: key by the device, not by the shared NAT IP, so one household device can't starve another. The tap budget is charged **after** auth. An attacker who only knows a UUID can't drain it; only the signed-in owner's own page (or a stolen cookie) can. Limit 30 per 10 s per device: about 10× a human's sustained tapping. In practice the client queue already caps a page at one request per round trip. No D1: the hot path stays one query. The D7 D1 lanes for challenge/token are unchanged.
+
+---
+
+## 5. Client design (ha-volumio-ws `frontend/src`)
+
+### 5.1 Transport
+`VolumioAdapter` gains a `_tapRequest(cmd, value)` hook:
+- base (LAN): `[url, init]` for §2.4;
+- `CloudAdapter` override: `POST ${location.origin}/__litgui/cmd` with a JSON body, `credentials: "same-origin"`.
+
+`_command(kind, event, data)` becomes `_tap(kind, cmd, value)` → the §4.4 queue → `fetch` → an outcome of `ok | refused | not_delivered | unknown | auth | limited`. The `HAAdapter` is untouched (HA services). The socket stays for state, queue, browse, favourites, play-from-queue and `callMethod`.
+
+### 5.2 Held taps removed
+- Deleted: `_held`, `_flushHeld`, `_dropHeld`, `HELD_COMMAND_MS`, and the flush in `_setStale(false)`.
+- The held-seek `uri`/`pos` keying goes; T10 replaces it.
+- The trace line "stale (taps held)" becomes "stale".
+- `player-bar.js`'s 5 s `_volResyncTimer` is replaced by a resync on the adapter's tap-failure event.
+- Existing W unit cases that assert held behaviour (W5a–d, R5, R6, R7, L1 "held tap sent once", L12 "held tap sent exactly once") are rewritten to assert that the tap went at once over HTTPS, exactly once, and nothing went on the socket. They pin the removed contract, so they are updated, not kept.
+
+### 5.3 Effect on the UI and the wake
+- Taps never wait for the socket or for wake verification. A tap during "Updating…", during a probe, or while the socket reconnects (T7) is sent at once.
+- Wake verification stays, but only for the **state**: the ping-then-getState probe, the 2.5 s deadline, the socket-gone shortcut and the "fresh after the probe's own pong" rule decide when "Updating…" clears and when a dead socket is replaced.
+- T7 changes `_handleConnectionLost`: a close keeps the last state, marked stale. `"unavailable"` is published only together with `_reportTrouble`. The panel's `state === "unavailable"` guard then blocks taps only when there is genuinely nothing to show.
+- T10: the seek bar is inert while `stale`.
+- Feedback (T6): an adapter `onTapFailed({ cmd, outcome })` hook → the panel's existing toast; the player bar resyncs the volume thumb; the adapter requests state (§4.2).
+- Cloud `auth` → the existing `onUnauthorized` hook (`litgui-unauthorized` → the shell's single-flight session check → sign-in card). This is how a `pluginEndpoint` 401 behaves today [V].
+
+### 5.4 P2 (T70-L review 4) — closed
+P2: a second hide/show within the 500 ms debounce clears the probe; until the trailing check, a buffered pushState counts as verified. It (a) flushed held taps into a possibly dead socket and (b) cleared "stale". (b) also makes the trailing check skip the probe (it runs only `if (this._stale)`, `volumio-adapter.js:1588`), so a dead socket shows old state as fresh until the ping watchdog, about 30 s.
+- (a) **closes by removal**: nothing is held, so nothing can be flushed (W-T5 proves no socket frame ever carries a tap).
+- (b) is fixed:
+  - A `_verifyPending` flag is set when the page hides, and by `_reconnectFresh`.
+  - It is cleared only where verification really completes: the pong to the probe's own ping (`_pongSeq >= _probeSeq`, today's `:1045`), or a new socket's handshake.
+  - `_onPushState` treats `_verifyPending` like a running probe (shown, not fresh).
+  - The trailing debounce check runs when `_verifyPending || _stale`.
+  - The flag is independent of every timer, as the review asked.
+
+### 5.5 P3 — wording
+The exactly-once residual T70-L documented ("about one round trip after the post-wake pong") no longer exists for taps. It is rewritten as: *"Taps don't use the socket (T70-T). The socket's frames carry no ack; a send after the probe's pong reaches the server typically within one round trip, but no bound is enforced."* This text replaces the comment in `_onPushState` (`volumio-adapter.js:1190-1200`) and, at merge time, `T70-DESIGN.md` §8.3's "Not guaranteed: exactly-once…" sentence (it lives on the T70-W branch, see §0).
+
+---
+
+## 6. Security
+
+| Threat | Before T70-T | With `/__litgui/cmd` |
+|---|---|---|
+| Cross-site page (any origin) | Can't use WS/REST: no cookie (Lax), Origin refused | Same: POST from another site → Lax cookie not sent; `Origin` ≠ device → 403 before D1; `application/json` forces a CORS preflight, and `OPTIONS` → 404, so the POST is never sent |
+| Sibling device host (`{other}.litgui.dev`, same-site) | Lax cookie *would* be sent on same-site requests, but `__Host-` makes it host-only and pin 3 refuses the foreign Origin | Same: host-only cookie, Origin exact match → 403 |
+| Compromised shell page (XSS on the device host) | WS = full Volumio control incl. `installPlugin`; `pluginEndpoint` reaches any plugin (ruled residuals) | Nothing new: the tap route is a strict subset (10 commands, bounded values) |
+| Stolen `__Host-lgd` cookie (non-browser client, can forge Origin) | Same full WS control for ≤ 12 h | Nothing new; the limiter (T9) bounds tap spam per device |
+| UUID-only attacker | 401 everywhere | 401; the limiter is charged after auth, so the owner's budget can't be drained |
+| Parameter injection | — | Worker builds the query from a fixed table; integers via `Number.isInteger` + bounds; booleans by `typeof`; no client string reaches the device; the client's query string is refused (404) |
+| Method confusion (HEAD executes on Volumio, §1.6) | — | Only `POST` is routed; the device leg is always a Worker-built `GET` |
+| Response smuggling / sniffing | pin 1 on forwarded bytes | Device bytes never reach the browser: Worker JSON + pin 1 headers |
+| LAN | Volumio `:3000` REST is unauthenticated GET for anyone on the LAN (stock) | Unchanged; LitGUI adds no new LAN surface (no plugin route) |
+
+Fail-closed points:
+- an invalid `workerConfig` or a missing `TAP_LIMITER` → 503;
+- a D1 error → 503 (never 401, never a bounce);
+- an unknown command or value → 400 before auth.
+
+Method: POST only. Abuse limits: T9, plus the 256 B body cap.
+
+---
+
+## 7. Phase 9 fit (not built)
+Native lock-screen, notification and headset controls send the **same body to the same route**. Phase 9 adds one auth branch to `tapRoute`, shaped like this:
+- `Authorization: Bearer <device-scoped token>` (option B; audience e.g. `litgui-device-cmd`, `dev` claim = host device, short-lived, the same single-query session + ownership join through its `jti`);
+- no `Origin` requirement on that branch, because a bearer token is not an ambient credential (the CSRF reason for pin 3 doesn't apply);
+- cookie requests keep the Origin check.
+
+It still needs its own Phase 9 design:
+- `toggle` (headset buttons without state);
+- a state read without the socket: Android MediaSession can hold state from a foreground socket, but iOS needs the device → server push path X-2 lacks;
+- Capacitor's `capacitor://localhost` origin, which makes the cookie path cross-origin, so CORS would be needed for option C;
+- for a bundled LAN copy, iOS ATS for `http://` LAN (`NSAllowsLocalNetworking`) **[I]**.
+
+Nothing here constrains option B or C.
+
+---
+
+## 8. Test plan
+New scratch harness `C:\dev\t70t-harness`, a copy of `C:\dev\t70w-harness` (outside the repos, as before). `fake-volumio.mjs` gains `GET /api/v1/commands/` with a per-command journal (count, order, timestamps) and switchable behaviours: `{"Error"}`, hang, close mid-response, text/html, 302. Every new case must fail on the current tips (`7f060a4` / `c0c9f80`) or pin a new contract.
+
+### 8.1 Unit (node, adapter against a fake fetch + fake socket; W-T series)
+- **Mapping:** each panel command → the exact LAN URL (§2.4) and the exact cloud body (§2.2), incl. mute/unmute, random/repeat booleans, `setRepeat("one")`.
+- **One fetch per tap:** for every outcome (200, 200+Error, 401, 403, 429, 502, 503, 504, fetch reject, client timeout), exactly one fetch and zero socket frames for the tap.
+- **Not held** (fail on `7f060a4`):
+  - while stale, during a probe, and with the socket closed/reconnecting, a tap is sent at once;
+  - a later fresh pushState sends nothing more.
+- **Queue:**
+  - pause→play arrive in order;
+  - three volume taps during one in-flight request → one waiting, latest value;
+  - next, next → two requests;
+  - > 5 s waiting → dropped, no fetch;
+  - 401 and 429 drop the waiting taps.
+- **Outcomes:**
+  - `auth` calls `onUnauthorized`;
+  - failures call `onTapFailed` and request state (`getState` on a verified socket only);
+  - the volume thumb resyncs.
+- **T7:** a close keeps the last state (stale); `"unavailable"` comes with `_reportTrouble` (fail on `7f060a4`).
+- **T10:** seek while stale sends nothing.
+- **P2** (fail on `7f060a4`): hide → show → hide → show inside 500 ms, then a buffered pushState before the trailing check → stale stays, the trailing check probes, and only the probe's own pong + the following pushState clear it.
+- **Updated:** W5a–d, R5–R7, L1, L12 assert the HTTPS path (§5.2).
+
+### 8.2 Worker harness (miniflare, `harness-worker.js` upstream stub; T-W series)
+- Valid cookie + Origin + JSON for each of the 10 commands → the stub sees exactly one `GET /api/v1/commands/?<exact query>` with only `Accept`; response 200 `{"ok":true}` with the §2.2 headers.
+- `GET`, `HEAD`, `PUT`, `OPTIONS /__litgui/cmd`, a query string, `/__litgui/cmd/` → 404; **the stub sees nothing** (HEAD is the §1.6 lesson).
+- Origin missing, `null`, a sibling device origin, the site origin → 403 with zero D1 reads.
+- Content types `text/plain` and form-urlencoded → 415. 257 B declared, and a streamed body without length → 413.
+- Bad values → 400, stub untouched: unknown cmd, extra key, `value` on `next`, volume `-1`/`101`/`1.5`/`"50"`/`null`, seek `-1`/`86401`, random `"true"`/`1`, invalid JSON, array body.
+- Auth: no cookie, expired, other device, wrong owner, ended session → 401; D1 throws → 503; **exactly one D1 statement per accepted tap** (count `prepare`).
+- Upstream outcomes:
+  - Success → 200;
+  - `{"Error":…}` → 502 `device_refused`;
+  - `text/html` → 502;
+  - 302 → 502 `upstream_redirect`;
+  - 530/502 → `device_unreachable`;
+  - a hang past 8 s → 504;
+  - each with exactly **one** upstream request, never a retry.
+- **Limiter [U: miniflare `ratelimits` support]:**
+  - 31 taps in 10 s for one device → 30 upstream, then 429 + `Retry-After`;
+  - another device unaffected;
+  - unauthenticated floods don't charge the lane;
+  - a missing binding → 503.
+- Existing T70 suites (T70 543, T69 414, stub 65/65) unchanged.
+
+### 8.3 Browser (Playwright over the harness proxy; BR-T / LBR-T series)
+- **BRT1 (dead socket):** freeze the page until the device drops the socket (BR8's method), unfreeze, tap Next immediately → the stub's journal shows exactly one `next` within 1 s; no socket frame carries `next`; "Updating…" clears with the new title.
+- **BRT2 (Origin):** the shell's tap fetch carries `Origin: https://{device}` under the shell's `Referrer-Policy: no-referrer` (§1.10 [I]); the Worker accepts it.
+- **BRT3:** double Next right after the wake → exactly two `next` in the journal, in order.
+- **BRT4:** the stub hangs → one request, toast "didn't answer", no second request within 15 s, the state refreshes.
+- **BRT5:** the session ended → the tap's 401 → the shell's session check → the sign-in card (no second tap request).
+- **BRT6:** a cross-origin page (another harness host) POSTs to `/__litgui/cmd` → blocked at preflight, the stub sees nothing.
+- **LBRT1/2 (LAN `:7777`):** the same as BRT1/BRT3 against the fake `:3000`; the CORS response is readable.
+
+### 8.4 Only the phone / `.26` / real Cloudflare prove
+- Jon's phone after a long lock: a tap right after unlock acts within about 1 s on cloud and LAN.
+- **The `.26` journal shows exactly one `Client requests Volumio <cmd>` per tap**: double Next → 2 `next`. Counted with `journalctl -u volumio | grep "Client requests"` (read-only).
+- Tap latency through the tunnel [U].
+- Browser behaviour on a stale HTTP/2/3 connection after unlock (§4.3) [U].
+- Whether Cloudflare/cloudflared ever replay an origin request [U].
+- The rate-limit binding on the real edge [U].
+- Safari/iOS (T59 list).
+- `pluginEndpoint`-style 401 → sign-in on the phone.
+
+---
+
+## 9. Build plan after approval (touch list)
+- **ha-volumio-ws:**
+  - `frontend/src/adapters/volumio-adapter.js` (tap transport + queue, held taps removed, T7, P2, P3 comment);
+  - `adapters/cloud-adapter.js` (`_tapRequest`);
+  - `volumio-panel.js` (`onTapFailed` → toast);
+  - `components/player-bar.js` (resync on failure, T10);
+  - rebuilt bundles: cloud → `litgui-site-t70t/tunnel-auth-worker/shell-src/litgui-cloud-panel.js`, LAN → `plugin/ui/litgui-panel.js`, HA. `plugin/index.js` unchanged.
+- **litgui-site:** `tunnel-auth-worker/worker.js` (`tapRoute`, the routing line, header comment), `tunnel-auth-worker/wrangler.toml` (T9 binding per env), the `T70-DESIGN.md` §3.2 row; `[CI Skip]` on every commit.
+- **Reviews** (per Jon's ruling): codex code + codex security + GLM security (Bedrock US).
+- **Rollout (orchestrator):**
+  - preview Worker deploy = E + the T70-T Worker + shell overlay (not a whole-branch deploy that drops E files; the T70-L lesson);
+  - the `.26` LAN copy of `plugin/ui/litgui-panel.js` (backup first);
+  - Jon's phone test (§8.4).
+
+---
+
+## 10. Risks, residuals, carried
+- **Residual:** an unknown outcome (timeout/network mid-request) can't be resolved without device acks. It is shown and never resent (§4.2).
+- **Risks:**
+  - transport-level resend behaviour [U] (§4.3; idempotent commands make it harmless except `next`/`prev`);
+  - the limiter is approximate per location;
+  - `fetch` Origin under `no-referrer` [I] until BRT2.
+- **Residual:** Volumio's "Success" means "processed", not "had the effect" [V]. State is only ever taken from pushState.
+- **Residual (unchanged, ruled):** the WebSocket keeps full Volumio control; `pluginEndpoint` reaches any plugin; the LAN REST API is open (stock Volumio).
+- **Carried to T71:** rebase onto `worker.js` (`tapRoute`) and the `wrangler.toml` binding. Entitlement is not checked per tap: a lapsed device's tunnel is stopped by the wrapper (B-1), so taps get 502.
+- **Carried to T59:** the T9 binding in prod `wrangler.toml` (namespace id); the plugin release carries the rebuilt LAN bundle; merging E's and T70-W's `T70-DESIGN.md` (§0); Safari/iOS evidence.
+- **Carried to Phase 9:** §7 (bearer branch, `toggle`, state without a socket, Capacitor origin, ATS).
+- **Session incident:** §1.6 (one unplanned HEAD executed `volume NaN` on `.26`; no effect; logged).
