@@ -14,6 +14,7 @@ import { LitElement, html, css } from "lit";
 import { unsafeHTML } from "lit/directives/unsafe-html.js";
 import { iconDark } from "../assets/branding/index.js";
 import { cloudState, cloudStateLabel, cloudDotClass } from "../utils/cloud-labels.js";
+import { PairDraft } from "../utils/pair-draft.js";
 
 class VolumioSettingsPanel extends LitElement {
   static get properties() {
@@ -391,7 +392,7 @@ class VolumioSettingsPanel extends LitElement {
     this.standalone = false;
     this.uiPort = "";
     this.cloudStatus = null;
-    this._pairCode = "";
+    this._pairDraft = new PairDraft();
     this.cloudPairPending = false;
     this.cloudPairError = "";
   }
@@ -496,12 +497,12 @@ class VolumioSettingsPanel extends LitElement {
                 class="pair-input"
                 type="text"
                 placeholder="Pairing code"
-                .value=${this._pairCode}
+                .value=${this._pairDraft.code}
                 @input=${this._onPairInput}
               />
               <button
                 class="btn"
-                ?disabled=${!this._pairCode.trim() || this.cloudPairPending}
+                ?disabled=${!this._pairDraft.code.trim() || this.cloudPairPending}
                 @click=${this._onPairClick}
               >Pair</button>
             </div>
@@ -608,14 +609,15 @@ class VolumioSettingsPanel extends LitElement {
     // _pairCode is deliberately not reactive — the click handler reads it
     // directly. Only the empty/non-empty flip needs a render, because it
     // gates the Pair button's disabled state.
-    const wasEmpty = !this._pairCode.trim();
-    this._pairCode = e.target.value;
-    if (wasEmpty !== !this._pairCode.trim()) this.requestUpdate();
+    // T70 round 2 (#9): the draft captures the shown API origin when entry starts.
+    const wasEmpty = !this._pairDraft.code.trim();
+    this._pairDraft.input(e.target.value, this.cloudStatus);
+    if (wasEmpty !== !this._pairDraft.code.trim()) this.requestUpdate();
   }
 
   _onPairClick() {
     this.dispatchEvent(new CustomEvent("volumio-cloud-pair", {
-      detail: { code: this._pairCode },
+      detail: this._pairDraft.submit(this.cloudStatus),
       bubbles: true, composed: true,
     }));
   }

@@ -2580,14 +2580,13 @@ class VolumioPanel extends LitElement {
    * suppressing idle overwrites for the submit window.
    */
   async _onCloudPair(e) {
-    const { code } = e.detail || {};
+    const { code, origin } = e.detail || {};
     this._cloudPairPending = true;
     this._cloudPairError = "";
-    // T70: send the API origin the status snapshot showed (the plugin answers 409 "stale" if the
-    // device has since been pointed at another server).
-    const origin =
-      this._cloudStatus && typeof this._cloudStatus.origin === "string" ? this._cloudStatus.origin : undefined;
-    const result = await this._adapter.submitPairCode(code, origin);
+    // T70 round 2 (#9): the API origin captured when the code was entered (settings-panel's
+    // PairDraft), never the latest poll - the plugin answers 409 "stale" if the device has since
+    // been pointed at another server.
+    const result = await this._adapter.submitPairCode(code, typeof origin === "string" ? origin : undefined);
     if (result && result.ok) {
       this._pairSubmittedAt = Date.now();
       // Optimistic: the wrapper hasn't seen the code file yet — render
