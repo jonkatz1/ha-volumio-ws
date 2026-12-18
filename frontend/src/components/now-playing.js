@@ -64,7 +64,8 @@ class VolumioNowPlaying extends LitElement {
       :host([stale]) .ultra-blur {
         opacity: 0.45;
         filter: grayscale(1);
-        transition: opacity 0.2s;
+        /* delayed: a resume check that answers at once does not flash */
+        transition: opacity 0.2s 0.3s, filter 0.2s 0.3s;
       }
       .stale-hint {
         position: absolute;
@@ -79,6 +80,11 @@ class VolumioNowPlaying extends LitElement {
         font-size: 13px;
         font-style: italic;
         pointer-events: none;
+        animation: stale-hint-in 0.2s 0.3s both;
+      }
+      @keyframes stale-hint-in {
+        from { opacity: 0; }
+        to { opacity: 1; }
       }
 
       /* ── UltraBlur background ──────────────────── */

@@ -623,10 +623,16 @@ class VolumioPlayerBar extends LitElement {
       :host([stale]) .mini-progress {
         opacity: 0.45;
         filter: grayscale(1);
-        transition: opacity 0.2s;
+        /* delayed: a resume check that answers at once does not flash */
+        transition: opacity 0.2s 0.3s, filter 0.2s 0.3s;
       }
       .stale-hint {
         font-style: italic;
+        animation: stale-hint-in 0.2s 0.3s both;
+      }
+      @keyframes stale-hint-in {
+        from { opacity: 0; }
+        to { opacity: 1; }
       }
     `;
   }
@@ -655,6 +661,7 @@ class VolumioPlayerBar extends LitElement {
     this._rafId = null;
     this._miniVolOpen = false;
     this._miniMenuOpen = false;
+    this._volResyncTimer = null;
   }
 
   connectedCallback() {
@@ -665,6 +672,8 @@ class VolumioPlayerBar extends LitElement {
   disconnectedCallback() {
     super.disconnectedCallback();
     this._stopProgressAnimation();
+    clearTimeout(this._volResyncTimer);
+    this._volResyncTimer = null;
   }
 
   updated(changed) {
@@ -672,6 +681,15 @@ class VolumioPlayerBar extends LitElement {
       if (!this._isDragging) {
         this._displayPosition = this.position || 0;
       }
+    }
+    // T70-W round 2: fresh state after stale -> the sliders show it, even when the volume value is
+    // unchanged (Lit leaves a user-moved thumb alone if the bound value did not change).
+    if (changed.has("stale") && changed.get("stale") === true && !this.stale) this._resyncVolume();
+  }
+
+  _resyncVolume() {
+    for (const el of this.renderRoot?.querySelectorAll?.(".vol-slider, .mini-vol-slider") || []) {
+      el.value = String(this.volume);
     }
   }
 
@@ -972,6 +990,15 @@ class VolumioPlayerBar extends LitElement {
   _onVolumeChange(e) {
     const val = parseInt(e.target.value, 10);
     this._command("volume_set", val);
+    // T70-W round 2: while stale the adapter holds this change for at most 5 s and then drops it;
+    // if the state is still stale then, put the thumb back on the shown volume.
+    if (this.stale) {
+      clearTimeout(this._volResyncTimer);
+      this._volResyncTimer = setTimeout(() => {
+        this._volResyncTimer = null;
+        if (this.stale) this._resyncVolume();
+      }, 5000);
+    }
   }
 
   _goToNowPlaying() {
