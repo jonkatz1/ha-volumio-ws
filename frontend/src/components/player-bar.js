@@ -62,11 +62,14 @@ class VolumioPlayerBar extends LitElement {
         z-index: 100;
       }
 
+      /* T70-L: edge-to-edge phones (viewport-fit=cover), e.g. landscape: the controls stay clear of
+         the gesture area (bottom inset, added below the 80 px) and of a side camera cutout. */
       .player-bar {
         display: flex;
         align-items: center;
         height: var(--volumio-player-bar-height, 80px);
-        padding: 0 var(--volumio-space-md, 16px);
+        padding: 0 max(var(--volumio-space-md, 16px), env(safe-area-inset-right, 0px))
+          env(safe-area-inset-bottom, 0px) max(var(--volumio-space-md, 16px), env(safe-area-inset-left, 0px));
         background: var(--card-background-color, #1e1e1e);
         border-top: 1px solid var(--divider-color, rgba(255,255,255,0.12));
         gap: var(--volumio-space-md, 16px);
@@ -343,6 +346,7 @@ class VolumioPlayerBar extends LitElement {
         align-items: center;
         justify-content: center;
         height: var(--volumio-player-bar-height, 80px);
+        padding-bottom: env(safe-area-inset-bottom, 0px);
         background: var(--card-background-color, #1e1e1e);
         border-top: 1px solid var(--divider-color, rgba(255,255,255,0.12));
         color: var(--secondary-text-color);
@@ -366,7 +370,9 @@ class VolumioPlayerBar extends LitElement {
           flex-wrap: wrap;
           height: auto;
           min-height: var(--volumio-player-bar-height, 80px);
-          padding: var(--volumio-space-sm, 8px) var(--volumio-space-md, 16px);
+          padding: var(--volumio-space-sm, 8px) max(var(--volumio-space-md, 16px), env(safe-area-inset-right, 0px))
+            calc(var(--volumio-space-sm, 8px) + env(safe-area-inset-bottom, 0px))
+            max(var(--volumio-space-md, 16px), env(safe-area-inset-left, 0px));
           gap: var(--volumio-space-sm, 8px);
         }
 
@@ -394,7 +400,9 @@ class VolumioPlayerBar extends LitElement {
         align-items: center;
         gap: var(--volumio-space-md, 16px);
         height: var(--volumio-player-bar-height, 80px);
-        padding: var(--volumio-space-sm, 8px) var(--volumio-space-md, 16px);
+        padding: var(--volumio-space-sm, 8px) max(var(--volumio-space-md, 16px), env(safe-area-inset-right, 0px))
+          calc(var(--volumio-space-sm, 8px) + env(safe-area-inset-bottom, 0px))
+          max(var(--volumio-space-md, 16px), env(safe-area-inset-left, 0px));
         background: var(--card-background-color, #1e1e1e);
         border-top: 1px solid var(--divider-color, rgba(255,255,255,0.12));
       }
@@ -441,7 +449,8 @@ class VolumioPlayerBar extends LitElement {
         align-items: center;
         gap: 12px;
         height: calc(var(--volumio-mobile-mini-height, 64px) + env(safe-area-inset-bottom, 0px));
-        padding: 0 12px env(safe-area-inset-bottom, 0px);
+        padding: 0 max(12px, env(safe-area-inset-right, 0px)) env(safe-area-inset-bottom, 0px)
+          max(12px, env(safe-area-inset-left, 0px));
         background: var(--card-background-color, #1a1a1a);
       }
       .mini-progress {
