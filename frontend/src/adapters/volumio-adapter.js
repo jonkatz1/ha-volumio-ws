@@ -925,22 +925,13 @@ export class VolumioAdapter {
         if (this._ws !== ws) return;
         const code = evt && typeof evt.code === "number" ? evt.code : 0;
         this._lastCloseCode = code;
-        this._handleConnectionLost();
         // T70-W round 2: a resume / recovery that found this socket closing waited for this event
         // (and its code). The device host's session codes keep their own retry (4401 fast retry,
         // backoff); anything else reconnects as the deferred caller wanted: now, or (round 4) after
-        // its no-state backoff.
+        // its no-state backoff. Round 5: decided before the one reconnect is scheduled.
         const after = this._afterCloseDelay;
         this._afterCloseDelay = null;
-        if (after !== null && code !== 4401 && code !== 4503) {
-          if (after > 0) {
-            clearTimeout(this._reconnectTimer);
-            this._reconnectTimer = null;
-            this._scheduleReconnect(after);
-          } else {
-            this.reconnectNow();
-          }
-        }
+        this._handleConnectionLost(after !== null && code !== 4401 && code !== 4503 ? after : undefined);
       });
     });
   }
@@ -1279,7 +1270,11 @@ export class VolumioAdapter {
 
   // ── Connection lost / reconnect ───────────────────────────
 
-  _handleConnectionLost() {
+  /**
+   * @param {number} [reconnectIn] T70-W: a deferred resume / recovery's delay (0 = reconnect now
+   *   with the backoff reset); omitted = the normal 4401 fast retry / backoff.
+   */
+  _handleConnectionLost(reconnectIn) {
     if (this._shuttingDown) return;
     const wasConnected = this._handshakeComplete;
 
@@ -1318,7 +1313,11 @@ export class VolumioAdapter {
       this._scheduleReconnect(0);
       return;
     }
-    this._scheduleReconnect();
+    if (reconnectIn === 0) {
+      this.reconnectNow();
+      return;
+    }
+    this._scheduleReconnect(reconnectIn);
   }
 
   /**
@@ -1409,7 +1408,8 @@ export class VolumioAdapter {
     // Verification starts here: from now on taps are held (round 3: also when deferring below).
     this._setStale(true);
     if (this._ws.readyState >= WS_CLOSING) {
-      this._afterCloseDelay = 0;
+      // Round 5: a resume never shortens a backoff a recovery already chose for this close.
+      if (this._afterCloseDelay === null) this._afterCloseDelay = 0;
       return;
     }
     if (this._probeTimer || this._freshTimer) return; // verification already under way
