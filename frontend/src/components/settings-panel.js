@@ -13,7 +13,7 @@
 import { LitElement, html, css } from "lit";
 import { unsafeHTML } from "lit/directives/unsafe-html.js";
 import { iconDark } from "../assets/branding/index.js";
-import { cloudState, cloudStateLabel, cloudDotClass } from "../utils/cloud-labels.js";
+import { cloudState, cloudStateLabel, cloudDotClass, STALE_PAIR_MESSAGE } from "../utils/cloud-labels.js";
 import { PairDraft } from "../utils/pair-draft.js";
 
 class VolumioSettingsPanel extends LitElement {
@@ -605,6 +605,13 @@ class VolumioSettingsPanel extends LitElement {
     return cloudDotClass(this.cloudStatus);
   }
 
+  // T70 round 3 (A): a draft belongs to the server whose origin was shown when it was typed. A new
+  // origin, or the plugin's "stale" answer, clears it: the code must come from the new server.
+  willUpdate(changed) {
+    if (changed.has("cloudStatus")) this._pairDraft.observe(this.cloudStatus);
+    if (changed.has("cloudPairError") && this.cloudPairError === STALE_PAIR_MESSAGE) this._pairDraft.clear();
+  }
+
   _onPairInput(e) {
     // _pairCode is deliberately not reactive — the click handler reads it
     // directly. Only the empty/non-empty flip needs a render, because it
@@ -617,7 +624,7 @@ class VolumioSettingsPanel extends LitElement {
 
   _onPairClick() {
     this.dispatchEvent(new CustomEvent("volumio-cloud-pair", {
-      detail: this._pairDraft.submit(this.cloudStatus),
+      detail: this._pairDraft.submit(),
       bubbles: true, composed: true,
     }));
   }

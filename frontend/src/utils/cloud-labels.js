@@ -89,10 +89,13 @@ export function cloudDotClass(status) {
  * answers 409 { state } when it isn't waiting for a code (or the API origin changed), 415/400 for
  * a malformed request, 500 when it could not store the code.
  */
+export const STALE_PAIR_MESSAGE =
+  "This device is now set up for a different LitGUI server. Get a new pairing code from that server's dashboard and enter it.";
+
 export function pairErrorMessage(result) {
   const status = result ? result.status : 0;
   const state = result && result.body ? result.body.state : undefined;
-  if (status === 409 && state === "stale") return "The pairing server changed. Try again.";
+  if (status === 409 && state === "stale") return STALE_PAIR_MESSAGE;
   if (status === 409) return "Pairing isn't available right now. Try again in a few seconds.";
   if (status === 400 || status === 415) return "That code isn't valid. Check it and try again.";
   if (status >= 500) return "The device couldn't save the code. Try again.";
