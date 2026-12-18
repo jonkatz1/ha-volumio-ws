@@ -54,8 +54,9 @@ const FRESH_STATE_MS = 2500;      // alive but no pushState by then -> ask again
 const WS_CLOSING = 2;             // WebSocket.CLOSING (CLOSED = 3)
 const HELD_COMMAND_MS = 5000;     // a tap held while stale is dropped after this
 // T70-L: a connect attempt that fails right after the page woke (visible / pageshow) is retried
-// after WAKE_RETRY_MS, at most WAKE_RETRIES times within WAKE_RETRY_WINDOW_MS of the wake, before
-// the normal backoff applies: a phone's network can take a moment to come back after unlocking.
+// after WAKE_RETRY_MS, at most WAKE_RETRIES times and never later than WAKE_RETRY_WINDOW_MS after
+// the wake, before the normal backoff applies: a phone's network can take a moment to come back
+// after unlocking.
 const WAKE_RETRY_MS = 1000;
 const WAKE_RETRIES = 3;
 const WAKE_RETRY_WINDOW_MS = 10000;
@@ -246,9 +247,12 @@ export class VolumioAdapter {
     this._trace = false;
     this._traceT0 = 0;
     this._openedAt = 0;               // Date.now() when the current socket was created
-    this._lastRxAt = 0;               // Date.now() of the last frame from the current socket
+    this._lastTxAt = 0;               // Date.now() of the last frame sent on it (or its opening)
+    this._visibleAt = 0;              // Date.now() of the last wake (visible again / bfcache)
+    this._replacedWs = null;          // the open socket a resume / recovery last replaced
     this._wakeRetries = 0;            // fast retries left for the current wake (WAKE_RETRY_MS)
     this._wakeRetryUntil = 0;
+    this._wakeRetryPending = false;   // the pending reconnect timer is a wake retry
 
     // Connect promise — resolved when "40" handshake ack arrives
     this._connectResolve = null;
@@ -318,6 +322,8 @@ export class VolumioAdapter {
     this._afterCloseDelay = null;
     this._trailOnline = false;
     this._freshFailures = 0;
+    this._replacedWs = null;
+    this._wakeRetryPending = false;
     this._staleListeners.clear();
     this._failPendingConnect(new Error("disconnected"));
 
@@ -940,6 +946,7 @@ export class VolumioAdapter {
 
       this._ws = ws;
       this._openedAt = Date.now();
+      this._lastTxAt = this._openedAt; // the server's heartbeat runs from the connection
       this._wt("socket opening");
       this._handshakeComplete = false;
       this._connectResolve = resolve;
@@ -966,7 +973,6 @@ export class VolumioAdapter {
         // T70-L: frames from a socket this adapter dropped (and replaced) are ignored: a page that
         // wakes up can still deliver what the old socket buffered while it slept.
         if (this._ws !== ws) return;
-        this._lastRxAt = Date.now();
         if (typeof evt.data === "string") this._onMessage(evt.data);
       });
 
@@ -975,9 +981,14 @@ export class VolumioAdapter {
       });
 
       ws.addEventListener("close", (evt) => {
-        // A socket this adapter already dropped (and replaced) must not tear down its successor.
-        if (this._ws !== ws) return;
         const code = evt && typeof evt.code === "number" ? evt.code : 0;
+        // A socket this adapter already dropped (and replaced) must not tear down its successor.
+        // T70-L round 2: but the device host's session close (4401 / 4503) it received while the
+        // page slept still reaches the session path (_onReplacedClose).
+        if (this._ws !== ws) {
+          if (ws === this._replacedWs) this._onReplacedClose(code);
+          return;
+        }
         this._wt(`socket closed, code ${code} (${Date.now() - this._openedAt}ms after opening)`);
         this._lastCloseCode = code;
         // T70-W round 2: a resume / recovery that found this socket closing waited for this event
@@ -1062,6 +1073,7 @@ export class VolumioAdapter {
     this._handshakeComplete = true;
     this._reconnectAttempts = 0;
     this._wakeRetries = 0; // T70-L: connected: the wake is over
+    this._replacedWs = null;
     this._everConnected = true;
     this._fastRetryUsed = false;
     if (this.onConnected) {
@@ -1207,6 +1219,7 @@ export class VolumioAdapter {
   _sendRaw(message) {
     try {
       this._ws.send(message);
+      this._lastTxAt = Date.now(); // T70-L round 2: renews the server's heartbeat deadline
       return true;
     } catch (err) {
       console.warn("[volumio-adapter] send failed:", err);
@@ -1369,7 +1382,21 @@ export class VolumioAdapter {
 
     const closeCode = this._lastCloseCode;
     this._lastCloseCode = 0;
-    this._reportTrouble(closeCode);
+    // T70-L round 2: a session close ends the wake's fast retries: the next upgrades are likely
+    // refused by the device host (HTTP 401, seen as 1006) and keep the auth backoff below.
+    if (closeCode === 4401 || closeCode === 4503) this._wakeRetries = 0;
+    // T70-L round 2: the first connect attempt after a wake that fails may be the device host
+    // refusing an ended session: its HTTP 401 upgrade reads as 1006, and a page that was frozen can
+    // lose its old socket's 4401 (Chrome reports a close received while frozen as 1006). Report it
+    // at once so the host page checks the session now, not after the backoff (cloud only: LAN sets
+    // no trouble hook).
+    const firstWakeFailure =
+      !wasConnected &&
+      reconnectIn === undefined &&
+      this._wakeRetries === WAKE_RETRIES &&
+      Date.now() <= this._wakeRetryUntil;
+    if (firstWakeFailure) this._wt("first connect after the wake failed -> connection trouble (session check)");
+    this._reportTrouble(closeCode, firstWakeFailure);
     // T70: 4401 = the device host ended this session's socket; one immediate retry (the shell's
     // session check decides whether a sign-in round trip is needed), then the normal backoff.
     if (closeCode === 4401 && !this._fastRetryUsed) {
@@ -1383,21 +1410,46 @@ export class VolumioAdapter {
     }
     // T70-L: a connect attempt that failed right after a wake (the network may still be coming
     // up) is retried soon, a few times, without counting as a backoff attempt. The device host's
-    // session codes (4401 / 4503) keep their own path.
+    // session codes (4401 / 4503) keep their own path. Round 2: only while the retry itself still
+    // falls inside the wake window.
     if (
       reconnectIn === undefined &&
       !wasConnected &&
-      closeCode !== 4401 &&
-      closeCode !== 4503 &&
       this._wakeRetries > 0 &&
-      Date.now() < this._wakeRetryUntil
+      Date.now() + WAKE_RETRY_MS <= this._wakeRetryUntil
     ) {
       this._wakeRetries -= 1;
       this._wt(`connect failed after the wake: retry in ${WAKE_RETRY_MS}ms (${this._wakeRetries} fast retries left)`);
-      this._scheduleReconnect(WAKE_RETRY_MS, false);
+      this._scheduleWakeRetry();
       return;
     }
     this._scheduleReconnect(reconnectIn);
+  }
+
+  /**
+   * T70-L round 2: a socket a resume / recovery replaced closed later with the device host's
+   * session code (a frozen page can wake with that close still queued while the socket reads
+   * OPEN). Not connected yet: the session path runs as if it had closed in place: report it (the
+   * shell checks the session now), the replacement counts as the one fast retry, and the next
+   * failures take the auth backoff instead of wake retries. Already connected again: the new
+   * socket proves the session, nothing to do.
+   */
+  _onReplacedClose(code) {
+    this._replacedWs = null;
+    this._wt(`the replaced socket closed, code ${code}`);
+    if (code !== 4401 && code !== 4503) return;
+    if (this._shuttingDown || this._handshakeComplete) return;
+    this._wt(`the replaced socket closed with ${code} -> session path`);
+    this._wakeRetries = 0;
+    this._fastRetryUsed = true;
+    this._reconnectAttempts = Math.max(this._reconnectAttempts, 1);
+    if (this._wakeRetryPending) {
+      clearTimeout(this._reconnectTimer);
+      this._reconnectTimer = null;
+      this._wakeRetryPending = false;
+      this._scheduleReconnect();
+    }
+    this._reportTrouble(code);
   }
 
   /**
@@ -1406,11 +1458,12 @@ export class VolumioAdapter {
    * / 4503 (session check unavailable). Round 2 (#8): reported on EVERY failure while in trouble
    * (paced by the reconnect backoff), not once per episode, so the host page re-probes the session
    * while the device stays unreachable; it debounces. An episode ends at the next ack.
+   * T70-L round 2: `force` = the first failed connect after a wake (see _handleConnectionLost).
    */
-  _reportTrouble(closeCode) {
+  _reportTrouble(closeCode, force = false) {
     if (!this.onConnectionTrouble) return;
     const trouble =
-      !this._everConnected || this._reconnectAttempts >= 2 || closeCode === 4401 || closeCode === 4503;
+      force || !this._everConnected || this._reconnectAttempts >= 2 || closeCode === 4401 || closeCode === 4503;
     if (!trouble) return;
     try {
       this.onConnectionTrouble({ attempt: this._reconnectAttempts, closeCode });
@@ -1444,6 +1497,9 @@ export class VolumioAdapter {
     if (this._pageHidden()) {
       this._wt("page hidden");
       this._setStale(true);
+      // T70-L round 2: a verification under way is moot once the page is hidden (it may be frozen
+      // mid-way): the next resume starts a fresh one from the wake, not the leftover timers.
+      this._clearProbe();
       return;
     }
     this._trace = wakeTraceEnabled();
@@ -1465,10 +1521,13 @@ export class VolumioAdapter {
       this._wt(`pageshow${e.persisted ? " (bfcache)" : ""}`);
     }
     // T70-L: a wake (visible again, bfcache restore; not online / focus, not the first load's
-    // pageshow) gets fast retries for a failed reconnect.
+    // pageshow) gets fast retries for a failed reconnect, and replaces a connect attempt that has
+    // been pending since before it.
     if (e?.type === "visibilitychange" || (e?.type === "pageshow" && e.persisted)) {
+      this._visibleAt = Date.now();
       this._wakeRetries = WAKE_RETRIES;
-      this._wakeRetryUntil = Date.now() + WAKE_RETRY_WINDOW_MS;
+      this._wakeRetryUntil = this._visibleAt + WAKE_RETRY_WINDOW_MS;
+      this._replaceStaleAttempt();
     }
     const since = Date.now() - this._lastResumeAt;
     if (since < RESUME_DEBOUNCE_MS) {
@@ -1499,25 +1558,12 @@ export class VolumioAdapter {
    * the state and probe the socket. A pong or pushState within RESUME_PROBE_MS proves it alive;
    * silence means it died while the page slept -> _reconnectFresh(). A socket already closing is
    * left to its close handler (its code matters: 4401). Not connected: reconnectNow().
-   * T70-L: a socket that has received nothing for longer than the engine.io heartbeat is replaced
-   * at once (no probe), and a connect attempt still pending from before the sleep is replaced too.
+   * T70-L: a socket the server has certainly dropped by the engine.io heartbeat is replaced at
+   * once (no probe).
    */
   _resume() {
     if (!this._handshakeComplete || !this._ws) {
-      const ws = this._ws;
-      this._wt(`not connected (socket ${ws ? `readyState ${ws.readyState}, ${Date.now() - this._openedAt}ms old` : "none"}) -> reconnect now`);
-      // T70-L: a connect attempt that started before the page slept may never finish (its
-      // handshake timer was frozen too): replace it rather than wait out HANDSHAKE_TIMEOUT_MS.
-      if (ws && ws.readyState < WS_CLOSING && Date.now() - this._openedAt > RESUME_PROBE_MS) {
-        this._wt("replacing the connect attempt from before the sleep");
-        this._ws = null;
-        this._failPendingConnect(new Error("connect attempt replaced after the page woke"));
-        try {
-          ws.close();
-        } catch {
-          // ignore
-        }
-      }
+      this._wt(`not connected (socket ${this._ws ? `readyState ${this._ws.readyState}, ${Date.now() - this._openedAt}ms old` : "none"}) -> reconnect now`);
       this.reconnectNow();
       return;
     }
@@ -1530,13 +1576,16 @@ export class VolumioAdapter {
       return;
     }
     if (this._probeTimer || this._freshTimer) return; // verification already under way
-    // T70-L: engine.io 3 drops a client that sent nothing for pingInterval + pingTimeout. Nothing
-    // received for longer than that means our pings did not go out (the page was frozen) or were
-    // not answered: the socket is gone whatever its readyState says. Replace it now instead of
-    // waiting out the probe.
-    const silentMs = Date.now() - this._lastRxAt;
-    if (silentMs > this._pingIntervalMs + this._pingTimeoutMs) {
-      this._wt(`nothing received for ${silentMs}ms (heartbeat ${this._pingIntervalMs + this._pingTimeoutMs}ms) -> socket gone`);
+    // T70-L: engine.io 3 drops a client that sent nothing for pingInterval + pingTimeout, renewing
+    // that deadline on every packet it RECEIVES (round 2: receive silence proves nothing; a ping
+    // sent just before a freeze can have its pong still queued). Our last frame may have taken up
+    // to pingTimeout to arrive: nothing sent for longer than pingInterval + 2 x pingTimeout means
+    // the server has dropped this socket whatever its readyState says (a frozen page sends no
+    // pings). Replace it now instead of waiting out the probe; otherwise probe it.
+    const quietMs = Date.now() - this._lastTxAt;
+    const limitMs = this._pingIntervalMs + 2 * this._pingTimeoutMs;
+    if (quietMs > limitMs) {
+      this._wt(`nothing sent for ${quietMs}ms (server drops us after ${limitMs}ms) -> socket gone`);
       this._reconnectFresh();
       return;
     }
@@ -1551,6 +1600,45 @@ export class VolumioAdapter {
       console.warn(`[volumio-adapter] no answer ${RESUME_PROBE_MS}ms after resume — reconnecting`);
       this._reconnectFresh();
     }, RESUME_PROBE_MS);
+  }
+
+  /**
+   * T70-L round 2: on a wake, a connect attempt opened before the wake and still not through its
+   * handshake after RESUME_PROBE_MS may be stuck (its handshake timer froze with the page): replace
+   * it. Never on focus / online / the first load's pageshow, which leave a slow but healthy
+   * handshake alone. A pending connect() promise moves to the new attempt (a replacement is not a
+   * failed connect: no cloud-connect-failed).
+   */
+  _replaceStaleAttempt() {
+    const ws = this._ws;
+    if (!ws || this._handshakeComplete || ws.readyState >= WS_CLOSING) return;
+    if (this._visibleAt - this._openedAt <= RESUME_PROBE_MS) return;
+    this._wt(`replacing the connect attempt opened ${this._visibleAt - this._openedAt}ms before the wake`);
+    const carry = this._connectResolve ? { resolve: this._connectResolve, reject: this._connectReject } : null;
+    this._connectResolve = null;
+    this._connectReject = null;
+    if (this._connectTimer) {
+      clearTimeout(this._connectTimer);
+      this._connectTimer = null;
+    }
+    this._ws = null;
+    try {
+      ws.close();
+    } catch {
+      // ignore
+    }
+    this.reconnectNow();
+    if (carry) {
+      const { _connectResolve: resolve, _connectReject: reject } = this;
+      this._connectResolve = (v) => {
+        resolve?.(v);
+        carry.resolve(v);
+      };
+      this._connectReject = (err) => {
+        reject?.(err);
+        carry.reject(err);
+      };
+    }
   }
 
   /**
@@ -1606,6 +1694,7 @@ export class VolumioAdapter {
       return;
     }
     this._ws = null;
+    this._replacedWs = ws; // T70-L round 2: its late session close still counts (_onReplacedClose)
     this._handshakeComplete = false;
     this._stopPingLoop();
     this._setStale(true);
@@ -1635,6 +1724,7 @@ export class VolumioAdapter {
       clearTimeout(this._reconnectTimer);
       this._reconnectTimer = null;
     }
+    this._wakeRetryPending = false;
     this._reconnectAttempts = 0;
     this._open().catch(() => {
       // Failure already logged; next attempt scheduled by close handler.
@@ -1642,10 +1732,30 @@ export class VolumioAdapter {
   }
 
   /**
-   * @param {number} [delayOverride] fixed delay; omitted = the exponential backoff
-   * @param {boolean} [count=true] T70-L: false for a wake retry (does not grow the backoff)
+   * T70-L: a wake retry, WAKE_RETRY_MS after a failed attempt; it does not grow the backoff.
+   * Round 2: a timer that fires after the wake window (it froze with the page) opens nothing and
+   * hands over to the normal backoff.
    */
-  _scheduleReconnect(delayOverride, count = true) {
+  _scheduleWakeRetry() {
+    if (this._shuttingDown || this._reconnectTimer) return;
+    this._wakeRetryPending = true;
+    this._wt(`reconnect scheduled in ${WAKE_RETRY_MS}ms (wake retry)`);
+    this._reconnectTimer = setTimeout(() => {
+      this._reconnectTimer = null;
+      this._wakeRetryPending = false;
+      if (this._shuttingDown) return;
+      if (Date.now() > this._wakeRetryUntil) {
+        this._wt("wake retry past the wake window -> normal backoff");
+        this._scheduleReconnect();
+        return;
+      }
+      this._open().catch(() => {
+        // Failure already logged; next attempt scheduled by close handler.
+      });
+    }, WAKE_RETRY_MS);
+  }
+
+  _scheduleReconnect(delayOverride) {
     if (this._shuttingDown) return;
     if (this._reconnectTimer) return;
 
@@ -1653,7 +1763,7 @@ export class VolumioAdapter {
       typeof delayOverride === "number"
         ? delayOverride
         : Math.min(RECONNECT_BASE_MS * Math.pow(2, this._reconnectAttempts), RECONNECT_MAX_MS);
-    if (count) this._reconnectAttempts += 1;
+    this._reconnectAttempts += 1;
 
     console.info(
       `[volumio-adapter] Reconnecting in ${delay}ms (attempt ${this._reconnectAttempts})`
