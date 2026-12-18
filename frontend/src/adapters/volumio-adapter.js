@@ -60,6 +60,13 @@ const WS_CLOSING = 2;             // WebSocket.CLOSING (CLOSED = 3)
 const TAP_TIMEOUT_MS = 10000;     // the cloud Worker gives up on the device after 8 s, so it answers first
 const TAP_WAIT_MAX_MS = 5000;     // a tap that waited longer than this (wall clock) is dropped
 const TAP_QUEUE_MAX = 8;          // waiting taps; a tap beyond this is dropped
+// T70-T round 2: the values a tap may carry (anything else is dropped before any request).
+const TAP_VALUE = {
+  seek: (v) => Number.isInteger(v) && v >= 0 && v <= 86400,
+  volume: (v) => Number.isInteger(v) && v >= 0 && v <= 100,
+  random: (v) => typeof v === "boolean",
+  repeat: (v) => typeof v === "boolean",
+};
 const TAP_KIND = {
   play: "transport",
   pause: "transport",
@@ -263,6 +270,9 @@ export class VolumioAdapter {
     // T70-T: ({ cmd, outcome }) => void, a tap that did not succeed; outcome is "not_delivered",
     // "refused", "limited" or "unknown" (may or may not have acted). Set by the panel (toast).
     this.onTapFailed = null;
+    // T70-T round 2: ({ cmd }) => void, a tap dropped without a request (replaced, queue full,
+    // waited too long, seek no longer valid): the panel resyncs the controls, no toast.
+    this.onTapDropped = null;
     this._everConnected = false;
     this._lastCloseCode = 0;
     this._fastRetryUsed = false;
@@ -287,8 +297,11 @@ export class VolumioAdapter {
     // T70-T (T7): "unavailable" is shown only on connection trouble; otherwise the last state stays
     // on screen (stale) while the adapter reconnects. Lifted by the next pushState.
     this._unavailable = false;
-    this._tapQueue = [];              // T70-T: waiting taps { cmd, value, at, resolve }
+    this._tapQueue = [];              // T70-T: waiting taps { cmd, value, at, uri, pos, resolve }
     this._tapInFlight = false;
+    // T70-T round 2: a next / prev was sent and its effect is not in the shown state yet: null |
+    // "sent" | "answered" (cleared by the first pushState after the answer).
+    this._trackTap = null;
 
     // T70-L: wake trace (see wakeTraceEnabled). Times are relative to the last wake (_traceT0).
     this._trace = false;
@@ -375,6 +388,7 @@ export class VolumioAdapter {
     this._stale = false;
     this._verifyPending = false;
     this._unavailable = false;
+    this._trackTap = null;
     this._afterCloseDelay = null;
     this._trailOnline = false;
     this._freshFailures = 0;
@@ -691,7 +705,7 @@ export class VolumioAdapter {
       return;
     }
     const duration = this.getState().duration;
-    const max = duration > 0 ? Math.floor(duration) : 86400;
+    const max = Number.isFinite(duration) && duration > 0 ? Math.min(Math.floor(duration), 86400) : 86400;
     await this._tap("seek", Math.max(0, Math.min(max, Math.floor(position))));
   }
 
@@ -741,19 +755,52 @@ export class VolumioAdapter {
    */
   _tap(cmd, value) {
     return new Promise((resolve) => {
-      const kind = TAP_KIND[cmd];
-      if (kind) {
-        const i = this._tapQueue.findIndex((t) => TAP_KIND[t.cmd] === kind);
-        if (i !== -1) this._tapQueue.splice(i, 1)[0].resolve("replaced");
-      }
-      if (this._tapQueue.length >= TAP_QUEUE_MAX) {
-        this._wt(`tap ${cmd} dropped (${TAP_QUEUE_MAX} waiting)`);
+      const check = TAP_VALUE[cmd];
+      if (check ? !check(value) : value !== undefined) {
+        this._wt(`tap ${cmd} dropped (invalid value)`);
+        this._tapDropped(cmd);
         resolve("dropped");
         return;
       }
-      this._tapQueue.push({ cmd, value, at: Date.now(), resolve });
+      const kind = TAP_KIND[cmd];
+      if (kind) {
+        const i = this._tapQueue.findIndex((t) => TAP_KIND[t.cmd] === kind);
+        if (i !== -1) {
+          const old = this._tapQueue.splice(i, 1)[0];
+          old.resolve("replaced");
+          this._tapDropped(old.cmd);
+        }
+      }
+      if (this._tapQueue.length >= TAP_QUEUE_MAX) {
+        this._wt(`tap ${cmd} dropped (${TAP_QUEUE_MAX} waiting)`);
+        this._tapDropped(cmd);
+        resolve("dropped");
+        return;
+      }
+      const s = this._state;
+      this._tapQueue.push({ cmd, value, at: Date.now(), uri: s?.uri, pos: s?.position, resolve });
       this._pumpTaps();
     });
+  }
+
+  /** Round 2: a tap that never left: the panel puts its controls back on the shown state. */
+  _tapDropped(cmd) {
+    if (!this.onTapDropped) return;
+    try {
+      this.onTapDropped({ cmd });
+    } catch (err) {
+      console.error("[volumio-adapter] onTapDropped hook error:", err);
+    }
+  }
+
+  /**
+   * Round 2: a queued seek is sent only if it still aims at the shown track: the state is fresh,
+   * the track (uri + queue position) is the one it was tapped on, and no next / prev sent before
+   * it is still waiting to show its effect.
+   */
+  _seekStillValid(tap) {
+    const s = this._state;
+    return !this._stale && this._trackTap === null && s?.uri === tap.uri && s?.position === tap.pos;
   }
 
   async _pumpTaps() {
@@ -766,14 +813,33 @@ export class VolumioAdapter {
           // The user has moved on: no toast; the screen catches up with the real state.
           this._wt(`tap ${tap.cmd} dropped (waited more than ${TAP_WAIT_MAX_MS}ms)`);
           tap.resolve("expired");
+          this._tapDropped(tap.cmd);
           this._requestState();
           continue;
         }
+        if (tap.cmd === "seek" && !this._seekStillValid(tap)) {
+          this._wt("seek dropped (the track may have changed since the tap)");
+          tap.resolve("dropped");
+          this._tapDropped(tap.cmd);
+          continue;
+        }
+        const trackTap = tap.cmd === "next" || tap.cmd === "prev";
+        if (trackTap) this._trackTap = "sent";
         const outcome = await this._sendTap(tap.cmd, tap.value);
         this._wt(`tap ${tap.cmd}: ${outcome}`);
         tap.resolve(outcome);
+        if (trackTap) {
+          // Not delivered: nothing to wait for. Otherwise the next pushState shows the effect.
+          if (outcome === "not_delivered" || outcome === "refused" || outcome === "limited" || outcome === "auth") this._trackTap = null;
+          else if (this._trackTap === "sent") {
+            this._trackTap = "answered";
+            if (outcome === "ok") this._requestState(); // a failure asks below
+          }
+        }
         if (outcome === "ok") continue;
-        if (outcome === "auth" || outcome === "limited") this._dropWaitingTaps();
+        // Round 2: an unknown outcome (may have acted) stops the queue too: what waits was aimed at a
+        // state that may be gone; the screen catches up with fresh state first.
+        if (outcome === "auth" || outcome === "limited" || outcome === "unknown") this._dropWaitingTaps();
         if (outcome === "auth") {
           if (this.onUnauthorized) this.onUnauthorized();
           continue;
@@ -793,7 +859,10 @@ export class VolumioAdapter {
   }
 
   _dropWaitingTaps() {
-    for (const tap of this._tapQueue.splice(0)) tap.resolve("dropped");
+    for (const tap of this._tapQueue.splice(0)) {
+      tap.resolve("dropped");
+      this._tapDropped(tap.cmd);
+    }
   }
 
   /**
@@ -816,7 +885,8 @@ export class VolumioAdapter {
 
   /** LAN: Volumio's REST command API on the same origin as the socket (T70-T §2.4). Subclass override point. */
   _tapRequest(cmd, value) {
-    return [`${this._baseUrl}/api/v1/commands/?${tapQuery(cmd, value)}`, { method: "GET", credentials: "omit" }];
+    // Round 2: a redirect is never followed (fetch rejects -> "unknown").
+    return [`${this._baseUrl}/api/v1/commands/?${tapQuery(cmd, value)}`, { method: "GET", credentials: "omit", redirect: "error" }];
   }
 
   /**
@@ -1295,6 +1365,7 @@ export class VolumioAdapter {
     this._state = data;
     this._firstPushStateReceived = true;
     this._unavailable = false; // T70-T (T7): real state again (the diff below fires it)
+    if (this._trackTap === "answered") this._trackTap = null; // round 2: the next / prev shows now
     // Round 4: while the resume probe is unanswered (or the socket is closing), a pushState proves
     // nothing: the browser may have buffered it before the page froze, on a socket that is dead
     // now. It is shown, but verification goes on. The probe pings BEFORE it asks for the state, so
@@ -1620,10 +1691,12 @@ export class VolumioAdapter {
    * T70-T (T7): trouble is also when the screen switches to "unavailable" (LAN and cloud alike).
    */
   _reportTrouble(closeCode, force = false) {
-    const trouble =
-      force || !this._everConnected || this._reconnectAttempts >= 2 || closeCode === 4401 || closeCode === 4503;
-    if (!trouble) return;
-    this._setUnavailable(true);
+    const threshold =
+      !this._everConnected || this._reconnectAttempts >= 2 || closeCode === 4401 || closeCode === 4503;
+    if (!threshold && !force) return;
+    // Round 2: the forced early report (one failed connect after a wake) only starts the shell's
+    // session check; "unavailable" needs the real trouble threshold.
+    if (threshold) this._setUnavailable(true);
     if (!this.onConnectionTrouble) return;
     try {
       this.onConnectionTrouble({ attempt: this._reconnectAttempts, closeCode });

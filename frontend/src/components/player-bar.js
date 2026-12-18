@@ -696,6 +696,8 @@ class VolumioPlayerBar extends LitElement {
     if (changed.has("stale") && changed.get("stale") === true && !this.stale) this._resyncVolume();
     // T70-T: a failed tap -> the slider shows the real (shown) volume again.
     if (changed.has("tapFailures") && changed.get("tapFailures") !== undefined) this._resyncVolume();
+    // Round 2: a pushed volume always moves the thumb (also when the user dragged it meanwhile).
+    if (changed.has("volume") && changed.get("volume") !== undefined) this._resyncVolume();
   }
 
   _resyncVolume() {
