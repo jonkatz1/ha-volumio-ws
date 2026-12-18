@@ -502,7 +502,7 @@ class VolumioSettingsPanel extends LitElement {
               />
               <button
                 class="btn"
-                ?disabled=${this.cloudPairPending || !(this._pairDraft.canSubmit() || this._pairDraft.needsConfirmation(this.cloudStatus))}
+                ?disabled=${this.cloudPairPending || !!pairBlockedMessage(this.cloudStatus) || !(this._pairDraft.canSubmit() || this._pairDraft.needsConfirmation(this.cloudStatus))}
                 @click=${this._onPairClick}
               >${this._pairDraft.needsConfirmation(this.cloudStatus) ? `Pair with ${pairServerName(this.cloudStatus.origin)}` : "Pair"}</button>
             </div>
@@ -630,6 +630,10 @@ class VolumioSettingsPanel extends LitElement {
   // T70 round 5: a draft typed while no server was shown is sent only after this click confirms the
   // server the button names; it never silently takes the latest polled origin.
   _onPairClick() {
+    // T70-L round 3: the same compatibility guard as the button, on the LATEST status: a device
+    // that no longer reports its server (older plugin) gets nothing, even for a draft that
+    // captured an origin from an earlier poll.
+    if (pairBlockedMessage(this.cloudStatus)) return;
     this._pairDraft.confirm(this.cloudStatus);
     const detail = this._pairDraft.submit();
     if (!detail) return;
