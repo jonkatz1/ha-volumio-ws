@@ -215,6 +215,7 @@ export class VolumioAdapter {
     this._probeTimer = null;
     this._freshTimer = null;          // round 2: liveness proven, waiting for a fresh pushState
     this._trailOnline = false;        // round 2: an `online` was folded into the debounce window
+    this._freshFailures = 0;          // round 3: reconnects since the last pushState for lack of one
     this._resumeAfterClose = false;   // round 2: a resume found the socket already closing
     this._stale = false;
     this._staleListeners = new Set();
@@ -278,6 +279,7 @@ export class VolumioAdapter {
     this._stale = false;
     this._resumeAfterClose = false;
     this._trailOnline = false;
+    this._freshFailures = 0;
     this._staleListeners.clear();
     this._failPendingConnect(new Error("disconnected"));
 
@@ -1080,6 +1082,7 @@ export class VolumioAdapter {
     this._state = data;
     this._firstPushStateReceived = true;
     this._clearProbe(); // T70-W: alive, and fresh
+    this._freshFailures = 0;
 
     const next = normalizeState(this._state, this._baseUrl);
     if (stateChanged(this._lastState, next)) {
@@ -1241,6 +1244,10 @@ export class VolumioAdapter {
       // Watchdog: if no pong within timeout, treat as disconnected.
       if (this._pongTimer) clearTimeout(this._pongTimer);
       this._pongTimer = setTimeout(() => {
+        this._pongTimer = null;
+        // T70-W round 3: a socket already closing gets its native close event (with its code:
+        // 4401 / 4503) — let that handler process it rather than detach the socket here.
+        if (this._ws && this._ws.readyState >= WS_CLOSING) return;
         console.warn(
           `[volumio-adapter] PONG timeout (${this._pingTimeoutMs}ms) — connection lost`
         );
@@ -1389,12 +1396,13 @@ export class VolumioAdapter {
       this.reconnectNow();
       return;
     }
+    // Verification starts here: from now on taps are held (round 3: also when deferring below).
+    this._setStale(true);
     if (this._ws.readyState >= WS_CLOSING) {
       this._resumeAfterClose = true;
       return;
     }
     if (this._probeTimer || this._freshTimer) return; // verification already under way
-    this._setStale(true);
     if (!this._send("getState") || !this._sendRaw("2")) {
       this._reconnectFresh();
       return;
@@ -1409,6 +1417,9 @@ export class VolumioAdapter {
   /**
    * T70-W round 2: the socket is alive but the stale mark lifts only with a pushState. None within
    * FRESH_STATE_MS -> getState again; a second miss -> reconnect. "Updating…" never sticks.
+   * Round 3: only the first such reconnect is immediate; while replacement sockets keep coming up
+   * without a pushState the next ones back off exponentially (RECONNECT_BASE_MS .. MAX_MS), stale
+   * stays shown. A valid pushState resets this.
    */
   _awaitFresh(missed = 0) {
     if (!this._stale || this._freshTimer) return;
@@ -1420,8 +1431,10 @@ export class VolumioAdapter {
         this._awaitFresh(1);
         return;
       }
-      console.warn("[volumio-adapter] no fresh state after resume — reconnecting");
-      this._reconnectFresh();
+      const failures = this._freshFailures++;
+      const delay = failures === 0 ? 0 : Math.min(RECONNECT_BASE_MS * Math.pow(2, failures - 1), RECONNECT_MAX_MS);
+      console.warn(`[volumio-adapter] no fresh state — reconnecting in ${delay}ms`);
+      this._reconnectFresh(delay);
     }, FRESH_STATE_MS);
   }
 
@@ -1438,10 +1451,11 @@ export class VolumioAdapter {
 
   /**
    * The socket looks open but is dead: drop it (its late close event is ignored, see _open) and
-   * reconnect at once with the backoff reset. A single drop after a good connection, so no
-   * connection-trouble report (same as F3's first drop).
+   * reconnect at once with the backoff reset (or after `delay`, round 3: repeated no-state
+   * recoveries). A single drop after a good connection, so no connection-trouble report (same as
+   * F3's first drop).
    */
-  _reconnectFresh() {
+  _reconnectFresh(delay = 0) {
     if (this._shuttingDown) return;
     this._clearProbe();
     const ws = this._ws;
@@ -1460,6 +1474,12 @@ export class VolumioAdapter {
       } catch {
         // ignore
       }
+    }
+    if (delay > 0) {
+      clearTimeout(this._reconnectTimer);
+      this._reconnectTimer = null;
+      this._scheduleReconnect(delay);
+      return;
     }
     this.reconnectNow();
   }
