@@ -433,11 +433,15 @@ TapHandler.prototype._trackChange = function (isPrev, deadline) {
     info = null;
   }
   // Round 11: the pre-tap state read failed: the state machine's own pre-call status, queue position
-  // and (when readable) uri are the baseline (without a uri, the position alone is compared).
-  var byPosition = false;
-  if (!pre && info && typeof info.status === 'string' && Number.isInteger(info.position)) {
+  // and (when readable) uri are the baseline. Round 12: only for queue-owned playback (not volatile
+  // / delegated: AirPlay, a UPnP renderer, a consume-service stream) with an integer queue index;
+  // compared only against snapshots that have one too (see _watch). Otherwise no baseline: the
+  // round-9 rule, timeout when unresolved at the deadline.
+  var fromInfo = false;
+  if (!pre && info && typeof info.status === 'string' && Number.isInteger(info.position) && info.position >= 0 &&
+      !info.volatile && !info.upnp && !info.consumeService) {
     pre = { status: info.status, position: info.position, uri: info.uri };
-    byPosition = typeof info.uri !== 'string';
+    fromInfo = true;
   }
   var preId = pre ? identity(pre) : null;
   var restarted = false;
@@ -449,7 +453,7 @@ TapHandler.prototype._trackChange = function (isPrev, deadline) {
   };
   var noop = function () { return !restarted && knownNoop(isPrev, info); };
   var branch = classify(isPrev, info);
-  branch.byPosition = byPosition;
+  branch.fromInfo = fromInfo;
   var ctx = { result: null, listener: null };
   var report = function (v) {
     if (ctx.result === null) ctx.result = v;
@@ -510,7 +514,10 @@ TapHandler.prototype._watch = function (pre, preId, branch, report) {
     } else {
       if (validSince === null) validSince = now;
       var id = identity(s);
-      var changed = preId !== null && (branch.byPosition ? s.position !== pre.position : id !== preId);
+      // Round 12: against a branchInfo baseline, only a snapshot with an integer queue index can show a
+      // change (a missing / null position never counts as one).
+      var changed = preId !== null && (!branch.fromInfo ? id !== preId :
+        Number.isInteger(s.position) && (s.position !== pre.position || (typeof pre.uri === 'string' && s.uri !== pre.uri)));
       if (reactedAt === null && (!pre || changed || s.status !== pre.status ||
           (typeof s.seek === 'number' && typeof pre.seek === 'number' && s.seek + 1000 < pre.seek))) reactedAt = now;
       var end;

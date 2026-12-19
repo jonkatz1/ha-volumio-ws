@@ -738,6 +738,8 @@ test("r11: one-entry queue, last-track Next with a 1.5 s service stop: the queue
   const r2 = await v.drive(p2);
   assert.equal(r2.body.outcome, "ok");
   assert.ok(stopped !== null && effects[0][1] > stopped, `play at ${effects[0][1] - t0} ms, service stopped at ${stopped - t0} ms`);
+  // round 12: the stop at 0 (shown from the call on) must have been observed for 5 s
+  assert.ok(effects[0][1] - t0 >= 5000, `play at ${effects[0][1] - t0} ms: >= 5 s of observed stop at 0`);
 });
 
 test("r11: a read outage, then two unchanged snapshots: no early no-reaction release (5 s of valid reads needed)", async () => {
@@ -757,5 +759,45 @@ test("r11: a read outage, then two unchanged snapshots: no early no-reaction rel
   const r2 = await v.drive(v.handler.handle({ id: tapId(), cmd: "play" }));
   assert.ok(effects.length === 0 || effects[0][1] - t0 >= 9900, `play at ${effects[0] && effects[0][1] - t0} ms`);
   assert.equal(r2.body.outcome, "expired");
+  // round 12: the queue resumes once 5 s of valid reads (from 4.9 s) show no reaction
+  while (v.handler.running && v.now() - t0 < 12000) await v.sleep(100);
+  assert.ok(v.now() - t0 >= 9900 && v.now() - t0 < 10500, `released at ${v.now() - t0} ms`);
+  const r3 = await v.drive(v.handler.handle({ id: tapId(), cmd: "play" }));
+  assert.equal(r3.body.outcome, "ok");
+  assert.equal(r3.body.reason, undefined, "released by the no-reaction rule, not the cap");
+});
+
+// ---- round 12 ----
+test("r12: failed pre-tap read during a volatile (AirPlay-like) stream: the same stream without a queue index is no change; a skip that never takes effect -> timeout, the queue released by the unclassified rule", async () => {
+  const v = volumio();
+  const effects = effectsOf(v);
+  v.state = { ...v.state, status: "play", uri: "airplay://stream", position: null, seek: undefined };
+  let failFirst = true;
+  const getState = v.router.getState;
+  v.router.getState = () => { if (failFirst) { failFirst = false; throw new Error("busy"); } return getState(); };
+  v.router.branchInfo = () => info({ status: "play", position: 0, uri: undefined, volatile: true });
+  v.router.next = () => { v.calls.push("next"); };
+  const t0 = v.now();
+  const p1 = v.handler.handle({ id: tapId(), cmd: "next" });
+  const p2 = v.handler.handle({ id: tapId(), cmd: "play" });
+  const r1 = await v.drive(p1);
+  assert.equal(r1.body.outcome, "timeout", "never settled as a change");
+  const r2 = await v.drive(p2);
+  assert.equal(r2.body.outcome, "ok");
+  assert.equal(r2.body.reason, undefined, "released by the unclassified rule, not the 30 s cap");
+  assert.equal(v.logs.length, 0);
+  assert.ok(effects[0][1] - t0 < 7000, `play at ${effects[0][1] - t0} ms`);
+});
+
+test("r12: a branchInfo baseline with a queue index; a later snapshot with position null is not a change", async () => {
+  const v = volumio();
+  v.state = { ...v.state, status: "play", uri: "track-3", position: 2 };
+  let failFirst = true;
+  const getState = v.router.getState;
+  v.router.getState = () => { if (failFirst) { failFirst = false; throw new Error("busy"); } return getState(); };
+  v.router.branchInfo = () => info({ status: "play", position: 2, uri: "track-3" });
+  v.router.next = () => { v.calls.push("next"); v.later(100, () => { v.state = { ...v.state, position: null }; }); };
+  const r1 = await v.drive(v.handler.handle({ id: tapId(), cmd: "next" }));
+  assert.equal(r1.body.outcome, "timeout", "a missing queue index never counts as a change");
 });
 
