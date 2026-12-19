@@ -94,6 +94,7 @@ PUBLIC_KEY=""
 LOOP_NEXT=""
 IDLE_DETAIL=""
 CONFIRM_RESULT=""
+TOKEN_CARRY=""   # T71 round 5: 1 = acquire_token handles the TOKEN_RESULT already fetched (no new fetch)
 API_BASE=""
 DEVICE_ID=""
 # DEVICE_NAME holds the name as JSON string CONTENT (escapes kept, as
@@ -1401,7 +1402,8 @@ conn_epoch_changed() {
 #   cleared  second 401: identity cleared, back to idle
 #   ok       200: spurious 401; token/name/epoch set, resume
 #   result   503 (ruled: back to the token loop): TOKEN_RESULT=retry is
-#            handled by acquire_token's common arms (T71 round 5), so a
+#            handled by acquire_token's common arms (T71 round 5; from
+#            supervise via TOKEN_CARRY, without a new fetch), so a
 #            bound 503 is paced by its Retry-After and ends "lapsed", a
 #            generic 503 while lapsed keeps "lapsed" and LAPSED_WAIT
 #   token    (T71) a 402 lapsed: authenticated, so the revoke is not
@@ -1486,7 +1488,11 @@ acquire_token() {
       LAPSED_PENDING=""
       sleep_for "$wait"
     fi
-    fetch_token
+    if [ -n "$TOKEN_CARRY" ]; then
+      TOKEN_CARRY="" # a revoke confirmation's 503 from supervise: handle it, do not refetch
+    else
+      fetch_token
+    fi
     if [ "$TOKEN_RESULT" = "revoked" ]; then
       confirm_revoke
       case "$CONFIRM_RESULT" in
@@ -1693,6 +1699,7 @@ supervise() {
         case "$CONFIRM_RESULT" in
           cleared) LOOP_NEXT=claim; return 0 ;;
           token)   LOOP_NEXT=token; return 0 ;;
+          result)  TOKEN_CARRY=1; LOOP_NEXT=token; return 0 ;; # the confirmation's 503
         esac
         # Spurious 401: fresh tunnel with the token just fetched. A
         # supplied epoch becomes the baseline; an omitted one keeps the
