@@ -105,8 +105,6 @@ class VolumioPanel extends LitElement {
       _toastUndoData: { type: Object, state: true },
       // T70-T: failed player taps so far (the player bar resyncs its volume thumb on a change)
       _tapFailures: { type: Number, state: true },
-      // T70-S: seek taps dropped before any request (the seek bar drops its post-release hold)
-      _seekDrops: { type: Number, state: true },
       // Queue panel state
       _queueConfirmClear: { type: Boolean, state: true },
       _queueSaveOpen: { type: Boolean, state: true },
@@ -719,7 +717,6 @@ class VolumioPanel extends LitElement {
     this._toastUndo = null;
     this._toastUndoData = null;
     this._tapFailures = 0;
-    this._seekDrops = 0;
     // Queue panel state
     this._queueConfirmClear = false;
     this._queueSaveOpen = false;
@@ -813,10 +810,9 @@ class VolumioPanel extends LitElement {
     };
     // Round 2: a tap dropped before any request (replaced, queue full, waited too long): the
     // controls go back to the shown state, no toast. Round 3: only a dropped volume tap touches the
-    // volume slider.
+    // volume slider. T70-S: a seek's own outcome goes back to the seek bar that sent it (_onCommand).
     this._adapter.onTapDropped = ({ cmd }) => {
       if (cmd === "volume") this._tapFailures += 1;
-      else if (cmd === "seek") this._seekDrops += 1;
     };
     // Standalone: connect immediately. HA mode connects in willUpdate
     // when hass arrives.
@@ -1089,7 +1085,6 @@ class VolumioPanel extends LitElement {
           .volumeEnabled=${s.volumeEnabled}
           .isFavorite=${this._isFavorite}
           .tapFailures=${this._tapFailures}
-          .seekDrops=${this._seekDrops}
           track-key="${this._trackKey(s)}"
           @volumio-command=${this._onCommand}
           @volumio-navigate=${this._onNavigate}
@@ -1145,9 +1140,12 @@ class VolumioPanel extends LitElement {
     return false;
   }
 
-  /** T70-S: identity of the shown track; the seek bar cancels a drag when it changes. */
+  /**
+   * T70-S: identity of the shown track on the active device (HA: a device switch is a change even
+   * with the same uri and queue index); the seek bar cancels a gesture when it changes.
+   */
   _trackKey(s) {
-    return `${s.uri ?? ""}|${s.queuePosition ?? ""}`;
+    return `${this._activeDeviceId}|${s.uri ?? ""}|${s.queuePosition ?? ""}`;
   }
 
   // Mirrors the breadcrumb ternary's condition so visibility and the
@@ -1237,7 +1235,6 @@ class VolumioPanel extends LitElement {
           player-state="${s.state}"
           ?stale=${!!this._adapter.stale}
           .tapFailures=${this._tapFailures}
-          .seekDrops=${this._seekDrops}
           title="${s.title}"
           artist="${s.artist}"
           album-art="${artUrl}"
@@ -1431,8 +1428,6 @@ class VolumioPanel extends LitElement {
             .position=${s.position}
             position-updated-at="${s.positionUpdatedAt}"
             track-key="${this._trackKey(s)}"
-            .tapFailures=${this._tapFailures}
-            .seekDrops=${this._seekDrops}
             @volumio-command=${this._onCommand}
             @volumio-navigate=${this._onNavigate}
             @volumio-toggle-favorite=${this._onToggleFavorite}
@@ -3500,7 +3495,8 @@ class VolumioPanel extends LitElement {
           await this._adapter.prev();
           break;
         case "seek":
-          await this._adapter.seek(value);
+          // T70-S: that seek's outcome goes back to the bar that sent it (its hold, not another's).
+          e.detail.onOutcome?.(await this._adapter.seek(value));
           break;
         case "volume_set":
           await this._adapter.setVolume(value);
@@ -3519,6 +3515,7 @@ class VolumioPanel extends LitElement {
       }
     } catch (err) {
       console.error("[volumio-panel] Command failed:", command, err);
+      if (command === "seek") e.detail.onOutcome?.("failed");
     }
   }
 

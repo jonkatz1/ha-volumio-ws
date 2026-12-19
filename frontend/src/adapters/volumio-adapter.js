@@ -699,11 +699,12 @@ export class VolumioAdapter {
   /**
    * @param {number} position - playback position in SECONDS (adapter contract)
    * Round 5: the device seeks only if the track playing is the one shown at tap time.
+   * T70-S: resolves to this seek's tap outcome (see _tap), so its sender can tell it never ran.
    */
   async seek(position) {
     const duration = this.getState().duration;
     const max = Number.isFinite(duration) && duration > 0 ? Math.min(Math.floor(duration), 86400) : 86400;
-    await this._tap("seek", Math.max(0, Math.min(max, Math.floor(position))));
+    return this._tap("seek", Math.max(0, Math.min(max, Math.floor(position))));
   }
 
   /**

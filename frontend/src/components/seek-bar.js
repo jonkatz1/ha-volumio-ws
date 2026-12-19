@@ -11,10 +11,8 @@
  *   playerState: string - "playing" | "paused" | anything else hides the control
  *   stale: boolean - T70-W / T70-T (T10): the shown track may not be the playing one; the control
  *     is inert and an interaction under way is cancelled (nothing is sent)
- *   trackKey: string - identity of the shown track; a change cancels an interaction under way, so a
- *     seek never lands on a track the user did not see when they started
- *   tapFailures: number - T70-T: a failed tap -> the thumb returns to the shown position
- *   seekDrops: number - a seek dropped before any request -> the thumb returns to the shown position
+ *   trackKey: string - identity of the shown track (and of the device it plays on); a change cancels
+ *     an interaction under way, so a seek never lands on a track the user did not see when they started
  *   collapse: boolean - take no room while hidden (Now Playing; the host's `active` attribute says
  *     whether it is shown); the full bar keeps its row so the bar does not change height
  *   stacked: boolean - track above, the two times under it (Now Playing); default is one row
@@ -25,20 +23,27 @@
  *   - pointerup sends exactly ONE seek, to the released position; pointercancel (or losing the
  *     pointer, Escape, a stale / track change) sends none; a tap is a drag of zero length;
  *   - after the release the thumb stays at the sought position (and keeps running from it) until the
- *     device's next state arrives, a failed or dropped seek, or HOLD_MS (the adapter's tap budget
- *     plus its longest queue wait, so a slow answer never snaps back and then jumps);
- *   - keyboard (role="slider"): arrows move +/-5 s on keydown (held keys repeat, the UI only); ONE
- *     seek per keyup, to the position shown.
+ *     device's next state arrives, that seek fails or is dropped, or HOLD_MS (the adapter's tap
+ *     budget plus its longest queue wait, so a slow answer never snaps back and then jumps);
+ *   - keyboard (role="slider"): arrows move +/-5 s on keydown (held keys repeat, the UI only). The
+ *     bar owns each arrow key from its keydown to its keyup, each with its own position: ONE seek per
+ *     owned key's keyup, to that key's position. Every repeat of an owned key stays on the bar, even
+ *     with Shift pressed meanwhile; a press that starts with a modifier is the panel's shortcut.
  *
  * Events:
- *   volumio-command: { command: "seek", value } (seconds, integer) — the same event the panel handles
- *     for every control, so the seek goes through the adapter's tap path with its same-song guard.
+ *   volumio-command: { command: "seek", value, onOutcome } (seconds, integer) — the same event the
+ *     panel handles for every control, so the seek goes through the adapter's tap path with its
+ *     same-song guard. The panel calls onOutcome(outcome) with that seek's tap outcome (undefined
+ *     when the adapter reports none, "failed" when the call threw).
  */
 import { LitElement, html, css, nothing } from "lit";
 import { formatTime } from "../utils/format-utils.js";
 
 const KEY_STEP = 5;
 const HOLD_MS = 13000; // adapter TAP_BUDGET_MS (8 s) + TAP_WAIT_MAX_MS (5 s)
+// Tap outcomes after which the device's state shows the truth: the hold waits for it. Any other
+// outcome (replaced, expired, dropped, not_delivered, refused, limited, unknown, ...) never ran.
+const ANSWERED = new Set(["ok", "unchanged", "timeout", "stale"]);
 
 class VolumioSeekBar extends LitElement {
   static get properties() {
@@ -49,13 +54,11 @@ class VolumioSeekBar extends LitElement {
       playerState: { type: String, attribute: "player-state" },
       stale: { type: Boolean, reflect: true },
       trackKey: { type: String, attribute: "track-key" },
-      tapFailures: { type: Number },
-      seekDrops: { type: Number },
       collapse: { type: Boolean, reflect: true },
       stacked: { type: Boolean, reflect: true },
       _pos: { state: true },
       _drag: { state: true },
-      _key: { state: true },
+      _keys: { state: true },
     };
   }
 
@@ -213,13 +216,13 @@ class VolumioSeekBar extends LitElement {
     this.playerState = "idle";
     this.stale = false;
     this.trackKey = "";
-    this.tapFailures = 0;
-    this.seekDrops = 0;
     this.collapse = false;
     this.stacked = false;
     this._pos = 0;
     this._drag = null; // { id, pos } while a pointer drag is under way
-    this._key = null; // { pos } while an arrow key is held
+    // Arrow keys the bar owns (keydown to keyup), newest last: key -> { pos }; pos null once the
+    // gesture was cancelled (the key's repeats are still the bar's, its keyup sends nothing).
+    this._keys = new Map();
     this._held = null; // { pos, at }: the position last sought, shown until the device answers
     this._holdTimer = null;
     this._rafId = null;
@@ -228,7 +231,7 @@ class VolumioSeekBar extends LitElement {
   connectedCallback() {
     super.connectedCallback();
     const tick = () => {
-      if (!this._drag && !this._key && this._playingNow()) {
+      if (!this._drag && this._keyPos === null && this._playingNow()) {
         const p = this._compute();
         if (p !== this._pos) this._pos = p;
       }
@@ -258,6 +261,13 @@ class VolumioSeekBar extends LitElement {
     return Math.floor(this.duration || 0);
   }
 
+  /** The newest owned key's position, or null when no key gesture is under way. */
+  get _keyPos() {
+    let pos = null;
+    for (const k of this._keys.values()) if (k.pos !== null) pos = k.pos;
+    return pos;
+  }
+
   /** The position to show when no interaction is under way. */
   _compute() {
     const d = this.duration || 0;
@@ -281,7 +291,7 @@ class VolumioSeekBar extends LitElement {
   willUpdate(changed) {
     // Anything that makes the interaction under way meaningless ends it, unsent.
     if (
-      (this._drag || this._key) &&
+      (this._drag || this._keyPos !== null) &&
       ((changed.has("stale") && this.stale) ||
         (changed.has("trackKey") && changed.get("trackKey") !== undefined) ||
         (changed.has("duration") && changed.get("duration") !== undefined && changed.get("duration") !== this.duration) ||
@@ -290,14 +300,14 @@ class VolumioSeekBar extends LitElement {
       this._cancel();
     }
     if (changed.has("trackKey") && changed.get("trackKey") !== undefined) this._clearHold();
-    // The device answered (a new state), a tap failed, or the state went stale: show the real position.
+    // The device answered (a new state) or the state went stale: show the real position.
     if (
       this._held &&
-      (changed.has("position") || changed.has("positionUpdatedAt") || changed.has("duration") || changed.has("stale") || changed.has("playerState") || (changed.has("tapFailures") && changed.get("tapFailures") !== undefined) || (changed.has("seekDrops") && changed.get("seekDrops") !== undefined))
+      (changed.has("position") || changed.has("positionUpdatedAt") || changed.has("duration") || changed.has("stale") || changed.has("playerState"))
     ) {
       this._clearHold();
     }
-    if (!this._drag && !this._key) this._pos = this._compute();
+    if (!this._drag && this._keyPos === null) this._pos = this._compute();
     this.toggleAttribute("active", this._active);
   }
 
@@ -311,7 +321,7 @@ class VolumioSeekBar extends LitElement {
   }
 
   _onPointerDown(e) {
-    if (!this._active || this.stale || this._drag || this._key) return;
+    if (!this._active || this.stale || this._drag || this._keyPos !== null) return;
     if (!e.isPrimary || (e.pointerType === "mouse" && e.button !== 0)) return;
     e.preventDefault(); // no text selection, no focus-less mouse drag; focus is taken below
     this.renderRoot.querySelector(".hit").focus({ preventScroll: true });
@@ -346,41 +356,56 @@ class VolumioSeekBar extends LitElement {
   // ── Keyboard ───────────────────────────────────────────────
 
   _onKeyDown(e) {
-    if (e.key === "Escape" && (this._drag || this._key)) {
+    if (e.key === "Escape" && (this._drag || this._keyPos !== null)) {
       e.preventDefault();
       e.stopPropagation();
       this._cancel();
       return;
     }
     const step = e.key === "ArrowRight" || e.key === "ArrowUp" ? KEY_STEP : e.key === "ArrowLeft" || e.key === "ArrowDown" ? -KEY_STEP : 0;
-    if (!step || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    if (!step) return;
+    const owned = e.repeat ? this._keys.get(e.key) : undefined;
+    // A press that starts with a modifier is the panel's shortcut; a key the bar owns stays the
+    // bar's until its keyup, whatever else is pressed meanwhile (Shift mid-hold is not Next / Prev).
+    if (!owned && (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey)) return;
     e.preventDefault();
     e.stopPropagation(); // the panel's window shortcuts must not act on the same key
-    if (e.repeat && !this._key) return; // a held key does not re-arm after a cancel
-    if (!this._active || this.stale || this._drag) return;
-    const base = this._key ? this._key.pos : Math.floor(this._pos);
-    if (!this._key) this._clearHold();
-    this._key = { pos: Math.max(0, Math.min(this._maxSeek(), base + step)) };
+    // A key held since before the bar had focus, or whose gesture was cancelled, does not (re-)arm.
+    if (e.repeat && (!owned || owned.pos === null)) return;
+    let pos = null; // a fresh press while the bar is inert is still owned, dead
+    if (this._active && !this.stale && !this._drag) {
+      const shown = this._keyPos;
+      if (shown === null) this._clearHold();
+      pos = Math.max(0, Math.min(this._maxSeek(), (shown ?? Math.floor(this._pos)) + step));
+    }
+    const keys = new Map(this._keys);
+    keys.delete(e.key); // re-inserted last: the newest key's position is the one shown
+    keys.set(e.key, { pos });
+    this._keys = keys;
   }
 
   _onKeyUp(e) {
-    if (!this._key) return;
-    if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key)) return;
-    const pos = this._key.pos;
-    this._key = null;
-    this._send(pos);
+    const k = this._keys.get(e.key);
+    if (!k) return;
+    const keys = new Map(this._keys);
+    keys.delete(e.key);
+    this._keys = keys;
+    if (k.pos !== null) this._send(k.pos);
   }
 
   _onBlur() {
-    // The keyup would go elsewhere: the key interaction ends unsent.
-    if (this._key) this._cancel();
+    // The keyups would go elsewhere: the bar lets go of every key, unsent.
+    if (!this._keys.size) return;
+    this._keys = new Map();
+    this._pos = this._compute();
   }
 
   // ── Send / cancel ──────────────────────────────────────────
 
   _send(pos) {
     const value = Math.max(0, Math.min(this._maxSeek(), Math.floor(pos)));
-    this._held = { pos: value, at: Date.now() };
+    const held = { pos: value, at: Date.now() };
+    this._held = held;
     this._pos = this._compute();
     clearTimeout(this._holdTimer);
     this._holdTimer = setTimeout(() => {
@@ -389,14 +414,22 @@ class VolumioSeekBar extends LitElement {
       this._pos = this._compute();
     }, HOLD_MS);
     this.dispatchEvent(new CustomEvent("volumio-command", {
-      detail: { command: "seek", value },
+      detail: { command: "seek", value, onOutcome: (outcome) => this._onSeekOutcome(held, outcome) },
       bubbles: true, composed: true,
     }));
   }
 
+  /** A seek that never ran (dropped, failed) ends its own hold only; a later seek's hold stays. */
+  _onSeekOutcome(held, outcome) {
+    if (this._held !== held || outcome === undefined || ANSWERED.has(outcome)) return;
+    this._clearHold();
+    if (!this._drag && this._keyPos === null) this._pos = this._compute();
+  }
+
   _cancel() {
     this._drag = null;
-    this._key = null;
+    // Cancelled keys stay owned (dead) until their keyup: their repeats do not reach the panel.
+    if (this._keyPos !== null) this._keys = new Map([...this._keys.keys()].map((k) => [k, { pos: null }]));
     this._pos = this._compute();
   }
 
@@ -412,7 +445,8 @@ class VolumioSeekBar extends LitElement {
     const active = this._active;
     if (!active && this.collapse) return nothing;
     const d = this.duration || 0;
-    const shown = this._drag ? this._drag.pos : this._key ? this._key.pos : this._pos;
+    const keyPos = this._keyPos;
+    const shown = this._drag ? this._drag.pos : keyPos !== null ? keyPos : this._pos;
     const now = Math.max(0, Math.min(d, shown));
     const pct = d > 0 ? Math.min(100, (now / d) * 100) : 0;
     const text = `${formatTime(now)} of ${formatTime(d)}`;

@@ -12,7 +12,7 @@
  *   isFavorite: boolean
  *   stale: boolean - T70-W: state may be out of date (page slept / socket dropped); dims the
  *     view and shows "Updating…" until fresh state arrives
- *   duration, position, positionUpdatedAt, trackKey, tapFailures: T70-S — feed the seek bar under the
+ *   duration, position, positionUpdatedAt, trackKey: T70-S — feed the seek bar under the
  *     track info (hidden without a duration, e.g. streams, or when nothing is playing)
  *
  * Events:
@@ -41,8 +41,6 @@ class VolumioNowPlaying extends LitElement {
       position: { type: Number },
       positionUpdatedAt: { type: String, attribute: "position-updated-at" },
       trackKey: { type: String, attribute: "track-key" },
-      tapFailures: { type: Number },
-      seekDrops: { type: Number },
       _dominantColor: { type: String, state: true },
       _showLightbox: { type: Boolean, state: true },
     };
@@ -308,6 +306,7 @@ class VolumioNowPlaying extends LitElement {
         align-items: center;
         justify-content: center;
         min-height: 100%;
+        box-sizing: border-box; /* the padding stays inside the host's height: nothing to scroll */
         padding: var(--volumio-space-xxl, 48px);
         text-align: center;
         gap: var(--volumio-space-md, 16px);
@@ -418,8 +417,6 @@ class VolumioNowPlaying extends LitElement {
     this.position = 0;
     this.positionUpdatedAt = "";
     this.trackKey = "";
-    this.tapFailures = 0;
-    this.seekDrops = 0;
     this._dominantColor = null;
     this._showLightbox = false;
     this._canvas = null;
@@ -498,8 +495,6 @@ class VolumioNowPlaying extends LitElement {
             .position=${this.position}
             position-updated-at="${this.positionUpdatedAt}"
             track-key="${this.trackKey}"
-            .tapFailures=${this.tapFailures}
-            .seekDrops=${this.seekDrops}
           ></volumio-seek-bar>
 
           <div class="quality-row">
