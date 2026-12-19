@@ -532,3 +532,11 @@ The round-4 re-reviews (codex code HOLD, codex security HOLD, GLM OK) agreed on 
 7. The adapter keeps `reason` in its debug trace (`tap pause: ok (after_uncertain)`).
 - Consequence of 3: a Next whose player shows nothing for 5 s and then moves the track (e.g. at 6 s) no longer holds the queue past 5 s; the round-8 test now moves the track at 4.5 s.
 - Tests: plugin unit +5 (state read throws mid-transition; index moves while stopped mid-chain; Previous at 0 while stopped; Next ignored → released at ~5 s; late expiry timer → never starts) and the cap case reworked (a reaction stuck in `stop`); p1-host +1 (index.js branch fields); tap unit W-T38–40 (busy retried, budget ends on busy → unknown, after_uncertain traced).
+
+### 12.10 Round 10 (round-9 re-reviews of `4c32ef7`: codex code HOLD, codex security HOLD, GLM OK; plugin only)
+1. **Settle by the branch's expected end state.** `branchInfo()` (now also `repeatSingle`) classifies the branch before the call:
+   - **starts playback** (Next from `play`; Next from `stop` with a following track, or repeat / random / consume; Previous from `play` that Volumio did not turn into a restart): the queue holds until a valid snapshot shows `play`, on another track when the branch moves to another queue entry (not repeat-single / random), held 1 s. A new queue index while still `stop` never settles it.
+   - **ends stopped** (Next on the last track without repeat / random / consume): the caller still gets `ok` as soon as `stop` shows, but the queue holds until a valid snapshot shows `stop` with the queue position reset to 0 (Volumio's end-of-queue reset), held 1 s.
+   - Restart Previous and the known no-ops are unchanged; anything else (pause, volatile / consume-service / UPnP players) keeps the round-9 rule. The 5 s no-reaction release and the 30 s cap apply to all.
+2. **Stability window restarts after an unknown read.** The end state must be observed continuously for 1 s; a read that throws or has no status, or any departure from the end state, restarts the window, so time without observations never counts.
+- Tests: plugin unit +3 (Next from `stop` with a slow stream start; last-track Next with a late position reset; reads failing 1.2 s mid-window).

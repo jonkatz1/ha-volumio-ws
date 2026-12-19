@@ -178,6 +178,7 @@ ControllerLitGUI.prototype._tapRouter = function () {
         queueLength: sm.playQueue.arrayQueue.length,
         random: sm.currentRandom === true,
         repeat: !!sm.currentRepeat,
+        repeatSingle: !!(sm.currentRepeat && sm.currentRepeatSingleSong),
         consume: !!sm.currentConsume,
         volatile: !!sm.isVolatile,
         upnp: !!sm.isUpnp,

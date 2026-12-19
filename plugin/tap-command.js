@@ -388,6 +388,25 @@ function knownStops(info) {
 }
 
 /**
+ * Round 10: the branch Volumio's call will take, from branchInfo() read before it:
+ * 'stops'  next() on the last track without repeat / random / consume (see knownStops);
+ * 'starts' next() from play, next() from stop with a following track, previous() from play
+ *          (the restart excluded: decided after the call): the player ends playing;
+ * null     anything else (pause, volatile / consume-service / UPnP players): the round-9 rule.
+ * expectNew: the branch moves to another queue entry (not repeat-single, not random).
+ */
+function classify(isPrev, info) {
+  if (!info || info.volatile || info.consumeService || info.upnp || !Number.isInteger(info.position)) return { kind: null, expectNew: false };
+  if (!isPrev && knownStops(info)) return { kind: 'stops', expectNew: false };
+  var expectNew = !info.random && !info.repeatSingle;
+  if (!isPrev && (info.status === 'play' || (info.status === 'stop' && (info.position < info.queueLength - 1 || info.repeat || info.random || info.consume)))) {
+    return { kind: 'starts', expectNew: expectNew && !(info.repeat && info.queueLength === 1) };
+  }
+  if (isPrev && info.status === 'play' && (info.position > 0 || info.random)) return { kind: 'starts', expectNew: expectNew };
+  return { kind: null, expectNew: false };
+}
+
+/**
  * Next / prev. Volumio's call returns before its stop -> play chain moves the track.
  * The caller's answer, within one deadline: a Previous that Volumio turned into a restart of the
  * track -> ok at once (the router's prevObserved() reads Volumio's 3 s restart latch,
@@ -418,13 +437,13 @@ TapHandler.prototype._trackChange = function (isPrev, deadline) {
     return o.result;
   };
   var noop = function () { return !restarted && knownNoop(isPrev, info); };
-  var stops = !isPrev && knownStops(info);
+  var branch = classify(isPrev, info);
   var ctx = { result: null, listener: null };
   var report = function (v) {
     if (ctx.result === null) ctx.result = v;
     if (ctx.listener) ctx.listener(ctx.result);
   };
-  var after = function () { return restarted || noop() ? null : self._watch(pre, preId, stops, report); };
+  var after = function () { return restarted || noop() ? null : self._watch(pre, preId, branch, report); };
   return this._call(fn, deadline, after).then(function (called) {
     if (called !== 'ok') return called; // refused, or not settled by the deadline: timeout
     if (restarted) return 'ok';
@@ -445,22 +464,27 @@ TapHandler.prototype._trackChange = function (isPrev, deadline) {
 };
 
 /**
- * Round 9: resolves when a next / prev transition resolved, from valid snapshots only:
- * - the player reacted (another track, another status, or the position jumped back) and has
- *   since held a settled status (play / pause, or stop if it was stopped before) for steadyMs,
- *   measured from the first reaction: 'changed' (another track) or 'same';
- * - the last track's Next (stops): the player is stopped: 'stopped';
- * - no reaction in valid reads quietMs after the call: 'none' (nothing is in flight);
- * - settleCapMs: 'uncertain' (the drain releases the queue as at its cap).
- * A stop mid-chain (Volumio moves the queue index before play() finishes) never resolves it.
- * report(answer) gets 'ok' as soon as another track shows in a settled status, then the final one.
+ * Resolves when a next / prev transition resolved, from valid snapshots only (round 9: a read that
+ * throws or has no status is unknown and retried). Round 10: settle by the branch's expected end
+ * state, which must then hold for steadyMs; an unknown read or any departure restarts that window
+ * (time without observations never counts):
+ * - 'starts': the player reacted and is playing (on another track when expectNew): 'changed' /
+ *   'same'; a new queue index while still stopped never settles it;
+ * - 'stops':  stopped with the queue position reset to 0 (Volumio's end-of-queue reset):
+ *   'stopped' (the caller already got ok when the stop showed);
+ * - otherwise (round 9): the player reacted and holds a settled status (play / pause, or stop if
+ *   it was stopped before): 'changed' / 'same'.
+ * Also: no reaction in valid reads quietMs after the call: 'none' (nothing is in flight);
+ * settleCapMs: 'uncertain' (the drain releases the queue as at its cap).
+ * report(answer) gets 'ok' as soon as the expected end state first shows, then the final one.
  */
-TapHandler.prototype._watch = function (pre, preId, stops, report) {
+TapHandler.prototype._watch = function (pre, preId, branch, report) {
   var self = this;
+  var kind = branch.kind;
   var start = this.now();
   var reactedAt = null;
-  var status = null;
-  var since = start;
+  var holdKey = null;   // the end state being held (status + track)
+  var holdSince = null; // since when, continuously observed
   var validSince = null;
   var settledStatus = function (st) { return st === 'play' || st === 'pause' || (!!pre && pre.status === 'stop' && st === 'stop'); };
   function poll() {
@@ -468,22 +492,33 @@ TapHandler.prototype._watch = function (pre, preId, stops, report) {
     var s = self._read();
     if (!s) {
       validSince = null;
+      holdSince = null; // round 10: an unknown read restarts the window
+      holdKey = null;
     } else {
       if (validSince === null) validSince = now;
-      var changed = preId !== null && identity(s) !== preId;
+      var id = identity(s);
+      var changed = preId !== null && id !== preId;
       if (reactedAt === null && (!pre || changed || s.status !== pre.status ||
           (typeof s.seek === 'number' && typeof pre.seek === 'number' && s.seek + 1000 < pre.seek))) reactedAt = now;
-      if (s.status !== status) {
-        status = s.status;
-        since = now;
+      var end;
+      if (kind === 'stops') {
+        if (s.status === 'stop') report('ok');
+        end = s.status === 'stop' && s.position === 0;
+      } else if (kind === 'starts') {
+        end = reactedAt !== null && s.status === 'play' && (!branch.expectNew || changed);
+        if (end && changed) report('ok');
+      } else {
+        end = reactedAt !== null && settledStatus(s.status);
+        if (changed && settledStatus(s.status)) report('ok');
       }
-      if (stops && s.status === 'stop') {
-        report('ok');
-        return 'stopped';
+      var key = end ? s.status + '\u0000' + id : null;
+      if (key !== holdKey) {
+        holdKey = key;
+        holdSince = key === null ? null : now;
       }
-      if (changed && settledStatus(s.status)) report('ok');
-      if (reactedAt !== null && settledStatus(status) && now - Math.max(since, reactedAt) >= self.steadyMs) {
+      if (holdSince !== null && now - holdSince >= self.steadyMs) {
         if (!pre) return 'unknown';
+        if (kind === 'stops') return 'stopped';
         report(changed ? 'ok' : 'unchanged');
         return changed ? 'changed' : 'same';
       }
