@@ -1499,6 +1499,26 @@ acquire_token() {
           ;;
       esac
     fi
+    # T71 round 2/4: once a flagged 402 is known, every inconclusive answer (a 503 without
+    # "bound", 429, timeout, network, a failed challenge, a malformed 200) keeps the state
+    # "lapsed", the connector stopped and the clamped lapsed wait -- never exit 1, never the
+    # 5 s retry. Authoritative answers stay distinct: 200 (recovery), a bound 503
+    # (authenticated, access ok), 402 (still lapsed), 401 (revoke confirmation), mismatch.
+    if [ -n "$LAPSED_STATE" ]; then
+      case "$TOKEN_RESULT" in
+        retry|nochallenge|other|malformed)
+          if [ "$TOKEN_RESULT" != retry ] || [ "$TOKEN_BOUND" != 1 ]; then
+            log "token fetch inconclusive while suspended ($TOKEN_RESULT, HTTP $HTTP_CODE) -- tunnel stays down, retry in ${LAPSED_WAIT}s"
+            status_write lapsed "$LAPSED_STATE"
+            sleep_for "$LAPSED_WAIT"
+            continue
+          fi
+          # a bound 503 is authenticated: access is ok again, only the tunnel is pending
+          log "Remote access restored by the server -- waiting for the tunnel"
+          LAPSED_STATE=""
+          ;;
+      esac
+    fi
     case "$TOKEN_RESULT" in
       ok)
         conn_epoch_changed "$NEW_EPOCH" || true
@@ -1544,15 +1564,6 @@ acquire_token() {
         backoff=$(( backoff * 2 )); if [ "$backoff" -gt 60 ]; then backoff=60; fi
         ;;
       *)
-        # T71 round 2: once a flagged 402 is known, an inconclusive answer (429, 5xx,
-        # timeout, network, malformed) never restarts the service: the connector stays
-        # stopped and the token is fetched again after the lapsed wait.
-        if [ -n "$LAPSED_STATE" ]; then
-          log "token fetch inconclusive while suspended ($TOKEN_RESULT, HTTP $HTTP_CODE) -- tunnel stays down, retry in ${LAPSED_WAIT}s"
-          status_write lapsed "$LAPSED_STATE"
-          sleep_for "$LAPSED_WAIT"
-          continue
-        fi
         log "ERROR: token fetch failed ($TOKEN_RESULT, HTTP $HTTP_CODE)"
         exit 1
         ;;

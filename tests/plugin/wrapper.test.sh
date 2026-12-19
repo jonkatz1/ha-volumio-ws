@@ -2418,6 +2418,30 @@ HTTP_MAX_TIME=2"
   check "then 200 -> running" wait_for 60 eval 'cf_starts_at_least 2 && state_is running'
 }
 
+# T71 round 4: while lapsed, EVERY inconclusive answer (a 503 without "bound", a 429) keeps the
+# status "lapsed" and the clamped lapsed wait (here the 402's Retry-After 60), never "server busy"
+# and never the 503's own Retry-After. A bound 503 (authenticated, access ok) stays distinct: it
+# leaves "lapsed" for "waiting-tunnel" at its own pace, and the 200 after it is the recovery.
+case_t71r4_lapsed_inconclusive_keeps_status_and_wait() {
+  WRAPPER_EXTRA="$POLL_TRACE
+$STATUS_TRACE"
+  pair_running || { bad "setup pair"; return; }
+  set_access subscription_required 60
+  check "lapsed at recheck, tunnel down" wait_for 40 eval 'state_is lapsed && cf_none_running'
+  local k; k="$(first_402)"
+  script_token '[{"status":503,"body":{"error":"Service temporarily unavailable"},"headers":{"Retry-After":"5"}},{"status":429,"body":{"error":"Too many requests"},"headers":{"Retry-After":"5"}},{"status":503,"body":{"error":"Tunnel not provisioned","bound":true},"headers":{"Retry-After":"5"}}]'
+  set_access ok
+  check "generic 503, 429, bound 503, then the 200" wait_for 120 polls_at_least $(( k + 4 ))
+  check "generic 503 after the lapsed wait (got $(poll_delta $(( k + 1 ))))" in_range "$(poll_delta $(( k + 1 )))" 60 66
+  check "429 after the lapsed wait, not the 503's 5 s (got $(poll_delta $(( k + 2 ))))" in_range "$(poll_delta $(( k + 2 )))" 60 66
+  check "bound 503 after the lapsed wait (got $(poll_delta $(( k + 3 ))))" in_range "$(poll_delta $(( k + 3 )))" 60 66
+  check "never 'server busy' while lapsed" eval '! traced "waiting-tunnel|server busy -- retrying"'
+  check "inconclusive answers logged as such" eval '[ "$(grep -c "token fetch inconclusive while suspended" "$T/wrapper.log")" -ge 2 ]'
+  check "bound 503 -> waiting-tunnel, paced by its own Retry-After 5 (got $(poll_delta $(( k + 4 ))))" eval 'traced "waiting-tunnel|tunnel not provisioned" && in_range "$(poll_delta $(( k + 4 )))" 5 11'
+  check "then 200 -> running" wait_for 60 eval 'cf_starts_at_least 2 && state_is running'
+  check "identity kept" identity_intact
+}
+
 # ======================================================================
 ALL_CASES=(
   fresh_pair
@@ -2553,6 +2577,7 @@ ALL_CASES=(
   t71_lapsed_retry_after_clamped
   t71_inconclusive_while_lapsed_keeps_tunnel_down
   t71r2_lapsed_429_and_network_stay_in_process
+  t71r4_lapsed_inconclusive_keeps_status_and_wait
 )
 
 CASES=("$@")
