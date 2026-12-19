@@ -155,12 +155,17 @@ ControllerLitGUI.prototype._tapRouter = function () {
     pause: function () { return r().volumioPause(); },
     next: function () { return r().volumioNext(); },
     prev: function () { return r().volumioPrevious(); },
-    // Round 7: Volumio's Previous restart latch (statemachine.js: previousTrackonPrev, armed by
-    // startTimerForPreviousTrack() inside previous() only when it restarts the track). Read
-    // before and after the call: off -> on = Volumio restarted the track.
-    prevLatch: function () {
-      var sm = r().stateMachine;
-      return !!(sm && sm.previousTrackonPrev);
+    // Round 8: Volumio's previous() and its restart latch read in one synchronous block.
+    // statemachine.js arms previousTrackonPrev (startTimerForPreviousTrack) inside the synchronous
+    // previous() only when it restarts the track; off before and on after = restarted. Any promise
+    // previous() returns is awaited by the caller afterwards.
+    prevObserved: function () {
+      var router = r();
+      var sm = router.stateMachine;
+      var before = !!(sm && sm.previousTrackonPrev);
+      var result = router.volumioPrevious();
+      var after = !!(sm && sm.previousTrackonPrev);
+      return { restarted: !!sm && !before && after, result: result };
     },
     seek: function (sec) { return r().volumioSeek(sec); },
     volume: function (v) { return r().volumiosetvolume(v); },

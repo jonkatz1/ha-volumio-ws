@@ -9,23 +9,25 @@
  * { id, cmd, args?, at? }:
  *   id    client tap id, 128 random bits base64url (22 chars). A tap id runs at most once:
  *         a repeat of a pending id (queued or running) joins it, whatever else happened; a
- *         repeat of a finished id returns the stored answer (512 entries, 10 min, LRU). Ids live
- *         in memory: a plugin restart forgets them. Round 6: at most 16 taps pending (more ->
- *         refused, reason "overloaded", not queued; round 7: remembered like any answer, so a
- *         late attempt of that id never runs); a tap that waited more than 8 s to start is
- *         answered "expired" and never runs.
+ *         repeat of a finished id returns the stored answer (512 entries, 10 min since last use,
+ *         LRU). Round 8: an answer can't be evicted until 10 s after it was written (the client's
+ *         8 s retry budget plus margin); when every slot holds such an answer, a new id is answered
+ *         refused / "busy" (nothing ran, not remembered). Ids live in memory: a plugin restart
+ *         forgets them. At most 16 taps pending (more -> refused / "overloaded", not queued,
+ *         remembered, so a late attempt of that id never runs).
  *   cmd   play, pause, next, prev, seek, volume, mute, unmute, random, repeat.
  *   args  { value } for seek (seconds), volume (0-100), random / repeat (boolean); absent
  *         otherwise.
  *   at    seek only: the track identity the user saw when tapping { uri, position }: a non-empty
  *         uri and the queue position, or null when the track has none (round 6).
- * Commands run one at a time in effect order: the caller hears back within one 4 s deadline (a
- * Volumio call not settled by then -> timeout), but the next command starts only once that call
- * has settled (round 7), or after a hard 30 s cap (logged); queued taps keep their 8 s start
- * expiry, so a hung player yields "expired", never effects out of order. Next / prev finish when
- * Volumio's state shows another track; a Previous that Volumio turned into a restart of the
- * track (observed: it armed its 3 s restart latch inside the call) is ok at once. A seek runs
- * only if the track playing right then is `at`.
+ * Commands run one at a time in effect order (round 8): the caller hears back within one 4 s
+ * deadline (a Volumio call not settled by then -> timeout), but the next command starts only once
+ * this one resolved: its Volumio call settled and, for next / prev (whose call returns before the
+ * track moves), the transition resolved (another track, or back in a steady status on the same
+ * track). A hard 30 s cap releases the queue (logged; the next answer carries reason
+ * "after_uncertain"). Each queued tap not started 7 s after admission answers "expired" and never
+ * runs. A Previous that Volumio turned into a restart of the track (observed inside the call) is
+ * ok at once. A seek runs only if the track playing right then is `at`.
  * Answer { id, outcome, reason?, state }: outcome ok | unchanged | timeout | stale | refused |
  * expired; state = Volumio's state after the command.
  */
@@ -100,9 +102,11 @@ function sameTrack(s, at) {
 
 /**
  * @param {object} opts
- *   router: { getState(), play(), pause(), next(), prev(), seek(sec), volume(v), random(b),
- *             repeat(b) } (Volumio's commandRouter, adapted by index.js)
- *   now, sleep: clock (tests)
+ *   router: { getState(), play(), pause(), next(), prev(), prevObserved()?, seek(sec), volume(v),
+ *             random(b), repeat(b) } (Volumio's commandRouter, adapted by index.js).
+ *             prevObserved() calls Volumio's previous() and returns { restarted, result }:
+ *             restarted = Volumio armed its restart latch inside that synchronous call.
+ *   now, sleep, setTimer, clearTimer: clock and timers (tests: a virtual clock); log(msg)
  */
 function TapHandler(opts) {
   this.router = opts.router;
@@ -110,20 +114,25 @@ function TapHandler(opts) {
   this.sleep = opts.sleep || function (ms) {
     return new Promise(function (r) { setTimeout(r, ms); });
   };
-  this.pollMs = opts.pollMs || 100;
-  this.deadlineMs = opts.deadlineMs || 4000; // one command: the Volumio call and its track-change wait
-  this.ttlMs = opts.ttlMs || 600000;       // remembered answers
-  this.maxIds = opts.maxIds || 512;
-  this.maxPending = opts.maxPending || 16; // queued + running
-  this.startMs = opts.startMs || 8000;     // a queued tap that waited longer never runs
-  this.settleCapMs = opts.settleCapMs || 30000; // the queue waits this long at most for a timed-out call
-  this.setTimer = opts.setTimer || setTimeout;  // timers (tests: a virtual clock)
+  this.setTimer = opts.setTimer || setTimeout;
   this.clearTimer = opts.clearTimer || clearTimeout;
   this.log = opts.log || function () {};
-  this._lastCall = null;                   // the raw promise of the latest Volumio call
-  this.pending = new Map();                // id -> promise (queued or running); never evicted
-  this.seen = new Map();                   // id -> { at, promise } finished; insertion order = LRU
-  this.chain = Promise.resolve();          // the FIFO
+  this.pollMs = opts.pollMs || 100;
+  this.deadlineMs = opts.deadlineMs || 4000;    // the caller's answer: the Volumio call and its track-change wait
+  this.ttlMs = opts.ttlMs || 600000;            // remembered answers
+  this.maxIds = opts.maxIds || 512;
+  this.protectMs = opts.protectMs || 10000;     // a remembered answer can't be evicted this long after it was written
+  this.maxPending = opts.maxPending || 16;      // queued + running
+  this.expireMs = opts.expireMs || 7000;        // a queued tap not started by then -> expired (inside the client's 8 s)
+  this.settleCapMs = opts.settleCapMs || 30000; // the queue waits this long at most for a command to resolve
+  this.steadyMs = opts.steadyMs || 1000;        // a transition back on the same track: status steady this long
+  this.pending = new Map();  // id -> promise (queued or running); never evicted
+  this.seen = new Map();     // id -> { written, used, promise } finished; insertion order = last use
+  this.writes = [];          // write times of remembered answers still inside protectMs, oldest first
+  this.queue = [];           // entries waiting to start, FIFO
+  this.running = false;      // a command is running or its effect is unresolved
+  this.uncertain = false;    // the cap released the queue: the next command's answer says so
+  this._lastCall = null;     // the record of the latest Volumio call (see _call)
 }
 
 /** Resolves { status, body }: 400 { error: "bad_command" } or 200 { id, outcome, reason?, state }. */
@@ -138,69 +147,133 @@ TapHandler.prototype.handle = function (body) {
   var hit = this.seen.get(tap.id);
   if (hit) {
     this.seen.delete(tap.id);
-    hit.at = this.now(); // refreshed: insertion order stays the expiry order
+    hit.used = this.now(); // refreshed: insertion order stays the last-use order
     this.seen.set(tap.id, hit);
     return hit.promise;
   }
+  if (!this._room()) {
+    // Round 8: every slot holds an answer still inside its retry window. Nothing ran, nothing is
+    // remembered: the same id may be admitted later.
+    return Promise.resolve({ status: 200, body: { id: tap.id, outcome: 'refused', reason: 'busy', state: this._state() } });
+  }
   if (this.pending.size >= this.maxPending) {
-    // Not queued. Round 7: remembered like any answer, so a late attempt of this id gets the same
-    // refusal and never runs after the client was told "refused" (the user re-taps: a new id).
+    // Not queued; remembered like any answer (round 7), so a late attempt of this id gets the
+    // same refusal and never runs after the client was told "refused" (the user re-taps: a new id).
     var refused = Promise.resolve({ status: 200, body: { id: tap.id, outcome: 'refused', reason: 'overloaded', state: this._state() } });
     this._remember(tap.id, refused);
     return refused;
   }
-  var queuedAt = this.now();
-  var call = null; // this tap's Volumio call, if it made one
-  var promise = this.chain.then(function () {
-    if (self.now() - queuedAt > self.startMs) return 'expired';
-    self._lastCall = null;
-    return self._run(tap).then(function (outcome) {
-      call = self._lastCall;
-      return outcome;
-    });
-  }).then(function (outcome) {
-    return { status: 200, body: { id: tap.id, outcome: outcome, state: self._state() } };
-  });
-  // Round 7: effect order. The next command waits for this one's Volumio call to settle (a call
-  // that timed out keeps running), at most settleCapMs.
-  var drain = function () { return self._drain(call); };
-  this.chain = promise.then(drain, drain);
+  var entry = { tap: tap, started: false, done: false, resolve: null, timer: null };
+  var promise = new Promise(function (resolve) { entry.resolve = resolve; });
+  // Round 8: each queued tap expires on its own timer, whatever the head of the queue is doing.
+  entry.timer = this.setTimer(function () {
+    if (entry.started || entry.done) return;
+    var i = self.queue.indexOf(entry);
+    if (i !== -1) self.queue.splice(i, 1);
+    self._answer(entry, 'expired');
+  }, this.expireMs);
   this.pending.set(tap.id, promise);
-  var settle = function () {
+  promise.then(function () {
     self.pending.delete(tap.id);
     self._remember(tap.id, promise);
-  };
-  promise.then(settle, settle);
+  });
+  this.queue.push(entry);
+  this._pump();
   return promise;
 };
 
-TapHandler.prototype._remember = function (id, promise) {
-  this.seen.set(id, { at: this.now(), promise: promise });
-  while (this.seen.size > this.maxIds) this.seen.delete(this.seen.keys().next().value);
+TapHandler.prototype._answer = function (entry, outcome, reason) {
+  if (entry.done) return;
+  entry.done = true;
+  var body = { id: entry.tap.id, outcome: outcome, state: this._state() };
+  if (reason) body.reason = reason;
+  entry.resolve({ status: 200, body: body });
 };
 
-/** Round 7: resolves when a tap's Volumio call has settled, or after settleCapMs (logged). */
+/**
+ * Round 8: one command at a time, in effect order. The caller hears back within the deadline, but
+ * the next command starts only once this one resolved (_drain), or the cap released the queue.
+ */
+TapHandler.prototype._pump = function () {
+  if (this.running) return;
+  var entry = this.queue.shift();
+  if (!entry) return;
+  var self = this;
+  this.running = true;
+  entry.started = true;
+  this.clearTimer(entry.timer);
+  var reason = this.uncertain ? 'after_uncertain' : undefined;
+  this.uncertain = false;
+  this._lastCall = null;
+  this._run(entry.tap).catch(function () { return 'refused'; }).then(function (outcome) {
+    var call = self._lastCall;
+    self._answer(entry, outcome, reason);
+    return self._drain(call);
+  }).then(function () {
+    self.running = false;
+    self._pump();
+  });
+};
+
+/**
+ * Round 8: a new answer may be admitted only while the store can take it without evicting an
+ * answer inside its retry window: (answers written in the last protectMs) + pending < maxIds.
+ */
+TapHandler.prototype._room = function () {
+  var limit = this.now() - this.protectMs;
+  while (this.writes.length && this.writes[0] <= limit) this.writes.shift();
+  return this.writes.length + this.pending.size < this.maxIds;
+};
+
+/** Remembers an answer; over maxIds, evicts the least recently used answer outside protectMs. */
+TapHandler.prototype._remember = function (id, promise) {
+  var now = this.now();
+  this.seen.delete(id);
+  this.seen.set(id, { written: now, used: now, promise: promise });
+  this.writes.push(now);
+  if (this.seen.size <= this.maxIds) return;
+  var limit = now - this.protectMs;
+  var it = this.seen.entries();
+  for (var e = it.next(); !e.done; e = it.next()) {
+    if (e.value[1].written <= limit) {
+      this.seen.delete(e.value[0]);
+      return;
+    }
+  }
+};
+
+/**
+ * Resolves when a command's effect resolved (its call record settled), or after settleCapMs:
+ * then the queue is released, logged, and the next command's answer carries after_uncertain.
+ */
 TapHandler.prototype._drain = function (call) {
   var self = this;
   if (!call || call.settled) return Promise.resolve();
   return new Promise(function (resolve) {
-    var timer = self.setTimer(function () {
-      self.log('[LitGUI] tap queue released after ' + self.settleCapMs + ' ms: a Volumio call never settled');
+    var released = false;
+    var release = function () {
+      if (released) return;
+      released = true;
+      self.log('[LitGUI] tap queue released after ' + self.settleCapMs + ' ms: a Volumio command never resolved');
+      self.uncertain = true;
       resolve();
-    }, self.settleCapMs);
+    };
+    var timer = self.setTimer(release, self.settleCapMs);
     call.promise.then(function () {
       self.clearTimer(timer);
+      if (call.uncertain) return release(); // the transition watch gave up at the cap
+      released = true;
       resolve();
     });
   });
 };
 
-/** Drops answers older than ttlMs (insertion order = last-use order, see handle). */
+/** Drops answers not used for ttlMs (insertion order = last-use order, see handle). */
 TapHandler.prototype._prune = function () {
   var limit = this.now() - this.ttlMs;
   var it = this.seen.entries();
   for (var e = it.next(); !e.done; e = it.next()) {
-    if (e.value[1].at >= limit) break;
+    if (e.value[1].used >= limit) break;
     this.seen.delete(e.value[0]);
   }
 };
@@ -215,12 +288,13 @@ TapHandler.prototype._state = function () {
 
 /**
  * One Volumio call: 'ok', 'refused' (rejected / threw) or 'timeout' (not settled by `deadline`;
- * the call itself goes on, the queue does not wait for it).
+ * the call goes on). Its record (this._lastCall) settles when the call has settled and then
+ * `after()` (round 8: the transition watch of next / prev) has resolved.
  */
-TapHandler.prototype._call = function (fn, deadline) {
+TapHandler.prototype._call = function (fn, deadline, after) {
   var self = this;
   var timer;
-  var record = { settled: false, promise: null };
+  var record = { settled: false, uncertain: false, promise: null };
   var call = new Promise(function (resolve) {
     try {
       Promise.resolve(fn()).then(function () { resolve('ok'); }, function () { resolve('refused'); });
@@ -228,7 +302,11 @@ TapHandler.prototype._call = function (fn, deadline) {
       resolve('refused');
     }
   });
-  record.promise = call.then(function () { record.settled = true; });
+  record.promise = call.then(function (r) { return r === 'ok' && after ? after() : null; })
+    .then(function (v) {
+      record.uncertain = v === 'uncertain';
+      record.settled = true;
+    }, function () { record.settled = true; });
   this._lastCall = record;
   var bound = new Promise(function (resolve) {
     timer = self.setTimer(function () { resolve('timeout'); }, Math.max(0, deadline - self.now()));
@@ -251,8 +329,8 @@ TapHandler.prototype._run = function (tap) {
     case 'random': return this._call(function () { return r.random(tap.value); }, deadline);
     case 'repeat': return this._call(function () { return r.repeat(tap.value); }, deadline);
     case 'seek': return this._seek(tap, deadline);
-    case 'next': return this._trackChange(function () { return r.next(); }, deadline, false);
-    case 'prev': return this._trackChange(function () { return r.prev(); }, deadline, true);
+    case 'next': return this._trackChange(false, deadline);
+    case 'prev': return this._trackChange(true, deadline);
   }
   return Promise.resolve('refused');
 };
@@ -268,35 +346,36 @@ TapHandler.prototype._seek = function (tap, deadline) {
 };
 
 /**
- * Next / prev, within one deadline: Volumio answers before its stop -> play chain moves the track,
- * so the command finishes when the state shows it: another track -> ok. Round 7: a Previous that
- * Volumio turned into a restart of the playing track is detected, not predicted: Volumio arms its
- * 3 s latch (stateMachine.previousTrackonPrev) inside the synchronous previous() call only on
- * that branch (playing, the service implements seek, no Previous in the last 3 s); the router's
- * prevLatch() is read before and after the call, and "restart" is off -> on. It is ok as soon as
- * the call returns, so a second Previous inside the 3 s window goes back a track. Otherwise the same track after the player
- * visibly reacted (status changed and came back, or the position jumped back) and held still for
- * two polls -> unchanged. At the deadline: a call still unsettled -> timeout; else unchanged if the
- * player is back in its starting status, timeout if it is still moving.
+ * Next / prev. Volumio's call returns before its stop -> play chain moves the track.
+ * The caller's answer, within one deadline: another track -> ok; a Previous that Volumio turned
+ * into a restart of the track -> ok at once (round 8: the router's prevObserved() reads Volumio's
+ * 3 s restart latch, stateMachine.previousTrackonPrev, before and after the synchronous previous()
+ * call; off -> on = restarted); the same track after the player visibly reacted (status changed
+ * and came back, or the position jumped back) and held still for two polls -> unchanged. At the
+ * deadline: a call still unsettled -> timeout; else unchanged if the player is back in its
+ * starting status, timeout if it is still moving.
+ * Round 8, the queue: the command resolves only when the transition did (_watch), so the next
+ * command never takes effect before it.
  */
-TapHandler.prototype._trackChange = function (fn, deadline, isPrev) {
+TapHandler.prototype._trackChange = function (isPrev, deadline) {
   var self = this;
+  var r = this.router;
   var pre = this._state() || {};
   var preId = identity(pre);
-  var latch = function () {
-    try {
-      return typeof self.router.prevLatch === 'function' ? !!self.router.prevLatch() : null;
-    } catch (e) {
-      return null;
-    }
+  var restarted = false;
+  var fn = !isPrev ? function () { return r.next(); } : function () {
+    if (typeof r.prevObserved !== 'function') return r.prev();
+    var o = r.prevObserved() || {};
+    restarted = o.restarted === true;
+    return o.result;
   };
-  var latchBefore = isPrev ? latch() : null;
+  var after = function () { return restarted ? null : self._watch(pre, preId); };
   var reacted = false;
   var still = 0;
   var lastKey = null;
-  return this._call(fn, deadline).then(function (called) {
+  return this._call(fn, deadline, after).then(function (called) {
     if (called !== 'ok') return called; // refused, or not settled by the deadline: timeout
-    if (isPrev && latchBefore === false && latch() === true) return 'ok'; // Volumio restarted the track
+    if (restarted) return 'ok';
     function poll() {
       var s = self._state() || {};
       if (identity(s) !== preId) return 'ok';
@@ -311,6 +390,34 @@ TapHandler.prototype._trackChange = function (fn, deadline, isPrev) {
     }
     return poll();
   });
+};
+
+/**
+ * Round 8: resolves when a next / prev transition resolved: the track identity changed, or the
+ * player reacted (status changed, or the position jumped back) and is again in a steady status on
+ * the same track for steadyMs, not "stop" (a stop -> play may be in flight). Gives up at
+ * settleCapMs with 'uncertain' (the drain then releases the queue as at its cap).
+ */
+TapHandler.prototype._watch = function (pre, preId) {
+  var self = this;
+  var start = this.now();
+  var reacted = false;
+  var status = pre.status;
+  var since = start;
+  function poll() {
+    var s = self._state() || {};
+    if (identity(s) !== preId) return null;
+    if (s.status !== pre.status) reacted = true;
+    if (typeof s.seek === 'number' && typeof pre.seek === 'number' && s.seek + 1000 < pre.seek) reacted = true;
+    if (s.status !== status) {
+      status = s.status;
+      since = self.now();
+    }
+    if (reacted && status !== 'stop' && self.now() - since >= self.steadyMs) return null;
+    if (self.now() - start >= self.settleCapMs) return 'uncertain';
+    return self.sleep(self.pollMs).then(poll);
+  }
+  return poll();
 };
 
 module.exports = { TapHandler: TapHandler, parseTap: parseTap, OUTCOMES: OUTCOMES, COMMANDS: COMMANDS, sameTrack: sameTrack };

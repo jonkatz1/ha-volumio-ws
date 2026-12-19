@@ -54,6 +54,7 @@ const fakeVolumio = {
     } else {
       setTimeout(() => { vm.uri = `track-${Number(vm.uri.split("-")[1]) - 1}`; }, 400).unref();
     }
+    return vm.prevResult ? vm.prevResult() : undefined;
   },
   volumioPause: () => volumioCalls.push("pause"),
   volumioPlay: () => volumioCalls.push("play"),
@@ -553,4 +554,24 @@ test("tap (r7): Previous with seek: Volumio arms its latch -> instant restart ok
   assert.equal(r2.state.uri, "track-4");
   volumioCalls.length = 0;
   vm.uri = "track-1";
+});
+
+test("tap (r8): the latch is read inside the synchronous previous() call: another Previous arming it while the call's promise is pending is not taken as a restart", async () => {
+  vm.uri = "track-5";
+  vm.service = {}; // no seek(): this Previous goes back a track
+  fakeVolumio.stateMachine.previousTrackonPrev = false; // (the previous case left it armed)
+  vm.prevResult = () => new Promise((ok) => setTimeout(() => {
+    fakeVolumio.stateMachine.previousTrackonPrev = true; // another client's Previous, while ours is pending
+    ok();
+  }, 100));
+  try {
+    const b = JSON.parse((await tap("localhost", { id: tapId(), cmd: "prev" })).body);
+    assert.equal(b.outcome, "ok");
+    assert.equal(b.state.uri, "track-4", "answered on the track change, not as a restart");
+  } finally {
+    vm.prevResult = null;
+    fakeVolumio.stateMachine.previousTrackonPrev = false;
+    volumioCalls.length = 0;
+    vm.uri = "track-1";
+  }
 });

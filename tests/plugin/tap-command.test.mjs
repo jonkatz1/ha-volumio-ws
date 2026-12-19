@@ -68,7 +68,14 @@ function volumio({ nextDelay = 1500, track = 1, queue = 10, mode = "normal" } = 
     random: (b) => log("random", b),
     repeat: (b) => log("repeat", b)
   };
-  if (mode === "volumio" || mode === "noseek") v.router.prevLatch = () => !!v.prevWindow;
+  if (mode === "volumio" || mode === "noseek") {
+    // Round 8: like index.js, the latch read around the synchronous previous() call.
+    v.router.prevObserved = () => {
+      const before = !!v.prevWindow;
+      const result = v.router.prev();
+      return { restarted: !before && !!v.prevWindow, result };
+    };
+  }
   v.logs = [];
   v.handler = new TapHandler({
     router: v.router, now: v.now, sleep: (ms) => v.sleep(ms),
@@ -208,9 +215,11 @@ test("finished ids are bounded (512) and expire after 10 min: a forgotten id run
   const v = volumio();
   const first = tapId();
   await v.handler.handle({ id: first, cmd: "pause" });
+  await v.sleep(10_001); // round 8: out of its 10 s protection, so it may be evicted
   for (let i = 0; i < 512; i++) await v.handler.handle({ id: tapId(), cmd: "play" });
   await new Promise((r) => setImmediate(r));
   assert.equal(v.handler.seen.size, 512);
+  await v.sleep(10_001); // the 512 newer answers leave their protection: room again
   await v.handler.handle({ id: first, cmd: "pause" });
   assert.equal(v.calls.filter((c) => c === "pause").length, 2);
   const w = volumio();
@@ -299,13 +308,17 @@ test("r6/r7: a Volumio call that never settles -> timeout at the 4 s deadline; t
   const r = await v.drive(v.handler.handle({ id: tapId(), cmd: "pause" }));
   assert.equal(r.body.outcome, "timeout");
   assert.equal(v.now() - t0, 4000);
+  const tq = v.now();
   const p = v.handler.handle({ id: tapId(), cmd: "play" }); // queued behind the hung call
   await v.drive(p, 31000);
   assert.equal((await p).body.outcome, "expired", "a tap stuck behind the hung call never runs out of order");
+  assert.equal(v.now() - tq, 7000, "round 8: expired 7 s after admission");
+  while (!v.logs.length && v.now() - t0 < 40000) await v.sleep(100);
   assert.ok(v.now() - t0 >= 30000, `the queue released at ${v.now() - t0} ms`);
   assert.equal(v.logs.length, 1);
   const q = await v.drive(v.handler.handle({ id: tapId(), cmd: "play" }));
   assert.equal(q.body.outcome, "ok", "after the 30 s cap the queue runs again");
+  assert.equal(q.body.reason, "after_uncertain", "round 8: the first answer after the cap says so");
   assert.deepEqual(v.calls, ["play"]);
   const w = volumio();
   w.router.next = () => new Promise(() => {});
@@ -389,4 +402,111 @@ test("r7: effect order across a timeout: Pause hangs 6 s then settles; Play queu
   assert.equal(r2.body.outcome, "ok");
   assert.deepEqual(effects.map((e) => e[0]), ["pause", "play"]);
   assert.ok(effects[1][1] >= effects[0][1]);
+});
+
+// ---- round 8 ----
+// Stock Volumio: next() / previous() return undefined at once; the stop -> play chain moves the
+// track later.
+function lateTrackChange(v, ms) {
+  v.router.next = () => {
+    v.calls.push("next");
+    v.later(ms, () => { v.state = { ...v.state, uri: "track-9", position: 8, seek: 0 }; });
+  };
+}
+
+test("r8: Next returns at once and the track changes at 6 s: a Play queued at 1 s takes effect after the change", async () => {
+  const v = volumio();
+  const effects = [];
+  lateTrackChange(v, 6000);
+  const next = v.router.next;
+  v.router.next = () => { next(); v.later(6000, () => effects.push(["track", v.now()])); };
+  v.router.play = () => { effects.push(["play", v.now()]); };
+  const p1 = v.handler.handle({ id: tapId(), cmd: "next" });
+  await v.sleep(1000);
+  const p2 = v.handler.handle({ id: tapId(), cmd: "play" });
+  const r1 = await v.drive(p1);
+  assert.equal(r1.body.outcome, "unchanged", "the caller hears back at the 4 s deadline (no visible change yet)");
+  const r2 = await v.drive(p2);
+  assert.equal(r2.body.outcome, "ok");
+  assert.deepEqual(effects.map((e) => e[0]), ["track", "play"], JSON.stringify(effects));
+});
+
+test("r8: a Next that never moves the track holds the queue until the 30 s cap; queued taps expire at 7 s; the next answer is after_uncertain", async () => {
+  const v = volumio();
+  v.router.next = () => { v.calls.push("next"); };
+  const t0 = v.now();
+  const p1 = v.handler.handle({ id: tapId(), cmd: "next" });
+  await v.sleep(500);
+  const p2 = v.handler.handle({ id: tapId(), cmd: "pause" });
+  const r2 = await v.drive(p2);
+  assert.equal(r2.body.outcome, "expired");
+  // (the fake's clock also moves with the background transition watch's polls: within one poll round)
+  assert.ok(v.now() - t0 >= 7500 && v.now() - t0 < 8500, `expired at ${v.now() - t0} ms: 7 s after admission, whatever the head does`);
+  assert.equal((await p1).body.outcome, "unchanged");
+  while (!v.logs.length && v.now() - t0 < 40000) await v.sleep(100);
+  assert.ok(v.now() - t0 >= 30000);
+  const r3 = await v.drive(v.handler.handle({ id: tapId(), cmd: "pause" }));
+  assert.equal(r3.body.outcome, "ok");
+  assert.equal(r3.body.reason, "after_uncertain");
+  assert.deepEqual(v.calls, ["next", "pause"]);
+});
+
+test("r8: a Next that ends back on the same track (stop -> play, steady 1 s) releases the queue without the cap", async () => {
+  const v = volumio();
+  v.router.next = () => {
+    v.calls.push("next");
+    v.later(300, () => { v.state = { ...v.state, status: "stop" }; });
+    v.later(900, () => { v.state = { ...v.state, status: "play", seek: 0 }; });
+  };
+  const t0 = v.now();
+  const p1 = v.handler.handle({ id: tapId(), cmd: "next" });
+  const p2 = v.handler.handle({ id: tapId(), cmd: "pause" });
+  await v.drive(p1);
+  const r2 = await v.drive(p2);
+  assert.equal(r2.body.outcome, "ok");
+  assert.equal(r2.body.reason, undefined);
+  assert.ok(v.now() - t0 < 3000, `pause answered at ${v.now() - t0} ms`);
+  assert.equal(v.logs.length, 0);
+});
+
+test("r8: queued behind a 30 s hang, a tap answers expired at 7 s after admission (inside the client's 8 s)", async () => {
+  const v = volumio();
+  v.router.pause = () => new Promise((ok) => v.later(30_000, ok));
+  v.handler.handle({ id: tapId(), cmd: "pause" });
+  await v.sleep(200);
+  const t1 = v.now();
+  const r = await v.drive(v.handler.handle({ id: tapId(), cmd: "play" }));
+  assert.equal(r.body.outcome, "expired");
+  assert.equal(v.now() - t1, 7000);
+  assert.equal(v.calls.includes("play"), false);
+});
+
+test("r8: 600 overload refusals in 2 s can't evict an earlier refusal or an executed id inside 10 s; saturation -> busy, nothing evicted", async () => {
+  const v = volumio();
+  const executed = tapId();
+  assert.equal((await v.handler.handle({ id: executed, cmd: "volume", args: { value: 40 } })).body.outcome, "ok");
+  const holds = [];
+  v.router.pause = () => new Promise((ok) => holds.push(ok));
+  for (let i = 0; i < 16; i++) v.handler.handle({ id: tapId(), cmd: "pause" });
+  await v.sleep(1);
+  const earlyRefused = tapId();
+  assert.equal((await v.handler.handle({ id: earlyRefused, cmd: "play" })).body.reason, "overloaded");
+  const reasons = {};
+  for (let i = 0; i < 600; i++) {
+    const r = await v.handler.handle({ id: tapId(), cmd: "play" });
+    reasons[r.body.reason] = (reasons[r.body.reason] || 0) + 1;
+    if (i % 100 === 99) await v.sleep(300);
+  }
+  assert.ok(v.now() < 3000);
+  assert.ok(reasons.busy > 0, JSON.stringify(reasons));
+  assert.ok(v.handler.seen.size <= 512);
+  const again = await v.handler.handle({ id: earlyRefused, cmd: "play" });
+  assert.equal(again.body.reason, "overloaded", "the earlier refusal is still remembered");
+  const ex = await v.handler.handle({ id: executed, cmd: "volume", args: { value: 40 } });
+  assert.equal(ex.body.outcome, "ok");
+  assert.deepEqual(v.calls.filter((c) => c.startsWith("volume")), ["volume(40)"], "the executed id never ran twice");
+  assert.equal(v.calls.includes("play"), false);
+  const busyId = tapId();
+  assert.equal((await v.handler.handle({ id: busyId, cmd: "play" })).body.reason, "busy");
+  assert.equal(v.handler.seen.has(busyId), false, "busy is not remembered");
 });
