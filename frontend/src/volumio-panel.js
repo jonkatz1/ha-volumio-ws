@@ -3494,10 +3494,13 @@ class VolumioPanel extends LitElement {
         case "prev":
           await this._adapter.prev();
           break;
-        case "seek":
-          // T70-S: that seek's outcome goes back to the bar that sent it (its hold, not another's).
-          e.detail.onOutcome?.(await this._adapter.seek(value));
+        case "seek": {
+          // T70-S: the seek always goes; its outcome then goes back to the bar that sent it (its
+          // hold, not another's). The window shortcuts send no callback.
+          const outcome = await this._adapter.seek(value);
+          e.detail.onOutcome?.(outcome);
           break;
+        }
         case "volume_set":
           await this._adapter.setVolume(value);
           break;

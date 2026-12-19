@@ -26,7 +26,8 @@
  *     device's next state arrives, that seek fails or is dropped, or HOLD_MS (the adapter's tap
  *     budget plus its longest queue wait, so a slow answer never snaps back and then jumps);
  *   - keyboard (role="slider"): arrows move +/-5 s on keydown (held keys repeat, the UI only). The
- *     bar owns each arrow key from its keydown to its keyup, each with its own position: ONE seek per
+ *     bar owns each arrow key from its keydown to its keyup, each with its own position (a fresh press
+ *     starts from the position shown, a repeat steps from its own key's position): ONE seek per
  *     owned key's keyup, to that key's position. Every repeat of an owned key stays on the bar, even
  *     with Shift pressed meanwhile; a press that starts with a modifier is the panel's shortcut.
  *
@@ -374,9 +375,11 @@ class VolumioSeekBar extends LitElement {
     if (e.repeat && (!owned || owned.pos === null)) return;
     let pos = null; // a fresh press while the bar is inert is still owned, dead
     if (this._active && !this.stale && !this._drag) {
+      // A repeat steps from its own key's position; a fresh press from the position shown.
       const shown = this._keyPos;
       if (shown === null) this._clearHold();
-      pos = Math.max(0, Math.min(this._maxSeek(), (shown ?? Math.floor(this._pos)) + step));
+      const base = owned ? owned.pos : shown ?? Math.floor(this._pos);
+      pos = Math.max(0, Math.min(this._maxSeek(), base + step));
     }
     const keys = new Map(this._keys);
     keys.delete(e.key); // re-inserted last: the newest key's position is the one shown
