@@ -2379,7 +2379,8 @@ $STATUS_TRACE"
   local L='{"error":"Remote access suspended","code":"subscription_required","lapsed":true}'
   script_token "[{\"status\":402,\"body\":$L,\"headers\":{\"Retry-After\":\"0\"}},{\"status\":402,\"body\":$L,\"headers\":{\"Retry-After\":\"99999\"}},{\"status\":402,\"body\":$L},{\"status\":402,\"body\":{\"error\":\"x\",\"code\":\"brand_new_reason\",\"lapsed\":true},\"headers\":{\"Retry-After\":\"90\"}}]"
   start_wrapper
-  check "five fetches" wait_for 90 polls_at_least 5
+  # ~3770 virtual seconds = ~750 harness sleep steps; each costs real forks on Windows (T71 round 3: 90 s was too short under load)
+  check "five fetches" wait_for 600 polls_at_least 5
   check "Retry-After 0 -> 60 (got $(poll_delta 2))" in_range "$(poll_delta 2)" 60 66
   check "Retry-After 99999 -> 3600 (got $(poll_delta 3))" in_range "$(poll_delta 3)" 3600 3606
   check "absent -> RECHECK_INTERVAL (harness 20; got $(poll_delta 4))" in_range "$(poll_delta 4)" 20 26
