@@ -298,8 +298,8 @@ export class VolumioAdapter {
     this._unavailable = false;
     this._tapQueue = [];              // T70-T: waiting taps { cmd, value, at, uri, pos, resolve }
     this._tapInFlight = false;
-    // Round 6: pushStates received so far; a tap answer's state is shown only if none arrived
-    // after the tap was sent (the socket then already shows something newer).
+    // Round 6: pushStates accepted as fresh so far (round 7: not buffered pre-pong frames); a tap
+    // answer's state is shown only if none arrived after the tap was sent.
     this._pushSeq = 0;
     // Round 5: a next / prev from this page is waiting or in flight: a seek tapped now is dropped
     // (the one browser rule; the device checks every seek against its tap-time track).
@@ -839,6 +839,7 @@ export class VolumioAdapter {
         // The device's own state after the command: shown at once (round 5), unless a pushState
         // came in since the tap was sent (round 6: never over newer socket state).
         if (state && this._pushSeq === sentSeq) this._onDeviceState(state);
+        else if (!state && this._pushSeq === sentSeq && DEVICE_OUTCOMES.has(outcome)) this._requestState(); // neither source fresh
         this._tapSettled(tap, outcome);
         // ok / unchanged / timeout / stale are silent: the state shows the truth.
         if (outcome === "ok" || outcome === "unchanged" || outcome === "timeout" || outcome === "stale") continue;
@@ -1429,7 +1430,6 @@ export class VolumioAdapter {
 
   _onPushState(data) {
     if (!data || typeof data !== "object") return;
-    this._pushSeq += 1; // round 6
     // Stamp arrival time — used by progress interpolation in player-bar.
     data._receivedAt = new Date().toISOString();
     this._state = data;
@@ -1444,6 +1444,9 @@ export class VolumioAdapter {
     // clears the probe until the trailing check) cannot count a buffered pushState as fresh.
     const unverified =
       !!this._probeTimer || this._verifyPending || (!!this._ws && this._ws.readyState >= WS_CLOSING);
+    // Round 6/7: only a socket update accepted as fresh counts against a tap answer's state (a
+    // buffered pre-pong frame during the wake probe does not).
+    if (!unverified) this._pushSeq += 1;
     if (this._stale) this._wt(`pushState "${data.title || ""}"${this._pageHidden() ? " (page hidden)" : ""}${unverified ? " (before the probe's pong: not fresh)" : ""}`);
     if (!unverified) {
       this._clearProbe(); // T70-W: alive, and fresh

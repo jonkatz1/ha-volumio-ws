@@ -138,7 +138,11 @@ function ControllerLitGUI(context) {
   this.pairDir = PAIR_DIR;
   this.apiBaseFile = API_BASE_FILE;
   // T70-T round 5: device-checked player taps (tap-command.js), one handler for both paths.
-  this.taps = new TapHandler({ router: this._tapRouter() });
+  var logger = this.logger;
+  this.taps = new TapHandler({
+    router: this._tapRouter(),
+    log: function (m) { if (logger) logger.warn(m); }
+  });
 }
 
 /** T70-T round 5: the Volumio calls a tap may make (CoreCommandRouter). */
@@ -151,11 +155,12 @@ ControllerLitGUI.prototype._tapRouter = function () {
     pause: function () { return r().volumioPause(); },
     next: function () { return r().volumioNext(); },
     prev: function () { return r().volumioPrevious(); },
-    // Round 6: Volumio's own Previous branch (statemachine.js previous(): playing, not volatile,
-    // no second Previous within 3 s -> it seeks the track to 0 instead of going back a track).
-    prevRestarts: function () {
+    // Round 7: Volumio's Previous restart latch (statemachine.js: previousTrackonPrev, armed by
+    // startTimerForPreviousTrack() inside previous() only when it restarts the track). Read
+    // before and after the call: off -> on = Volumio restarted the track.
+    prevLatch: function () {
       var sm = r().stateMachine;
-      return !!sm && sm.currentStatus === 'play' && !sm.isVolatile && !sm.previousTrackonPrev;
+      return !!(sm && sm.previousTrackonPrev);
     },
     seek: function (sec) { return r().volumioSeek(sec); },
     volume: function (v) { return r().volumiosetvolume(v); },

@@ -38,8 +38,23 @@ let apiBaseFile;
 let Controller_;
 // T70-T round 5: the Volumio calls a tap may make, logged.
 const volumioCalls = [];
+// Round 7: a model of stock statemachine.js previous() (lines ~1316-1333 on .26): while playing it
+// restarts the track (seek 0, arms previousTrackonPrev for 3 s) only if the active service
+// implements seek and no Previous came in the last 3 s; otherwise it goes back a track.
+const vm = { uri: "track-1", service: { seek() {} } };
 const fakeVolumio = {
-  volumioGetState: () => ({ status: "play", uri: "track-1", position: 0, seek: 1000, duration: 300 }),
+  stateMachine: { currentStatus: "play", isVolatile: false, previousTrackonPrev: false },
+  volumioGetState: () => ({ status: "play", uri: vm.uri, position: 0, seek: 1000, duration: 300 }),
+  volumioPrevious() {
+    volumioCalls.push("prev");
+    const sm = fakeVolumio.stateMachine;
+    if (sm.currentStatus === "play" && !sm.previousTrackonPrev && typeof vm.service.seek === "function") {
+      sm.previousTrackonPrev = true;
+      setTimeout(() => { sm.previousTrackonPrev = false; }, 3000).unref();
+    } else {
+      setTimeout(() => { vm.uri = `track-${Number(vm.uri.split("-")[1]) - 1}`; }, 400).unref();
+    }
+  },
   volumioPause: () => volumioCalls.push("pause"),
   volumioPlay: () => volumioCalls.push("play"),
   volumioSeek: (s) => volumioCalls.push(`seek(${s})`),
@@ -511,4 +526,31 @@ test("tap (r6): a body over 4 KiB -> 413, nothing runs", async () => {
   const r = await tap("localhost", body);
   assert.equal(r.status, 413, r.body.slice(0, 80));
   assert.deepEqual(volumioCalls, []);
+});
+
+test("tap (r7): Previous on a service without seek -> waits for the track change, not an instant restart ok", async () => {
+  vm.uri = "track-5";
+  vm.service = {}; // no seek()
+  const r = await tap("localhost", { id: tapId(), cmd: "prev" });
+  const b = JSON.parse(r.body);
+  assert.equal(b.outcome, "ok");
+  assert.equal(b.state.uri, "track-4", "answered only once Volumio went back a track");
+  assert.equal(fakeVolumio.stateMachine.previousTrackonPrev, false);
+  volumioCalls.length = 0;
+  vm.uri = "track-1";
+});
+
+test("tap (r7): Previous with seek: Volumio arms its latch -> instant restart ok; a second Previous within 3 s goes back", async () => {
+  vm.uri = "track-5";
+  vm.service = { seek() {} };
+  const t0 = Date.now();
+  const r1 = JSON.parse((await tap("localhost", { id: tapId(), cmd: "prev" })).body);
+  assert.equal(r1.outcome, "ok");
+  assert.equal(r1.state.uri, "track-5");
+  assert.ok(Date.now() - t0 < 300, `restart answered after ${Date.now() - t0} ms`);
+  const r2 = JSON.parse((await tap("localhost", { id: tapId(), cmd: "prev" })).body);
+  assert.equal(r2.outcome, "ok");
+  assert.equal(r2.state.uri, "track-4");
+  volumioCalls.length = 0;
+  vm.uri = "track-1";
 });
