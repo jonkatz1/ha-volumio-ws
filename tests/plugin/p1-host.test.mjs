@@ -61,6 +61,11 @@ const fakeVolumio = {
   volumioSeek: (s) => volumioCalls.push(`seek(${s})`),
   volumiosetvolume: (v) => volumioCalls.push(`volume(${v})`),
 };
+// Round 9: the tap queue stays closed until a command's transition resolved; timing checks start
+// from an idle queue.
+async function tapsIdle() {
+  for (let i = 0; i < 100 && (controller.taps.running || controller.taps.queue.length); i++) await new Promise((r) => setTimeout(r, 50));
+}
 let tapSeq = 0;
 const tapId = () => `p1tap${String(++tapSeq).padStart(17, "0")}`;
 const tap = (host, body, contentType = "application/json") =>
@@ -544,6 +549,7 @@ test("tap (r7): Previous on a service without seek -> waits for the track change
 test("tap (r7): Previous with seek: Volumio arms its latch -> instant restart ok; a second Previous within 3 s goes back", async () => {
   vm.uri = "track-5";
   vm.service = { seek() {} };
+  await tapsIdle();
   const t0 = Date.now();
   const r1 = JSON.parse((await tap("localhost", { id: tapId(), cmd: "prev" })).body);
   assert.equal(r1.outcome, "ok");
@@ -573,5 +579,26 @@ test("tap (r8): the latch is read inside the synchronous previous() call: anothe
     fakeVolumio.stateMachine.previousTrackonPrev = false;
     volumioCalls.length = 0;
     vm.uri = "track-1";
+  }
+});
+
+test("tap (r9): Previous at queue position 0 while stopped: index.js reads Volumio's branch (stateMachine fields) -> unchanged at once", async () => {
+  const sm = fakeVolumio.stateMachine;
+  const saved = { ...sm };
+  const savedPrev = fakeVolumio.volumioPrevious;
+  Object.assign(sm, { currentStatus: "stop", currentPosition: 0, playQueue: { arrayQueue: [{}, {}, {}] }, currentRandom: false, currentRepeat: false, currentConsume: false, isVolatile: false, isUpnp: false, isConsume: false });
+  fakeVolumio.volumioPrevious = () => { volumioCalls.push("prev"); }; // stock: stopped at 0 -> nothing
+  try {
+    await tapsIdle();
+    const t0 = Date.now();
+    const b = JSON.parse((await tap("localhost", { id: tapId(), cmd: "prev" })).body);
+    assert.equal(b.outcome, "unchanged");
+    assert.ok(Date.now() - t0 < 300, `answered after ${Date.now() - t0} ms`);
+    assert.deepEqual(volumioCalls, ["prev"]);
+  } finally {
+    for (const k of Object.keys(sm)) delete sm[k];
+    Object.assign(sm, saved);
+    fakeVolumio.volumioPrevious = savedPrev;
+    volumioCalls.length = 0;
   }
 });

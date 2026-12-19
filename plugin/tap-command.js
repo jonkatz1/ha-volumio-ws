@@ -23,10 +23,11 @@
  * Commands run one at a time in effect order (round 8): the caller hears back within one 4 s
  * deadline (a Volumio call not settled by then -> timeout), but the next command starts only once
  * this one resolved: its Volumio call settled and, for next / prev (whose call returns before the
- * track moves), the transition resolved (another track, or back in a steady status on the same
- * track). A hard 30 s cap releases the queue (logged; the next answer carries reason
- * "after_uncertain"). Each queued tap not started 7 s after admission answers "expired" and never
- * runs. A Previous that Volumio turned into a restart of the track (observed inside the call) is
+ * track moves), the transition resolved (round 9: valid state reads only; a settled status held
+ * 1 s from the first reaction; known no-op branches at once; no reaction in 5 s -> released). A
+ * hard 30 s cap releases the queue (logged; the next answer carries reason "after_uncertain").
+ * Each queued tap not started 7 s after admission answers "expired" and never runs (timer, and
+ * rechecked when the queue reaches it). A Previous that Volumio turned into a restart of the track (observed inside the call) is
  * ok at once. A seek runs only if the track playing right then is `at`.
  * Answer { id, outcome, reason?, state }: outcome ok | unchanged | timeout | stale | refused |
  * expired; state = Volumio's state after the command.
@@ -125,7 +126,8 @@ function TapHandler(opts) {
   this.maxPending = opts.maxPending || 16;      // queued + running
   this.expireMs = opts.expireMs || 7000;        // a queued tap not started by then -> expired (inside the client's 8 s)
   this.settleCapMs = opts.settleCapMs || 30000; // the queue waits this long at most for a command to resolve
-  this.steadyMs = opts.steadyMs || 1000;        // a transition back on the same track: status steady this long
+  this.steadyMs = opts.steadyMs || 1000;        // a transition resolves after a settled status held this long
+  this.quietMs = opts.quietMs || 5000;          // round 9: no reaction at all this long after the call -> released
   this.pending = new Map();  // id -> promise (queued or running); never evicted
   this.seen = new Map();     // id -> { written, used, promise } finished; insertion order = last use
   this.writes = [];          // write times of remembered answers still inside protectMs, oldest first
@@ -163,7 +165,8 @@ TapHandler.prototype.handle = function (body) {
     this._remember(tap.id, refused);
     return refused;
   }
-  var entry = { tap: tap, started: false, done: false, resolve: null, timer: null };
+  // Round 9: the absolute start deadline, also checked when the queue reaches the tap.
+  var entry = { tap: tap, started: false, done: false, resolve: null, timer: null, deadline: this.now() + this.expireMs };
   var promise = new Promise(function (resolve) { entry.resolve = resolve; });
   // Round 8: each queued tap expires on its own timer, whatever the head of the queue is doing.
   entry.timer = this.setTimer(function () {
@@ -196,7 +199,17 @@ TapHandler.prototype._answer = function (entry, outcome, reason) {
  */
 TapHandler.prototype._pump = function () {
   if (this.running) return;
-  var entry = this.queue.shift();
+  var entry;
+  while ((entry = this.queue.shift())) {
+    if (entry.done) continue;
+    // Round 9: past its start deadline (its timer may be late, e.g. a stalled event loop): never starts.
+    if (this.now() >= entry.deadline) {
+      this.clearTimer(entry.timer);
+      this._answer(entry, 'expired');
+      continue;
+    }
+    break;
+  }
   if (!entry) return;
   var self = this;
   this.running = true;
@@ -346,22 +359,57 @@ TapHandler.prototype._seek = function (tap, deadline) {
 };
 
 /**
+ * Round 9: a state snapshot good enough to judge a transition, or null ("unknown": the read threw
+ * or gave nothing usable; retried, never taken as a change).
+ */
+TapHandler.prototype._read = function () {
+  var s = this._state();
+  return s && typeof s === 'object' && typeof s.status === 'string' ? s : null;
+};
+
+/**
+ * Round 9: Volumio's no-op branches (statemachine.js on .26, read-only): previous() while stopped
+ * or playing (not the restart) at queue position 0 without random does nothing; next() in UPnP
+ * mode only logs. Volatile / consume-service players are left to the transition watch.
+ */
+function knownNoop(isPrev, info) {
+  if (!info || info.volatile || info.consumeService) return false;
+  if (isPrev) return (info.status === 'stop' || info.status === 'play') && !info.random && Number.isInteger(info.position) && info.position <= 0;
+  return info.upnp === true;
+}
+
+/**
+ * Round 9: next() on the last track without repeat / random / consume: stop(), then play() of an
+ * index past the queue rejects and resets the position to 0: the player ends stopped.
+ */
+function knownStops(info) {
+  return !!info && !info.volatile && !info.consumeService && !info.upnp && !info.repeat && !info.random && !info.consume &&
+    Number.isInteger(info.position) && info.position === info.queueLength - 1;
+}
+
+/**
  * Next / prev. Volumio's call returns before its stop -> play chain moves the track.
- * The caller's answer, within one deadline: another track -> ok; a Previous that Volumio turned
- * into a restart of the track -> ok at once (round 8: the router's prevObserved() reads Volumio's
- * 3 s restart latch, stateMachine.previousTrackonPrev, before and after the synchronous previous()
- * call; off -> on = restarted); the same track after the player visibly reacted (status changed
- * and came back, or the position jumped back) and held still for two polls -> unchanged. At the
- * deadline: a call still unsettled -> timeout; else unchanged if the player is back in its
- * starting status, timeout if it is still moving.
- * Round 8, the queue: the command resolves only when the transition did (_watch), so the next
- * command never takes effect before it.
+ * The caller's answer, within one deadline: a Previous that Volumio turned into a restart of the
+ * track -> ok at once (the router's prevObserved() reads Volumio's 3 s restart latch,
+ * stateMachine.previousTrackonPrev, before and after the synchronous previous() call); a known
+ * no-op branch -> unchanged at once; otherwise from the transition watch: another track in a
+ * settled status -> ok; settled back on the same track -> unchanged; the last track's Next that
+ * stops the player -> ok; not resolved by the deadline -> timeout (round 9: never unchanged
+ * unless the device knows nothing happened).
+ * The queue: the command resolves only when the transition did (_watch); a restart or a no-op
+ * resolves when the call settles.
  */
 TapHandler.prototype._trackChange = function (isPrev, deadline) {
   var self = this;
   var r = this.router;
-  var pre = this._state() || {};
-  var preId = identity(pre);
+  var pre = this._read();
+  var preId = pre ? identity(pre) : null;
+  var info = null;
+  try {
+    info = typeof r.branchInfo === 'function' ? r.branchInfo() : null;
+  } catch (e) {
+    info = null;
+  }
   var restarted = false;
   var fn = !isPrev ? function () { return r.next(); } : function () {
     if (typeof r.prevObserved !== 'function') return r.prev();
@@ -369,52 +417,82 @@ TapHandler.prototype._trackChange = function (isPrev, deadline) {
     restarted = o.restarted === true;
     return o.result;
   };
-  var after = function () { return restarted ? null : self._watch(pre, preId); };
-  var reacted = false;
-  var still = 0;
-  var lastKey = null;
+  var noop = function () { return !restarted && knownNoop(isPrev, info); };
+  var stops = !isPrev && knownStops(info);
+  var ctx = { result: null, listener: null };
+  var report = function (v) {
+    if (ctx.result === null) ctx.result = v;
+    if (ctx.listener) ctx.listener(ctx.result);
+  };
+  var after = function () { return restarted || noop() ? null : self._watch(pre, preId, stops, report); };
   return this._call(fn, deadline, after).then(function (called) {
     if (called !== 'ok') return called; // refused, or not settled by the deadline: timeout
     if (restarted) return 'ok';
-    function poll() {
-      var s = self._state() || {};
-      if (identity(s) !== preId) return 'ok';
-      if (s.status !== pre.status) reacted = true;
-      if (typeof s.seek === 'number' && typeof pre.seek === 'number' && s.seek + 1000 < pre.seek) reacted = true;
-      var key = String(s.status) + '|' + String(Math.floor((Number(s.seek) || 0) / 1000));
-      still = key === lastKey ? still + 1 : 0;
-      lastKey = key;
-      if (reacted && s.status === pre.status && still >= 2) return 'unchanged';
-      if (self.now() >= deadline) return s.status === pre.status ? 'unchanged' : 'timeout';
-      return self.sleep(Math.min(self.pollMs, Math.max(0, deadline - self.now()))).then(poll);
-    }
-    return poll();
+    if (noop()) return 'unchanged';
+    if (ctx.result !== null) return ctx.result;
+    return new Promise(function (resolve) {
+      var timer = self.setTimer(function () {
+        ctx.listener = null;
+        resolve('timeout');
+      }, Math.max(0, deadline - self.now()));
+      ctx.listener = function (v) {
+        ctx.listener = null;
+        self.clearTimer(timer);
+        resolve(v);
+      };
+    });
   });
 };
 
 /**
- * Round 8: resolves when a next / prev transition resolved: the track identity changed, or the
- * player reacted (status changed, or the position jumped back) and is again in a steady status on
- * the same track for steadyMs, not "stop" (a stop -> play may be in flight). Gives up at
- * settleCapMs with 'uncertain' (the drain then releases the queue as at its cap).
+ * Round 9: resolves when a next / prev transition resolved, from valid snapshots only:
+ * - the player reacted (another track, another status, or the position jumped back) and has
+ *   since held a settled status (play / pause, or stop if it was stopped before) for steadyMs,
+ *   measured from the first reaction: 'changed' (another track) or 'same';
+ * - the last track's Next (stops): the player is stopped: 'stopped';
+ * - no reaction in valid reads quietMs after the call: 'none' (nothing is in flight);
+ * - settleCapMs: 'uncertain' (the drain releases the queue as at its cap).
+ * A stop mid-chain (Volumio moves the queue index before play() finishes) never resolves it.
+ * report(answer) gets 'ok' as soon as another track shows in a settled status, then the final one.
  */
-TapHandler.prototype._watch = function (pre, preId) {
+TapHandler.prototype._watch = function (pre, preId, stops, report) {
   var self = this;
   var start = this.now();
-  var reacted = false;
-  var status = pre.status;
+  var reactedAt = null;
+  var status = null;
   var since = start;
+  var validSince = null;
+  var settledStatus = function (st) { return st === 'play' || st === 'pause' || (!!pre && pre.status === 'stop' && st === 'stop'); };
   function poll() {
-    var s = self._state() || {};
-    if (identity(s) !== preId) return null;
-    if (s.status !== pre.status) reacted = true;
-    if (typeof s.seek === 'number' && typeof pre.seek === 'number' && s.seek + 1000 < pre.seek) reacted = true;
-    if (s.status !== status) {
-      status = s.status;
-      since = self.now();
+    var now = self.now();
+    var s = self._read();
+    if (!s) {
+      validSince = null;
+    } else {
+      if (validSince === null) validSince = now;
+      var changed = preId !== null && identity(s) !== preId;
+      if (reactedAt === null && (!pre || changed || s.status !== pre.status ||
+          (typeof s.seek === 'number' && typeof pre.seek === 'number' && s.seek + 1000 < pre.seek))) reactedAt = now;
+      if (s.status !== status) {
+        status = s.status;
+        since = now;
+      }
+      if (stops && s.status === 'stop') {
+        report('ok');
+        return 'stopped';
+      }
+      if (changed && settledStatus(s.status)) report('ok');
+      if (reactedAt !== null && settledStatus(status) && now - Math.max(since, reactedAt) >= self.steadyMs) {
+        if (!pre) return 'unknown';
+        report(changed ? 'ok' : 'unchanged');
+        return changed ? 'changed' : 'same';
+      }
+      if (reactedAt === null && now - start >= self.quietMs && now - validSince >= self.pollMs) {
+        report('unchanged');
+        return 'none';
+      }
     }
-    if (reacted && status !== 'stop' && self.now() - since >= self.steadyMs) return null;
-    if (self.now() - start >= self.settleCapMs) return 'uncertain';
+    if (now - start >= self.settleCapMs) return 'uncertain';
     return self.sleep(self.pollMs).then(poll);
   }
   return poll();

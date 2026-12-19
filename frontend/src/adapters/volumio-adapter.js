@@ -834,8 +834,10 @@ export class VolumioAdapter {
           continue;
         }
         const sentSeq = this._pushSeq;
-        const { outcome, state } = await this._sendTap(tap.body);
-        this._wt(`tap ${cmd}: ${outcome}`);
+        const { outcome, state, reason } = await this._sendTap(tap.body);
+        // Round 9: the device's queue was released by its 30 s cap before this tap ran
+        // (after_uncertain): kept in the debug trace.
+        this._wt(`tap ${cmd}: ${outcome}${reason ? ` (${reason})` : ""}`);
         // The device's own state after the command: shown at once (round 5), unless a pushState
         // came in since the tap was sent (round 6: never over newer socket state).
         if (state && this._pushSeq === sentSeq) this._onDeviceState(state);
@@ -890,7 +892,10 @@ export class VolumioAdapter {
       if (left <= 0) break;
       if (n > 0) this._wt(`tap ${body.cmd}: retry ${n} (same id)`);
       const r = await this._tapTry(body, Math.min(TAP_TRY_MS, left));
-      if (r.outcome !== "retry" && r.outcome !== "retry_not_delivered") return r;
+      if (r.outcome !== "retry" && r.outcome !== "retry_not_delivered" && r.outcome !== "retry_busy") return r;
+      // Round 9: "busy" (the device's answer store is full of answers still inside their retry
+      // window) ran nothing and is not remembered: retried with the same id like not_delivered,
+      // but a budget that ends on it reports unknown (an earlier try may have reached the device).
       last = r.outcome === "retry_not_delivered" && last !== "unknown_sent" ? "not_delivered" : "unknown_sent";
       if (n + 1 < TAP_TRIES && TAP_BUDGET_MS - (Date.now() - start) > TAP_RETRY_GAP_MS) {
         await new Promise((res) => setTimeout(res, TAP_RETRY_GAP_MS));
@@ -900,7 +905,8 @@ export class VolumioAdapter {
   }
 
   /**
-   * One request. Resolves { outcome, state } or { outcome: "retry" | "retry_not_delivered" }.
+   * One request. Resolves { outcome, state, reason? } or { outcome: "retry" | "retry_not_delivered" |
+   * "retry_busy" }.
    * Round 6: the try's deadline covers the LAN port discovery too (same signal).
    */
   async _tapTry(body, ms) {
@@ -918,8 +924,10 @@ export class VolumioAdapter {
         // not JSON
       }
       if (resp.status === 200 && answer && answer.id === body.id && DEVICE_OUTCOMES.has(answer.outcome)) {
+        if (answer.outcome === "refused" && answer.reason === "busy") return { outcome: "retry_busy" };
         const st = answer.state;
-        return { outcome: answer.outcome, state: st && typeof st === "object" && !Array.isArray(st) ? st : null };
+        const reason = typeof answer.reason === "string" ? answer.reason : undefined;
+        return { outcome: answer.outcome, state: st && typeof st === "object" && !Array.isArray(st) ? st : null, reason };
       }
       return { outcome: this._tapStatusOutcome(resp.status, answer) };
     } catch {

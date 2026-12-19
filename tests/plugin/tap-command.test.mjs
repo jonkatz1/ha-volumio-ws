@@ -135,17 +135,17 @@ test("next waits for the track change (Volumio answers first, moves 1.5 s later)
   assert.ok(v.now() - t0 >= 1500, `answered after ${v.now() - t0} ms`);
 });
 
-test("next that changes nothing -> unchanged after 4 s; prev that restarts the track -> unchanged at once", async () => {
+test("next that visibly changes nothing (no known no-op branch) -> timeout after 4 s (round 9); prev that restarts the track (seen) -> unchanged once settled", async () => {
   const v = volumio({ mode: "noop" });
   const t0 = v.now();
   const r = await v.handler.handle({ id: tapId(), cmd: "next" });
-  assert.equal(r.body.outcome, "unchanged");
+  assert.equal(r.body.outcome, "timeout", "round 9: unchanged only when the device knows nothing happened");
   assert.equal(v.now() - t0, 4000);
   const w = volumio({ mode: "restart" });
   const t1 = w.now();
   const p = await w.handler.handle({ id: tapId(), cmd: "prev" });
   assert.equal(p.body.outcome, "unchanged");
-  assert.ok(w.now() - t1 < 1000, `took ${w.now() - t1} ms`);
+  assert.ok(w.now() - t1 < 2000, `took ${w.now() - t1} ms`);
 });
 
 test("next whose player never settles (stuck in stop) -> timeout after 4 s", async () => {
@@ -414,26 +414,26 @@ function lateTrackChange(v, ms) {
   };
 }
 
-test("r8: Next returns at once and the track changes at 6 s: a Play queued at 1 s takes effect after the change", async () => {
+test("r8: Next returns at once and the track changes at 4.5 s (round 9: inside the 5 s no-reaction window): a Play queued at 1 s takes effect after the change", async () => {
   const v = volumio();
   const effects = [];
-  lateTrackChange(v, 6000);
+  lateTrackChange(v, 4500);
   const next = v.router.next;
-  v.router.next = () => { next(); v.later(6000, () => effects.push(["track", v.now()])); };
+  v.router.next = () => { next(); v.later(4500, () => effects.push(["track", v.now()])); };
   v.router.play = () => { effects.push(["play", v.now()]); };
   const p1 = v.handler.handle({ id: tapId(), cmd: "next" });
   await v.sleep(1000);
   const p2 = v.handler.handle({ id: tapId(), cmd: "play" });
   const r1 = await v.drive(p1);
-  assert.equal(r1.body.outcome, "unchanged", "the caller hears back at the 4 s deadline (no visible change yet)");
+  assert.equal(r1.body.outcome, "timeout", "the caller hears back at the 4 s deadline; unresolved -> timeout (round 9)");
   const r2 = await v.drive(p2);
   assert.equal(r2.body.outcome, "ok");
   assert.deepEqual(effects.map((e) => e[0]), ["track", "play"], JSON.stringify(effects));
 });
 
-test("r8: a Next that never moves the track holds the queue until the 30 s cap; queued taps expire at 7 s; the next answer is after_uncertain", async () => {
+test("r8/r9: a Next whose reaction never settles (stuck in stop) holds the queue until the 30 s cap; queued taps expire at 7 s; the next answer is after_uncertain", async () => {
   const v = volumio();
-  v.router.next = () => { v.calls.push("next"); };
+  v.router.next = () => { v.calls.push("next"); v.later(200, () => { v.state = { ...v.state, status: "stop" }; }); };
   const t0 = v.now();
   const p1 = v.handler.handle({ id: tapId(), cmd: "next" });
   await v.sleep(500);
@@ -442,9 +442,10 @@ test("r8: a Next that never moves the track holds the queue until the 30 s cap; 
   assert.equal(r2.body.outcome, "expired");
   // (the fake's clock also moves with the background transition watch's polls: within one poll round)
   assert.ok(v.now() - t0 >= 7500 && v.now() - t0 < 8500, `expired at ${v.now() - t0} ms: 7 s after admission, whatever the head does`);
-  assert.equal((await p1).body.outcome, "unchanged");
+  assert.equal((await p1).body.outcome, "timeout");
   while (!v.logs.length && v.now() - t0 < 40000) await v.sleep(100);
   assert.ok(v.now() - t0 >= 30000);
+  v.state = { ...v.state, status: "play" };
   const r3 = await v.drive(v.handler.handle({ id: tapId(), cmd: "pause" }));
   assert.equal(r3.body.outcome, "ok");
   assert.equal(r3.body.reason, "after_uncertain");
@@ -509,4 +510,97 @@ test("r8: 600 overload refusals in 2 s can't evict an earlier refusal or an exec
   const busyId = tapId();
   assert.equal((await v.handler.handle({ id: busyId, cmd: "play" })).body.reason, "busy");
   assert.equal(v.handler.seen.has(busyId), false, "busy is not remembered");
+});
+
+// ---- round 9 ----
+function effectsOf(v) {
+  const effects = [];
+  v.router.play = () => { v.calls.push("play"); effects.push(["play", v.now()]); };
+  return effects;
+}
+
+test("r9: the state read throws mid-transition: the queue is held; the read recovers on the new track -> released, then the queued Play", async () => {
+  const v = volumio();
+  const effects = effectsOf(v);
+  let broken = false;
+  const getState = v.router.getState;
+  v.router.getState = () => { if (broken) throw new Error("state machine busy"); return getState(); };
+  v.router.next = () => {
+    v.calls.push("next");
+    v.later(300, () => { v.state = { ...v.state, status: "stop" }; broken = true; });
+    v.later(2000, () => { v.state = { ...v.state, status: "play", uri: "track-9", position: 8, seek: 0 }; });
+    v.later(3000, () => { broken = false; });
+  };
+  const p1 = v.handler.handle({ id: tapId(), cmd: "next" });
+  await v.sleep(100);
+  const p2 = v.handler.handle({ id: tapId(), cmd: "play" });
+  await v.drive(p1);
+  const r2 = await v.drive(p2);
+  assert.equal(r2.body.outcome, "ok");
+  assert.ok(effects[0][1] >= 3000, `play took effect at ${effects[0][1]} ms (reads were unknown until 3000)`);
+});
+
+test("r9: Volumio moves the queue index while stopped mid-chain; play starts 1.5 s later: a queued Play waits for it", async () => {
+  const v = volumio();
+  const effects = effectsOf(v);
+  v.router.next = () => {
+    v.calls.push("next");
+    v.later(200, () => { v.state = { ...v.state, status: "stop", uri: "track-9", position: 8, seek: 0 }; });
+    v.later(1700, () => { v.state = { ...v.state, status: "play" }; effects.push(["track plays", v.now()]); });
+  };
+  const p1 = v.handler.handle({ id: tapId(), cmd: "next" });
+  await v.sleep(100);
+  const p2 = v.handler.handle({ id: tapId(), cmd: "play" });
+  const r1 = await v.drive(p1);
+  assert.equal(r1.body.outcome, "ok");
+  await v.drive(p2);
+  assert.deepEqual(effects.map((e) => e[0]), ["track plays", "play"], JSON.stringify(effects));
+  assert.ok(effects[1][1] >= 2700, `released ${effects[1][1]} ms: 1 s after play started`);
+});
+
+test("r9: Previous at queue position 0 while stopped (a Volumio no-op) -> unchanged at once; the next tap runs at once", async () => {
+  const v = volumio();
+  const effects = effectsOf(v);
+  v.state = { ...v.state, status: "stop", position: 0, uri: "track-1" };
+  v.router.branchInfo = () => ({ status: "stop", position: 0, queueLength: 5, random: false, repeat: false, consume: false, volatile: false, upnp: false, consumeService: false });
+  v.router.prev = () => { v.calls.push("prev"); };
+  const t0 = v.now();
+  const p1 = v.handler.handle({ id: tapId(), cmd: "prev" });
+  const p2 = v.handler.handle({ id: tapId(), cmd: "play" });
+  const r1 = await v.drive(p1);
+  assert.equal(r1.body.outcome, "unchanged");
+  await v.drive(p2);
+  assert.ok(v.now() - t0 < 300 && effects[0][1] - t0 < 300, `play at ${effects[0][1] - t0} ms`);
+});
+
+test("r9: Next on a service that ignores it (no reaction) -> the queue is released at ~5 s, not 30 s", async () => {
+  const v = volumio();
+  const effects = effectsOf(v);
+  v.router.next = () => { v.calls.push("next"); };
+  const t0 = v.now();
+  v.handler.handle({ id: tapId(), cmd: "next" });
+  await v.sleep(500);
+  const r2 = await v.drive(v.handler.handle({ id: tapId(), cmd: "play" }));
+  assert.equal(r2.body.outcome, "ok");
+  assert.equal(r2.body.reason, undefined);
+  assert.ok(effects[0][1] - t0 >= 5000 && effects[0][1] - t0 < 6500, `play at ${effects[0][1] - t0} ms`);
+  assert.equal(v.logs.length, 0);
+});
+
+test("r9: a stalled event loop (expiry timer late): the head settles after the tap's start deadline -> the tap never starts (expired)", async () => {
+  const v = volumio();
+  const effects = effectsOf(v);
+  // A handler whose 7 s expiry timers never fire (as if the loop was stalled past them).
+  const h = new TapHandler({
+    router: v.router, now: v.now, sleep: (ms) => v.sleep(ms),
+    setTimer: (fn, ms) => (ms === 7000 ? {} : v.later(ms, fn)), clearTimer: (x) => v.cancel(x), log: () => {}
+  });
+  v.router.pause = () => new Promise((ok) => v.later(8000, ok));
+  const p1 = h.handle({ id: tapId(), cmd: "pause" });
+  await v.sleep(100);
+  const p2 = h.handle({ id: tapId(), cmd: "play" });
+  assert.equal((await v.drive(p1)).body.outcome, "timeout");
+  const r2 = await v.drive(p2);
+  assert.equal(r2.body.outcome, "expired");
+  assert.deepEqual(effects, []);
 });

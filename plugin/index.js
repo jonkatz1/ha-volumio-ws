@@ -167,6 +167,23 @@ ControllerLitGUI.prototype._tapRouter = function () {
       var after = !!(sm && sm.previousTrackonPrev);
       return { restarted: !!sm && !before && after, result: result };
     },
+    // Round 9: what Volumio's next() / previous() will do (statemachine.js on .26, read-only):
+    // read synchronously just before the call. null when the state machine isn't readable.
+    branchInfo: function () {
+      var sm = r().stateMachine;
+      if (!sm || !sm.playQueue || !Array.isArray(sm.playQueue.arrayQueue)) return null;
+      return {
+        status: sm.currentStatus,
+        position: sm.currentPosition,
+        queueLength: sm.playQueue.arrayQueue.length,
+        random: sm.currentRandom === true,
+        repeat: !!sm.currentRepeat,
+        consume: !!sm.currentConsume,
+        volatile: !!sm.isVolatile,
+        upnp: !!sm.isUpnp,
+        consumeService: !!(sm.isConsume && sm.consumeState && sm.consumeState.service !== undefined && sm.consumeState.service !== 'webradio')
+      };
+    },
     seek: function (sec) { return r().volumioSeek(sec); },
     volume: function (v) { return r().volumiosetvolume(v); },
     random: function (b) { return r().volumioRandom(b); },
