@@ -393,14 +393,18 @@ function knownStops(info) {
  * 'starts' next() from play, next() from stop with a following track, previous() from play
  *          (the restart excluded: decided after the call): the player ends playing;
  * null     anything else (pause, volatile / consume-service / UPnP players): the round-9 rule.
- * expectNew: the branch moves to another queue entry (not repeat-single, not random).
+ * expectNew: the branch moves to another queue entry (not repeat-single, not random, not a
+ * one-entry queue with repeat or consume).
+ * Round 11: 'stops' from position 0 (a one-entry queue) can't show the end-of-queue reset: the
+ * position is 0 before and after (sinceZero).
  */
 function classify(isPrev, info) {
   if (!info || info.volatile || info.consumeService || info.upnp || !Number.isInteger(info.position)) return { kind: null, expectNew: false };
-  if (!isPrev && knownStops(info)) return { kind: 'stops', expectNew: false };
+  if (!isPrev && knownStops(info)) return { kind: 'stops', expectNew: false, sinceZero: info.position === 0 };
   var expectNew = !info.random && !info.repeatSingle;
   if (!isPrev && (info.status === 'play' || (info.status === 'stop' && (info.position < info.queueLength - 1 || info.repeat || info.random || info.consume)))) {
-    return { kind: 'starts', expectNew: expectNew && !(info.repeat && info.queueLength === 1) };
+    // A one-entry queue with repeat or consume wraps back to the same entry (round 11: consume too).
+    return { kind: 'starts', expectNew: expectNew && !((info.repeat || info.consume) && info.queueLength === 1) };
   }
   if (isPrev && info.status === 'play' && (info.position > 0 || info.random)) return { kind: 'starts', expectNew: expectNew };
   return { kind: null, expectNew: false };
@@ -422,13 +426,20 @@ TapHandler.prototype._trackChange = function (isPrev, deadline) {
   var self = this;
   var r = this.router;
   var pre = this._read();
-  var preId = pre ? identity(pre) : null;
   var info = null;
   try {
     info = typeof r.branchInfo === 'function' ? r.branchInfo() : null;
   } catch (e) {
     info = null;
   }
+  // Round 11: the pre-tap state read failed: the state machine's own pre-call status, queue position
+  // and (when readable) uri are the baseline (without a uri, the position alone is compared).
+  var byPosition = false;
+  if (!pre && info && typeof info.status === 'string' && Number.isInteger(info.position)) {
+    pre = { status: info.status, position: info.position, uri: info.uri };
+    byPosition = typeof info.uri !== 'string';
+  }
+  var preId = pre ? identity(pre) : null;
   var restarted = false;
   var fn = !isPrev ? function () { return r.next(); } : function () {
     if (typeof r.prevObserved !== 'function') return r.prev();
@@ -438,6 +449,7 @@ TapHandler.prototype._trackChange = function (isPrev, deadline) {
   };
   var noop = function () { return !restarted && knownNoop(isPrev, info); };
   var branch = classify(isPrev, info);
+  branch.byPosition = byPosition;
   var ctx = { result: null, listener: null };
   var report = function (v) {
     if (ctx.result === null) ctx.result = v;
@@ -474,7 +486,8 @@ TapHandler.prototype._trackChange = function (isPrev, deadline) {
  *   'stopped' (the caller already got ok when the stop showed);
  * - otherwise (round 9): the player reacted and holds a settled status (play / pause, or stop if
  *   it was stopped before): 'changed' / 'same'.
- * Also: no reaction in valid reads quietMs after the call: 'none' (nothing is in flight);
+ * Also: no reaction in quietMs of continuous valid reads (round 11: an unknown read restarts
+ * that window too): 'none' (nothing is in flight);
  * settleCapMs: 'uncertain' (the drain releases the queue as at its cap).
  * report(answer) gets 'ok' as soon as the expected end state first shows, then the final one.
  */
@@ -485,7 +498,7 @@ TapHandler.prototype._watch = function (pre, preId, branch, report) {
   var reactedAt = null;
   var holdKey = null;   // the end state being held (status + track)
   var holdSince = null; // since when, continuously observed
-  var validSince = null;
+  var validSince = null; // round 11: the no-reaction window counts continuous valid reads only
   var settledStatus = function (st) { return st === 'play' || st === 'pause' || (!!pre && pre.status === 'stop' && st === 'stop'); };
   function poll() {
     var now = self.now();
@@ -497,13 +510,16 @@ TapHandler.prototype._watch = function (pre, preId, branch, report) {
     } else {
       if (validSince === null) validSince = now;
       var id = identity(s);
-      var changed = preId !== null && id !== preId;
+      var changed = preId !== null && (branch.byPosition ? s.position !== pre.position : id !== preId);
       if (reactedAt === null && (!pre || changed || s.status !== pre.status ||
           (typeof s.seek === 'number' && typeof pre.seek === 'number' && s.seek + 1000 < pre.seek))) reactedAt = now;
       var end;
       if (kind === 'stops') {
         if (s.status === 'stop') report('ok');
         end = s.status === 'stop' && s.position === 0;
+        // Round 11: from position 0 the reset is invisible and Volumio shows stop before its
+        // service stop completes (stop() sets currentStatus and pushes state first; no completion
+        // signal is exposed): hold the stop for quietMs instead of steadyMs.
       } else if (kind === 'starts') {
         end = reactedAt !== null && s.status === 'play' && (!branch.expectNew || changed);
         if (end && changed) report('ok');
@@ -516,13 +532,14 @@ TapHandler.prototype._watch = function (pre, preId, branch, report) {
         holdKey = key;
         holdSince = key === null ? null : now;
       }
-      if (holdSince !== null && now - holdSince >= self.steadyMs) {
+      var hold = kind === 'stops' && branch.sinceZero ? self.quietMs : self.steadyMs;
+      if (holdSince !== null && now - holdSince >= hold) {
         if (!pre) return 'unknown';
         if (kind === 'stops') return 'stopped';
         report(changed ? 'ok' : 'unchanged');
         return changed ? 'changed' : 'same';
       }
-      if (reactedAt === null && now - start >= self.quietMs && now - validSince >= self.pollMs) {
+      if (reactedAt === null && now - validSince >= self.quietMs) {
         report('unchanged');
         return 'none';
       }

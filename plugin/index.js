@@ -172,7 +172,14 @@ ControllerLitGUI.prototype._tapRouter = function () {
     branchInfo: function () {
       var sm = r().stateMachine;
       if (!sm || !sm.playQueue || !Array.isArray(sm.playQueue.arrayQueue)) return null;
+      var track = null;
+      try {
+        track = typeof sm.getTrack === 'function' ? sm.getTrack(sm.currentPosition) : null;
+      } catch (e) {
+        track = null;
+      }
       return {
+        uri: track && typeof track.uri === 'string' ? track.uri : undefined, // round 11: a baseline when getState() fails
         status: sm.currentStatus,
         position: sm.currentPosition,
         queueLength: sm.playQueue.arrayQueue.length,

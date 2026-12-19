@@ -674,3 +674,88 @@ test("r10: the stability window restarts after unknown reads: reads fail 1.2 s m
   assert.ok(effects[0][1] - t0 >= 2900, `play at ${effects[0][1] - t0} ms: 1 s after the reads recovered at 1.9 s`);
 });
 
+// ---- round 11 ----
+test("r11: one-entry queue with consume: Next wraps to the same track; a queued Pause runs after playback resumes", async () => {
+  const v = volumio();
+  const effects = [];
+  v.router.pause = () => { v.calls.push("pause"); effects.push(["pause", v.now(), v.state.status]); };
+  v.state = { ...v.state, status: "play", uri: "track-1", position: 0, seek: 20000 };
+  v.router.branchInfo = () => info({ status: "play", position: 0, queueLength: 1, consume: true });
+  v.router.next = () => {
+    v.calls.push("next");
+    v.later(200, () => { v.state = { ...v.state, status: "stop", seek: 0 }; });
+    v.later(1200, () => { v.state = { ...v.state, status: "play", seek: 0 }; effects.push(["plays again", v.now()]); });
+  };
+  const t0 = v.now();
+  v.handler.handle({ id: tapId(), cmd: "next" });
+  await v.sleep(300);
+  const r2 = await v.drive(v.handler.handle({ id: tapId(), cmd: "pause" }));
+  assert.equal(r2.body.outcome, "ok");
+  assert.deepEqual(effects.map((e) => e[0]), ["plays again", "pause"], JSON.stringify(effects));
+  assert.ok(effects[1][1] - t0 >= 2200 && effects[1][2] === "play", JSON.stringify(effects));
+});
+
+test("r11: the pre-tap state read fails: branchInfo's position / uri are the baseline; Next to a new track settles and the next tap runs", async () => {
+  const v = volumio();
+  const effects = effectsOf(v);
+  v.state = { ...v.state, status: "play", uri: "track-3", position: 2 };
+  let failFirst = true;
+  const getState = v.router.getState;
+  v.router.getState = () => { if (failFirst) { failFirst = false; throw new Error("busy"); } return getState(); };
+  v.router.branchInfo = () => info({ status: "play", position: 2, uri: "track-3" });
+  v.router.next = () => {
+    v.calls.push("next");
+    v.later(500, () => { v.state = { ...v.state, uri: "track-4", position: 3, seek: 0 }; });
+  };
+  const t0 = v.now();
+  const p1 = v.handler.handle({ id: tapId(), cmd: "next" });
+  const p2 = v.handler.handle({ id: tapId(), cmd: "play" });
+  const r1 = await v.drive(p1);
+  assert.equal(r1.body.outcome, "ok");
+  const r2 = await v.drive(p2);
+  assert.equal(r2.body.outcome, "ok");
+  assert.ok(effects[0][1] - t0 >= 1500 && effects[0][1] - t0 < 3000, `play at ${effects[0][1] - t0} ms`);
+  assert.equal(v.logs.length, 0);
+});
+
+test("r11: one-entry queue, last-track Next with a 1.5 s service stop: the queued Play waits for it (stop at 0 is no proof of the reset)", async () => {
+  const v = volumio();
+  const effects = effectsOf(v);
+  v.state = { ...v.state, status: "play", uri: "track-1", position: 0 };
+  v.router.branchInfo = () => info({ status: "play", position: 0, queueLength: 1 });
+  let stopped = null;
+  v.router.next = () => {
+    v.calls.push("next");
+    v.state = { ...v.state, status: "stop", seek: 0 }; // stop() publishes stop at once
+    v.later(1500, () => { stopped = v.now(); }); // the service stop completes; the position stays 0
+  };
+  const t0 = v.now();
+  const p1 = v.handler.handle({ id: tapId(), cmd: "next" });
+  await v.sleep(300);
+  const p2 = v.handler.handle({ id: tapId(), cmd: "play" });
+  const r1 = await v.drive(p1);
+  assert.equal(r1.body.outcome, "ok", "the early ok stays");
+  const r2 = await v.drive(p2);
+  assert.equal(r2.body.outcome, "ok");
+  assert.ok(stopped !== null && effects[0][1] > stopped, `play at ${effects[0][1] - t0} ms, service stopped at ${stopped - t0} ms`);
+});
+
+test("r11: a read outage, then two unchanged snapshots: no early no-reaction release (5 s of valid reads needed)", async () => {
+  const v = volumio();
+  const effects = effectsOf(v);
+  let broken = false;
+  const getState = v.router.getState;
+  v.router.getState = () => { if (broken) throw new Error("busy"); return getState(); };
+  v.router.next = () => {
+    v.calls.push("next");
+    v.later(200, () => { broken = true; });
+    v.later(4900, () => { broken = false; });
+  };
+  const t0 = v.now();
+  v.handler.handle({ id: tapId(), cmd: "next" });
+  await v.sleep(500);
+  const r2 = await v.drive(v.handler.handle({ id: tapId(), cmd: "play" }));
+  assert.ok(effects.length === 0 || effects[0][1] - t0 >= 9900, `play at ${effects[0] && effects[0][1] - t0} ms`);
+  assert.equal(r2.body.outcome, "expired");
+});
+

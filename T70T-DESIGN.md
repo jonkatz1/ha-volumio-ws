@@ -540,3 +540,10 @@ The round-4 re-reviews (codex code HOLD, codex security HOLD, GLM OK) agreed on 
    - Restart Previous and the known no-ops are unchanged; anything else (pause, volatile / consume-service / UPnP players) keeps the round-9 rule. The 5 s no-reaction release and the 30 s cap apply to all.
 2. **Stability window restarts after an unknown read.** The end state must be observed continuously for 1 s; a read that throws or has no status, or any departure from the end state, restarts the window, so time without observations never counts.
 - Tests: plugin unit +3 (Next from `stop` with a slow stream start; last-track Next with a late position reset; reads failing 1.2 s mid-window).
+
+### 12.11 Round 11 (round-10 re-reviews of `b5d0bff`: codex security OK, GLM OK, codex code HOLD on three Mediums; plugin only)
+1. **One-entry queue with consume** wraps back to the same entry (Volumio's `getNextIndex()`: last track + consume → 0), like repeat: a Next there settles on `play` of the same track held 1 s.
+2. **Baseline when the pre-tap state read fails:** `branchInfo()` (now also the current entry's `uri`, from `stateMachine.getTrack(currentPosition)`) gives the pre-call status, queue position and uri; without a uri the position alone is compared. The branch rules then apply as usual.
+3. **Last-track Next from position 0 (a one-entry queue):** the end-of-queue reset can't show (the position is 0 before and after), and Volumio shows `stop` before its service stop completes (`stop()` sets `currentStatus` and pushes state first, then `serviceStop()`; `.26`, read-only), with no completion signal exposed. The caller still gets the early `ok`; the queue holds until `stop` at position 0 has been observed continuously for 5 s (the 30 s cap still applies).
+4. **The 5 s no-reaction release counts valid reads only:** it needs 5 s of continuous valid snapshots with no reaction; an unknown read restarts that window.
+- Tests: plugin unit +4 (one-entry consume Next then Pause; failed pre-tap read then Next to a new track; one-entry last-track Next with a 1.5 s service stop; read outage then two unchanged snapshots).
