@@ -13,7 +13,7 @@
 import { LitElement, html, css } from "lit";
 import { unsafeHTML } from "lit/directives/unsafe-html.js";
 import { iconDark } from "../assets/branding/index.js";
-import { cloudState, cloudStateLabel, cloudDotClass, pairAllowed, pairBlockedMessage, STALE_PAIR_MESSAGE } from "../utils/cloud-labels.js";
+import { cloudState, cloudStateLabel, cloudDotClass, dashboardLink, pairAllowed, pairBlockedMessage, STALE_PAIR_MESSAGE } from "../utils/cloud-labels.js";
 import { PairDraft, pairServerName } from "../utils/pair-draft.js";
 
 class VolumioSettingsPanel extends LitElement {
@@ -486,9 +486,7 @@ class VolumioSettingsPanel extends LitElement {
             <div class="setting-info">
               <div class="setting-label"><span class="status-dot ${this._cloudDotClass()}"></span>Remote access</div>
               <div class="setting-desc">${this._cloudStateLabel()}</div>
-              ${this._cloudState() === "revoked" ? html`
-                <div class="setting-desc">Manage devices at <a class="cloud-link" href="https://litgui.com" target="_blank" rel="noopener noreferrer">litgui.com</a></div>
-              ` : ""}
+              ${this._renderDashboardLink()}
             </div>
           </div>
           ${this._cloudState() === "idle" || this._cloudState() === "error" ? html`
@@ -608,6 +606,16 @@ class VolumioSettingsPanel extends LitElement {
 
   _cloudDotClass() {
     return cloudDotClass(this.cloudStatus);
+  }
+
+  // T59 PC-8: a link to the dashboard of the server the status names (its `origin`), in every
+  // state; nothing when there is no valid https origin (older plugin, service unavailable).
+  _renderDashboardLink() {
+    const link = dashboardLink(this.cloudStatus && this.cloudStatus.origin);
+    if (!link) return "";
+    return html`
+      <div class="setting-desc"><a class="cloud-link dashboard-link" href=${link.href} target="_blank" rel="noopener noreferrer">Open your LitGUI dashboard on ${link.host}</a></div>
+    `;
   }
 
   // T70 round 3 (A): a draft belongs to the server whose origin was shown when it was typed. A new

@@ -52,13 +52,38 @@ function errorLabel(detail) {
   return "Error: " + (detail || "unknown");
 }
 
+// T59 PC-8: server-neutral ("your LitGUI dashboard"): the device may be paired to a server other
+// than litgui.com (preview); the dashboard link under the row names the actual one.
 const LAPSED_LABELS = {
   subscription_required:
-    "Remote access paused: your LitGUI subscription isn't active. Renew from your litgui.com dashboard; this device reconnects within 15 minutes.",
+    "Remote access paused: your LitGUI subscription isn't active. Renew from your LitGUI dashboard; this device reconnects within 15 minutes.",
   device_limit:
-    "Remote access paused: your account has more devices than your plan allows. Remove a device or change your plan on your litgui.com dashboard; this device reconnects within 15 minutes.",
-  suspended: "Remote access paused by your LitGUI account. See your litgui.com dashboard.",
+    "Remote access paused: your account has more devices than your plan allows. Remove a device or change your plan on your LitGUI dashboard; this device reconnects within 15 minutes.",
+  suspended: "Remote access paused by your LitGUI account. See your LitGUI dashboard.",
 };
+
+/**
+ * T59 PC-8: the dashboard of the LitGUI server this device is set up for, from the status's
+ * `origin` (the plugin's api-base). Returns { href, host } only when `origin` is a bare https
+ * origin: https scheme, a host, no credentials, and nothing after it but an optional "/" (no path,
+ * query or fragment, not even an empty "?" or "#"). The href is built from the PARSED origin, never
+ * from the raw string. null otherwise (missing, older plugin, http, javascript:, garbage).
+ */
+export function dashboardLink(origin) {
+  if (typeof origin !== "string" || /[\s?#@\\]/.test(origin)) return null;
+  let url;
+  try {
+    url = new URL(origin);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:" || !url.hostname || url.username || url.password) return null;
+  if (url.pathname !== "/" || url.search || url.hash) return null;
+  // The input must already BE the origin (case aside, one optional trailing "/"): this refuses
+  // forms the URL parser repairs, e.g. "https:host", "https:///host", an explicit ":443".
+  if (origin.toLowerCase().replace(/\/$/, "") !== url.origin) return null;
+  return { href: new URL("/dashboard", url.origin).href, host: url.host };
+}
 
 /** The one-line description under "Remote access". */
 export function cloudStateLabel(status) {
