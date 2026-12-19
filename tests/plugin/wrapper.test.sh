@@ -2442,6 +2442,34 @@ $STATUS_TRACE"
   check "identity kept" identity_intact
 }
 
+# T71 round 5: the revoke confirmation's 503s go through the common token-result handling. While
+# lapsed: 401 -> confirmation answered by a generic 503 keeps "lapsed" and the lapsed wait (60 here);
+# answered by a bound 503 (authenticated, access ok) ends "lapsed" -> waiting-tunnel at its Retry-After.
+case_t71r5_lapsed_revoke_confirm_503() {
+  WRAPPER_EXTRA="$POLL_TRACE
+$STATUS_TRACE"
+  pair_running || { bad "setup pair"; return; }
+  set_access subscription_required 60
+  check "lapsed at recheck, tunnel down" wait_for 40 eval 'state_is lapsed && cf_none_running'
+  local k; k="$(first_402)"
+  : > "$T/status.trace" # from here on: the lapsed episode only
+  script_token '[{"status":401,"body":{"error":"Unauthorized"}},{"status":503,"body":{"error":"Service temporarily unavailable"},"headers":{"Retry-After":"5"}}]'
+  check "401, confirmation 503, next fetch" wait_for 120 polls_at_least $(( k + 3 ))
+  check "generic 503 at the confirmation: next fetch after the lapsed wait (got $(poll_delta $(( k + 3 ))))" in_range "$(poll_delta $(( k + 3 )))" 60 66
+  check "  ... status back to lapsed after the confirmation, never waiting-tunnel / server busy" eval 'traced "revoked|verifying with server" && [ "$(tail -n1 "$T/status.trace")" = "lapsed|subscription_required" ] && ! grep -q "^waiting-tunnel|" "$T/status.trace"'
+  check "identity kept, tunnel down" eval 'identity_intact && cf_none_running'
+  local j; j="$(wc -l < "$T/polls")"
+  check "still lapsed (402 again)" wait_for 90 eval '[ "$(reqs token 402)" -ge 2 ] && state_is lapsed'
+  j="$(wc -l < "$T/polls")"
+  script_token '[{"status":401,"body":{"error":"Unauthorized"}},{"status":503,"body":{"error":"Tunnel not provisioned","bound":true},"headers":{"Retry-After":"5"}}]'
+  set_access ok
+  check "401, bound 503 at the confirmation, next fetch" wait_for 200 polls_at_least $(( j + 3 ))
+  check "bound 503 ends lapsed (authenticated)" log_has "Remote access restored by the server -- waiting for the tunnel"
+  check "  ... waiting-tunnel, paced by its Retry-After 5 (got $(poll_delta $(( j + 3 ))))" eval 'traced "waiting-tunnel|tunnel not provisioned" && in_range "$(poll_delta $(( j + 3 )))" 5 11'
+  check "then 200 -> running" wait_for 60 eval 'cf_starts_at_least 2 && state_is running'
+  check "identity kept" identity_intact
+}
+
 # ======================================================================
 ALL_CASES=(
   fresh_pair
@@ -2578,6 +2606,7 @@ ALL_CASES=(
   t71_inconclusive_while_lapsed_keeps_tunnel_down
   t71r2_lapsed_429_and_network_stay_in_process
   t71r4_lapsed_inconclusive_keeps_status_and_wait
+  t71r5_lapsed_revoke_confirm_503
 )
 
 CASES=("$@")

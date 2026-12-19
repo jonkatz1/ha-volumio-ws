@@ -1400,10 +1400,12 @@ conn_epoch_changed() {
 # fetch decides (CONFIRM_RESULT):
 #   cleared  second 401: identity cleared, back to idle
 #   ok       200: spurious 401; token/name/epoch set, resume
-#   token    503: back to the token loop (ruled) -- after the server's
-#            Retry-After when it is a bound 503 (capped); or (T71) a 402
-#            lapsed: authenticated, so the revoke is not confirmed --
-#            identity kept, the token loop waits LAPSED_WAIT first
+#   result   503 (ruled: back to the token loop): TOKEN_RESULT=retry is
+#            handled by acquire_token's common arms (T71 round 5), so a
+#            bound 503 is paced by its Retry-After and ends "lapsed", a
+#            generic 503 while lapsed keeps "lapsed" and LAPSED_WAIT
+#   token    (T71) a 402 lapsed: authenticated, so the revoke is not
+#            confirmed -- identity kept, the token loop waits LAPSED_WAIT
 # Anything else is inconclusive: retry at the same pace, never clear.
 confirm_revoke() {
   log "Device REVOKED by server (401) -- tunnel stopped; confirming in ${REVOKE_CONFIRM_DELAY}s"
@@ -1430,17 +1432,14 @@ confirm_revoke() {
         # Ruled: a 503 resumes. Only a "bound": true 503 is
         # authenticated; any other 503 (limiter, middleware) proves
         # nothing either way.
+        # T71 round 5: both 503 outcomes go through acquire_token's common
+        # token-result handling (lapsed rules, LAPSED_STATE, pacing, status).
         if [ "$TOKEN_BOUND" = 1 ]; then
-          bound_retry_wait 0
-          log "Revoke NOT confirmed (503, bound: authenticated, tunnel not provisioned) -- back to token loop in ${RA_WAIT}s"
-          if [ "$RA_WAIT" -gt 0 ]; then
-            status_write waiting-tunnel "tunnel not provisioned"
-            sleep_for "$RA_WAIT"
-          fi
+          log "Revoke NOT confirmed (503, bound: authenticated, tunnel not provisioned) -- identity kept"
         else
-          log "Revoke NOT confirmed (503, not authenticated -- inconclusive) -- identity kept, back to token loop"
+          log "Revoke NOT confirmed (503, not authenticated -- inconclusive) -- identity kept"
         fi
-        CONFIRM_RESULT=token
+        CONFIRM_RESULT=result
         return 0
         ;;
       lapsed)
@@ -1493,6 +1492,7 @@ acquire_token() {
       case "$CONFIRM_RESULT" in
         cleared) LOOP_NEXT=claim; return 0 ;;
         ok)      TOKEN_RESULT=ok ;;
+        result)  ;; # the confirmation's 503 (TOKEN_RESULT=retry): handled below like any fetch
         token)
           [ -n "$LAPSED_PENDING" ] || status_write waiting-tunnel "tunnel not provisioned"
           continue
