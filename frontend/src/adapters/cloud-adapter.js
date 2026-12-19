@@ -11,8 +11,9 @@
  * Page resume (visibility, pageshow, online, focus: probe or reconnect at once, stale marking) is
  * the base adapter's (T70-W), shared with LAN mode.
  *
- * T70-T: player taps are one same-origin POST /__litgui/cmd {cmd, value?} each; the Worker checks
- * cookie + Origin and builds the device's REST command itself (the queue is the base adapter's).
+ * T70-T: player taps are one same-origin POST /__litgui/cmd {id, cmd, args?, at?} each; the Worker
+ * checks cookie + Origin and forwards it to the LitGUI plugin on the device (round 5; the queue and
+ * the same-id retries are the base adapter's).
  *
  * Usage:
  *   const adapter = new CloudAdapter();
@@ -40,9 +41,11 @@ export class CloudAdapter extends VolumioAdapter {
     return `wss://${window.location.host}/socket.io/?EIO=3&transport=websocket`;
   }
 
-  /** T70-T: the Worker's tap route (§2.2). Same-origin, so the cookie goes and Origin is exact. */
-  _tapRequest(cmd, value) {
-    const body = value === undefined ? { cmd } : { cmd, value };
+  /**
+   * T70-T: the Worker's tap route. Same-origin, so the cookie goes and Origin is exact. Round 5:
+   * the body {id, cmd, args?, at?} is forwarded (rebuilt) to the device's pluginEndpoint.
+   */
+  async _tapRequest(body) {
     return [
       `${window.location.origin}/__litgui/cmd`,
       {
@@ -56,20 +59,13 @@ export class CloudAdapter extends VolumioAdapter {
   }
 
   /**
-   * T70-T: the Worker's answer (§2.2). Rejected before forwarding (never reached the device):
-   * 400/403/404/413/415/503 -> not_delivered, 401 -> auth, 429 -> limited. 502 device_refused ->
-   * refused (Volumio did not run it). Any other 502, 504 or other answer -> unknown.
+   * T70-T: the Worker's non-answer statuses. Refused before forwarding: 400/403/404/413/415 ->
+   * not_delivered, 401 -> auth, 429 -> limited. 502 device_refused -> refused (the plugin refused
+   * it); 502 plugin_outdated -> plugin_outdated (no plugin answers the tap endpoint, round 6).
+   * 503 (D1), other 502s and 504 may be passing: retried with the same id.
    */
-  async _tapOutcome(resp) {
-    let body = null;
-    try {
-      body = await resp.json();
-    } catch {
-      // not JSON
-    }
-    switch (resp.status) {
-      case 200:
-        return body?.ok === true ? "ok" : "unknown";
+  _tapStatusOutcome(status, answer) {
+    switch (status) {
       case 401:
         return "auth";
       case 429:
@@ -79,12 +75,12 @@ export class CloudAdapter extends VolumioAdapter {
       case 404:
       case 413:
       case 415:
-      case 503:
         return "not_delivered";
       case 502:
-        return body?.error === "device_refused" ? "refused" : "unknown";
+        if (answer?.error === "plugin_outdated") return "plugin_outdated";
+        return answer?.error === "device_refused" ? "refused" : "retry";
       default:
-        return "unknown";
+        return "retry";
     }
   }
 

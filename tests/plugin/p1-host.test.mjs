@@ -1,4 +1,5 @@
 // T72 P-1: Host allowlist on /api + 415 on non-JSON /api/pair.
+// T70-T round 5: the same rules on /api/tap, and the pluginEndpoint registration.
 //
 // Runs the REAL plugin/index.js Express app. The plugin is copied into
 // a scratch dir under LITGUI_PLUGIN_DEPS (a dir whose node_modules holds
@@ -34,6 +35,41 @@ let port;
 let statusFile;
 let pairDir;
 let apiBaseFile;
+let Controller_;
+// T70-T round 5: the Volumio calls a tap may make, logged.
+const volumioCalls = [];
+// Round 7: a model of stock statemachine.js previous() (lines ~1316-1333 on .26): while playing it
+// restarts the track (seek 0, arms previousTrackonPrev for 3 s) only if the active service
+// implements seek and no Previous came in the last 3 s; otherwise it goes back a track.
+const vm = { uri: "track-1", service: { seek() {} } };
+const fakeVolumio = {
+  stateMachine: { currentStatus: "play", isVolatile: false, previousTrackonPrev: false },
+  volumioGetState: () => ({ status: "play", uri: vm.uri, position: 0, seek: 1000, duration: 300 }),
+  volumioPrevious() {
+    volumioCalls.push("prev");
+    const sm = fakeVolumio.stateMachine;
+    if (sm.currentStatus === "play" && !sm.previousTrackonPrev && typeof vm.service.seek === "function") {
+      sm.previousTrackonPrev = true;
+      setTimeout(() => { sm.previousTrackonPrev = false; }, 3000).unref();
+    } else {
+      setTimeout(() => { vm.uri = `track-${Number(vm.uri.split("-")[1]) - 1}`; }, 400).unref();
+    }
+    return vm.prevResult ? vm.prevResult() : undefined;
+  },
+  volumioPause: () => volumioCalls.push("pause"),
+  volumioPlay: () => volumioCalls.push("play"),
+  volumioSeek: (s) => volumioCalls.push(`seek(${s})`),
+  volumiosetvolume: (v) => volumioCalls.push(`volume(${v})`),
+};
+// Round 9: the tap queue stays closed until a command's transition resolved; timing checks start
+// from an idle queue.
+async function tapsIdle() {
+  for (let i = 0; i < 100 && (controller.taps.running || controller.taps.queue.length); i++) await new Promise((r) => setTimeout(r, 50));
+}
+let tapSeq = 0;
+const tapId = () => `p1tap${String(++tapSeq).padStart(17, "0")}`;
+const tap = (host, body, contentType = "application/json") =>
+  request({ method: "POST", urlPath: "/api/tap", host, contentType, body: typeof body === "string" ? body : JSON.stringify(body) });
 // The real drop file as this host resolves it (C:\var\lib\... on
 // Windows): must be no more present after the suite than before.
 const REAL_CODE_FILE = path.resolve("/var/lib/litgui-pair/code");
@@ -92,8 +128,9 @@ before(async () => {
   const require = createRequire(path.join(scratch, "index.js"));
   const Controller = require(path.join(scratch, "index.js"));
   const noop = () => {};
+  Controller_ = Controller;
   controller = new Controller({
-    coreCommand: { registerThirdPartyUI: noop, sharedVars: { get: () => "en" } },
+    coreCommand: { registerThirdPartyUI: noop, sharedVars: { get: () => "en" }, ...fakeVolumio },
     logger: { info: noop, warn: noop, error: noop },
     configManager: {},
   });
@@ -427,4 +464,141 @@ test("non-/api routes are not Host-gated (UI still served)", async () => {
   const r = await request({ urlPath: "/playback", host: "volumio.lan:7777" });
   assert.equal(r.status, 200);
   assert.match(r.headers["content-type"], /text\/html/);
+});
+
+// ---- T70-T round 5: /api/tap (LAN) and the pluginEndpoint method (cloud) ----
+test("tap: disallowed Host -> 403, nothing runs", async () => {
+  const r = await tap("evil.example", { id: tapId(), cmd: "pause" });
+  assert.equal(r.status, 403, r.body);
+  assert.deepEqual(volumioCalls, []);
+});
+
+test("tap: text/plain and form bodies -> 415, nothing runs", async () => {
+  for (const ct of ["text/plain", "application/x-www-form-urlencoded"]) {
+    const r = await tap("localhost", JSON.stringify({ id: tapId(), cmd: "pause" }), ct);
+    assert.equal(r.status, 415, r.body);
+  }
+  assert.deepEqual(volumioCalls, []);
+});
+
+test("tap: bad command -> 400 bad_command, nothing runs", async () => {
+  const r = await tap("localhost", { id: tapId(), cmd: "stop" });
+  assert.equal(r.status, 400, r.body);
+  assert.deepEqual(JSON.parse(r.body), { error: "bad_command" });
+  assert.deepEqual(volumioCalls, []);
+});
+
+test("tap: allowed Host + JSON -> 200 { id, outcome, state }; a repeated id runs once", async () => {
+  const id = tapId();
+  const r = await tap("192.168.0.26:7777", { id, cmd: "pause" });
+  assert.equal(r.status, 200, r.body);
+  const b = JSON.parse(r.body);
+  assert.equal(b.id, id);
+  assert.equal(b.outcome, "ok");
+  assert.equal(b.state.uri, "track-1");
+  const again = await tap("192.168.0.26:7777", { id, cmd: "pause" });
+  assert.deepEqual(JSON.parse(again.body), b);
+  assert.deepEqual(volumioCalls, ["pause"]);
+  volumioCalls.length = 0;
+});
+
+test("tap: pluginEndpoint method resolves the answer; a bad tap rejects bad_command", async () => {
+  const id = tapId();
+  const b = await controller.tapEndpoint({ id, cmd: "seek", args: { value: 10 }, at: { uri: "track-1", position: 0 } });
+  assert.equal(b.outcome, "ok");
+  await assert.rejects(controller.tapEndpoint({ id: tapId(), cmd: "seek", args: { value: 10 } }), (e) => e === "bad_command");
+  assert.deepEqual(volumioCalls, ["seek(10)"]);
+  volumioCalls.length = 0;
+});
+
+test("tap: onStart registers the litgui-tap pluginEndpoint; onStop removes it", async () => {
+  const added = [];
+  const removed = [];
+  const noop = () => {};
+  const c = new Controller_({
+    coreCommand: { registerThirdPartyUI: noop, addPluginRestEndpoint: (d) => added.push(d), removePluginRestEndpoint: (d) => removed.push(d), ...fakeVolumio },
+    logger: { info: noop, warn: noop, error: noop },
+    configManager: {},
+  });
+  c.port = await freePort();
+  await c.onStart();
+  await c.onStop();
+  assert.deepEqual(added, [{ endpoint: "litgui-tap", type: "user_interface", name: "litgui", method: "tapEndpoint" }]);
+  assert.deepEqual(removed, [{ endpoint: "litgui-tap" }]);
+});
+
+test("tap (r6): a body over 4 KiB -> 413, nothing runs", async () => {
+  const body = JSON.stringify({ id: tapId(), cmd: "pause", pad: "x".repeat(4200) });
+  const r = await tap("localhost", body);
+  assert.equal(r.status, 413, r.body.slice(0, 80));
+  assert.deepEqual(volumioCalls, []);
+});
+
+test("tap (r7): Previous on a service without seek -> waits for the track change, not an instant restart ok", async () => {
+  vm.uri = "track-5";
+  vm.service = {}; // no seek()
+  const r = await tap("localhost", { id: tapId(), cmd: "prev" });
+  const b = JSON.parse(r.body);
+  assert.equal(b.outcome, "ok");
+  assert.equal(b.state.uri, "track-4", "answered only once Volumio went back a track");
+  assert.equal(fakeVolumio.stateMachine.previousTrackonPrev, false);
+  volumioCalls.length = 0;
+  vm.uri = "track-1";
+});
+
+test("tap (r7): Previous with seek: Volumio arms its latch -> instant restart ok; a second Previous within 3 s goes back", async () => {
+  vm.uri = "track-5";
+  vm.service = { seek() {} };
+  await tapsIdle();
+  const t0 = Date.now();
+  const r1 = JSON.parse((await tap("localhost", { id: tapId(), cmd: "prev" })).body);
+  assert.equal(r1.outcome, "ok");
+  assert.equal(r1.state.uri, "track-5");
+  assert.ok(Date.now() - t0 < 300, `restart answered after ${Date.now() - t0} ms`);
+  const r2 = JSON.parse((await tap("localhost", { id: tapId(), cmd: "prev" })).body);
+  assert.equal(r2.outcome, "ok");
+  assert.equal(r2.state.uri, "track-4");
+  volumioCalls.length = 0;
+  vm.uri = "track-1";
+});
+
+test("tap (r8): the latch is read inside the synchronous previous() call: another Previous arming it while the call's promise is pending is not taken as a restart", async () => {
+  vm.uri = "track-5";
+  vm.service = {}; // no seek(): this Previous goes back a track
+  fakeVolumio.stateMachine.previousTrackonPrev = false; // (the previous case left it armed)
+  vm.prevResult = () => new Promise((ok) => setTimeout(() => {
+    fakeVolumio.stateMachine.previousTrackonPrev = true; // another client's Previous, while ours is pending
+    ok();
+  }, 100));
+  try {
+    const b = JSON.parse((await tap("localhost", { id: tapId(), cmd: "prev" })).body);
+    assert.equal(b.outcome, "ok");
+    assert.equal(b.state.uri, "track-4", "answered on the track change, not as a restart");
+  } finally {
+    vm.prevResult = null;
+    fakeVolumio.stateMachine.previousTrackonPrev = false;
+    volumioCalls.length = 0;
+    vm.uri = "track-1";
+  }
+});
+
+test("tap (r9): Previous at queue position 0 while stopped: index.js reads Volumio's branch (stateMachine fields) -> unchanged at once", async () => {
+  const sm = fakeVolumio.stateMachine;
+  const saved = { ...sm };
+  const savedPrev = fakeVolumio.volumioPrevious;
+  Object.assign(sm, { currentStatus: "stop", currentPosition: 0, playQueue: { arrayQueue: [{}, {}, {}] }, currentRandom: false, currentRepeat: false, currentConsume: false, isVolatile: false, isUpnp: false, isConsume: false });
+  fakeVolumio.volumioPrevious = () => { volumioCalls.push("prev"); }; // stock: stopped at 0 -> nothing
+  try {
+    await tapsIdle();
+    const t0 = Date.now();
+    const b = JSON.parse((await tap("localhost", { id: tapId(), cmd: "prev" })).body);
+    assert.equal(b.outcome, "unchanged");
+    assert.ok(Date.now() - t0 < 300, `answered after ${Date.now() - t0} ms`);
+    assert.deepEqual(volumioCalls, ["prev"]);
+  } finally {
+    for (const k of Object.keys(sm)) delete sm[k];
+    Object.assign(sm, saved);
+    fakeVolumio.volumioPrevious = savedPrev;
+    volumioCalls.length = 0;
+  }
 });

@@ -33,8 +33,9 @@
  *   - State is normalized from Volumio's pushState (25 fields), not HA entity attrs
  *   - REST helpers do direct fetch() — no HA proxy
  *   - T70-W: `stale` + onStaleChange (state may be out of date after the page slept)
- *   - T70-T: player taps go as one HTTPS request each (Volumio's REST command API; cloud: the
- *     Worker's POST /__litgui/cmd), never on the socket and never resent (see _tap)
+ *   - T70-T: player taps go as one HTTPS request each, never on the socket (see _tap). Round 5:
+ *     to the LitGUI plugin on the device (LAN: its POST /api/tap; cloud: the Worker's
+ *     POST /__litgui/cmd -> Volumio's pluginEndpoint), which runs each tap id exactly once
  */
 
 // ── Constants ─────────────────────────────────────────────
@@ -54,15 +55,19 @@ const RESUME_PROBE_MS = 2500;     // no pushState / pong by then -> the socket i
 const FRESH_STATE_MS = 2500;      // alive but no pushState by then -> ask again; second miss -> reconnect
 const WS_CLOSING = 2;             // WebSocket.CLOSING (CLOSED = 3)
 
-// T70-T: player taps as one HTTPS request each, at most once. One tap in flight per page; taps
-// that arrive meanwhile wait in order. A waiting tap is replaced by a newer one of the same
-// absolute kind (TAP_KIND); next / prev are never merged.
-const TAP_TIMEOUT_MS = 10000;     // the cloud Worker gives up on the device after 8 s, so it answers first
+// T70-T: player taps as one HTTPS request each. One tap in flight per page; taps that arrive
+// meanwhile wait in order. A waiting tap is replaced by a newer one of the same absolute kind
+// (TAP_KIND); next / prev are never merged. Round 5 (Jon ruling T12+): the LitGUI plugin on the
+// device runs each tap (by its id) exactly once, one at a time, checks a seek against the track it
+// was tapped on and answers with the device's state; a failed or timed-out request is retried
+// with the SAME id (TAP_TRIES within TAP_BUDGET_MS).
+const TAP_TRY_MS = 2500;          // one request; the device keeps running a tap the page gave up on
+const TAP_TRIES = 3;
+const TAP_BUDGET_MS = 8000;       // all tries of one tap
+const TAP_RETRY_GAP_MS = 250;
 const TAP_WAIT_MAX_MS = 5000;     // a tap that waited longer than this (wall clock) is dropped
 const TAP_QUEUE_MAX = 8;          // waiting taps; a tap beyond this is dropped
-const SOCKET_OUTCOME_MS = 3000;   // round 4: a socket track change counts as done this long after its send
-const STATE_REPLY_MS = 3000;      // round 4: a state request not answered by then is re-sent
-const REFRESH_BARRIER_MS = 3000;  // round 3: after an unknown outcome, new taps wait this long for fresh state
+const DEVICE_OUTCOMES = new Set(["ok", "unchanged", "timeout", "stale", "refused", "expired"]);
 // T70-T round 2: the values a tap may carry (anything else is dropped before any request).
 const TAP_VALUE = {
   seek: (v) => Number.isInteger(v) && v >= 0 && v <= 86400,
@@ -81,22 +86,13 @@ const TAP_KIND = {
   repeat: "repeat",
 };
 
-/** The query of Volumio's REST command API for one tap (T70-T §2.1). */
-function tapQuery(cmd, value) {
-  switch (cmd) {
-    case "seek":
-      return `cmd=seek&position=${value}`;
-    case "volume":
-      return `cmd=volume&volume=${value}`;
-    case "mute":
-    case "unmute":
-      return `cmd=volume&volume=${cmd}`;
-    case "random":
-    case "repeat":
-      return `cmd=${cmd}&value=${value}`;
-    default:
-      return `cmd=${cmd}`;
-  }
+/** Round 5: a client tap id, 128 random bits as base64url (22 characters). */
+function newTapId() {
+  const b = new Uint8Array(16);
+  crypto.getRandomValues(b);
+  let s = "";
+  for (const x of b) s += String.fromCharCode(x);
+  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
 // T70-L: a connect attempt that fails right after the page woke (visible / pageshow) is retried
@@ -302,20 +298,12 @@ export class VolumioAdapter {
     this._unavailable = false;
     this._tapQueue = [];              // T70-T: waiting taps { cmd, value, at, uri, pos, resolve }
     this._tapInFlight = false;
-    // T70-T round 4: a global transition epoch. Every track-changing send (next, prev, play from
-    // queue, replace-and-play, play playlist) increments _epoch; _outcomeEpoch = the latest epoch
-    // whose outcome is known (answer, or SOCKET_OUTCOME_MS after a socket send); _verifiedEpoch =
-    // the epoch at the time of the state request whose reply (accepted as fresh) came back. Pushes
-    // never verify anything. See _seekStillValid, _requestVerified, _onPushState.
-    this._epoch = 0;
-    this._outcomeEpoch = 0;
-    this._verifiedEpoch = 0;
-    this._stateReq = null;            // the state request in flight: { epoch, timer }
-    this._needState = false;          // a request is owed but could not be sent (socket not fresh)
-    this._socketOutcomeTimer = null;
-    // Round 3: after an unknown outcome, new taps wait for the requested fresh state:
-    // { promise, resolve, timer } or null.
-    this._barrier = null;
+    // Round 6: pushStates accepted as fresh so far (round 7: not buffered pre-pong frames); a tap
+    // answer's state is shown only if none arrived after the tap was sent.
+    this._pushSeq = 0;
+    // Round 5: a next / prev from this page is waiting or in flight: a seek tapped now is dropped
+    // (the one browser rule; the device checks every seek against its tap-time track).
+    this._trackTapsOut = 0;
 
     // T70-L: wake trace (see wakeTraceEnabled). Times are relative to the last wake (_traceT0).
     this._trace = false;
@@ -402,12 +390,6 @@ export class VolumioAdapter {
     this._stale = false;
     this._verifyPending = false;
     this._unavailable = false;
-    clearTimeout(this._stateReq?.timer);
-    this._stateReq = null;
-    this._needState = false;
-    clearTimeout(this._socketOutcomeTimer);
-    this._socketOutcomeTimer = null;
-    this._endBarrier(false);
     this._afterCloseDelay = null;
     this._trailOnline = false;
     this._freshFailures = 0;
@@ -572,9 +554,9 @@ export class VolumioAdapter {
       case "queue_clear":
         return this._fireAndAck("clearQueue");
       case "queue_play_index":
-        return this._trackSend(() => this._fireAndAck("play", { value: data.index }));
+        return this._fireAndAck("play", { value: data.index });
       case "replace_and_play":
-        return this._trackSend(() => this._fireAndAck("replaceAndPlay", data));
+        return this._fireAndAck("replaceAndPlay", data);
       case "save_queue_to_playlist":
         return this._fireAndAck("saveQueueToPlaylist", { name: data.name });
 
@@ -596,7 +578,7 @@ export class VolumioAdapter {
       case "playlist_remove_track":
         return this._fireAndAck("removeFromPlaylist", this._playlistTrackPayload(data));
       case "playlist_play":
-        return this._trackSend(() => this._fireAndAck("playPlaylist", { name: data.name }));
+        return this._fireAndAck("playPlaylist", { name: data.name });
       case "playlist_enqueue":
         return this._fireAndAck("enqueue", { name: data.name });
 
@@ -716,13 +698,9 @@ export class VolumioAdapter {
 
   /**
    * @param {number} position - playback position in SECONDS (adapter contract)
-   * T70-T (T10): not sent while the state is stale: the shown track may not be the playing one.
+   * Round 5: the device seeks only if the track playing is the one shown at tap time.
    */
   async seek(position) {
-    if (this._stale) {
-      this._wt("seek not sent (state stale)");
-      return;
-    }
     const duration = this.getState().duration;
     const max = Number.isFinite(duration) && duration > 0 ? Math.min(Math.floor(duration), 86400) : 86400;
     await this._tap("seek", Math.max(0, Math.min(max, Math.floor(position))));
@@ -765,12 +743,12 @@ export class VolumioAdapter {
   // ── Player taps (T70-T) ───────────────────────────────────
 
   /**
-   * One player tap (play, pause, next, prev, seek, volume, mute, unmute, random, repeat) as ONE
-   * HTTPS request, sent at once whatever the socket is doing (stale, probing, reconnecting): taps
-   * never wait for the socket and never go on it. At most once: nothing resends a tap, whatever its
-   * outcome. Toggles are settled by the caller at tap time (playPause, toggleMute).
-   * Resolves to the outcome: "ok", "not_delivered", "refused", "limited", "unknown", "auth",
-   * "replaced" (a newer tap of the same kind took its place), "expired", "dropped".
+   * One player tap (play, pause, next, prev, seek, volume, mute, unmute, random, repeat), sent at
+   * once whatever the socket is doing; taps never go on the socket. Round 5: each tap carries a
+   * fresh id; the device runs an id once, so a retry reuses it. Toggles are settled by the caller
+   * at tap time (playPause, toggleMute).
+   * Resolves to the outcome: a device outcome "ok", "unchanged", "timeout", "stale", "refused";
+   * or "not_delivered", "limited", "unknown", "auth"; or "replaced", "expired", "dropped".
    */
   _tap(cmd, value) {
     return new Promise((resolve) => {
@@ -781,13 +759,32 @@ export class VolumioAdapter {
         resolve("dropped");
         return;
       }
+      let at;
+      if (cmd === "seek") {
+        // The one browser rule: not while a next / prev from this page awaits its answer.
+        if (this._trackTapsOut > 0) {
+          this._wt("seek dropped (a track change is still out)");
+          this._tapDropped(cmd);
+          resolve("dropped");
+          return;
+        }
+        const s = this._state;
+        // Round 6: a track without a queue index (webradio, some services) goes with position
+        // null; the device then matches on the uri alone. Without a uri nothing can be checked.
+        if (!s || typeof s.uri !== "string" || s.uri === "") {
+          this._tapDropped(cmd);
+          resolve("dropped");
+          return;
+        }
+        at = { uri: s.uri, position: Number.isInteger(s.position) && s.position >= 0 ? s.position : null };
+      }
       const kind = TAP_KIND[cmd];
       if (kind) {
-        const i = this._tapQueue.findIndex((t) => TAP_KIND[t.cmd] === kind);
+        const i = this._tapQueue.findIndex((t) => TAP_KIND[t.body.cmd] === kind);
         if (i !== -1) {
           const old = this._tapQueue.splice(i, 1)[0];
-          old.resolve("replaced");
-          this._tapDropped(old.cmd);
+          this._tapSettled(old, "replaced");
+          this._tapDropped(old.body.cmd);
         }
       }
       if (this._tapQueue.length >= TAP_QUEUE_MAX) {
@@ -796,7 +793,11 @@ export class VolumioAdapter {
         resolve("dropped");
         return;
       }
-      this._tapQueue.push({ cmd, value, at: Date.now(), id: this._identity(), resolve });
+      const body = { id: newTapId(), cmd };
+      if (value !== undefined) body.args = { value };
+      if (at) body.at = at;
+      if (cmd === "next" || cmd === "prev") this._trackTapsOut += 1;
+      this._tapQueue.push({ body, queuedAt: Date.now(), resolve });
       this._pumpTaps();
     });
   }
@@ -811,85 +812,10 @@ export class VolumioAdapter {
     }
   }
 
-  /**
-   * Round 2: a queued seek is sent only if it still aims at the shown track: the state is fresh,
-   * the track (uri + queue position) is the one it was tapped on, and no next / prev sent before
-   * it is still waiting to show its effect.
-   */
-  _seekStillValid(tap) {
-    const id = this._identity();
-    return !this._stale && this._verifiedEpoch === this._epoch && id === tap.id;
-  }
-
-  /** Round 3: the visible track identity (uri + queue position). */
-  _identity() {
-    const s = this._state;
-    return s ? `${s.uri ?? ""}|${s.position ?? ""}` : null;
-  }
-
-  /** Round 4: a track-changing send. */
-  _bumpEpoch() {
-    this._epoch += 1;
-    return this._epoch;
-  }
-
-  /** Round 4: the outcome of the send at `epoch` is known; ask for a state that verifies it. */
-  _outcomeKnown(epoch) {
-    if (epoch !== this._epoch) return; // a later track change is still out
-    this._outcomeEpoch = epoch;
-    this._requestVerified();
-  }
-
-  /**
-   * Round 4: one state request whose reply (the next pushState accepted as fresh) verifies the
-   * epoch it was sent at and releases the refresh barrier. Only requests actually sent count; a
-   * request owed while the socket is not fresh is sent at the next opportunity (fresh state, a
-   * handshake). No reply within STATE_REPLY_MS -> sent again. A timeout never verifies.
-   */
-  _requestVerified() {
-    clearTimeout(this._stateReq?.timer);
-    this._stateReq = null;
-    if (this._stale || !this._handshakeComplete || !this._ws || this._ws.readyState !== WebSocket.OPEN || !this._send("getState")) {
-      this._needState = true;
-      return;
-    }
-    this._needState = false;
-    const req = { epoch: this._outcomeEpoch, timer: null };
-    req.timer = setTimeout(() => {
-      if (this._stateReq !== req) return;
-      this._stateReq = null;
-      this._wt("state request unanswered: sent again");
-      this._requestVerified();
-    }, STATE_REPLY_MS);
-    this._stateReq = req;
-  }
-
-  /** Round 4: a track-changing socket send (play from queue, replace-and-play, play playlist). */
-  async _trackSend(send) {
-    const epoch = this._bumpEpoch();
-    const r = await send();
-    clearTimeout(this._socketOutcomeTimer);
-    this._socketOutcomeTimer = setTimeout(() => this._outcomeKnown(epoch), SOCKET_OUTCOME_MS);
-    return r;
-  }
-
-  _startBarrier() {
-    this._endBarrier(false);
-    let resolve;
-    const promise = new Promise((r) => (resolve = r));
-    const b = { promise, resolve, timer: null };
-    b.timer = setTimeout(() => {
-      if (this._barrier === b) this._endBarrier(false);
-    }, REFRESH_BARRIER_MS);
-    this._barrier = b;
-  }
-
-  _endBarrier(fresh) {
-    const b = this._barrier;
-    if (!b) return;
-    this._barrier = null;
-    clearTimeout(b.timer);
-    b.resolve(fresh);
+  /** A tap leaves the queue (sent, dropped, expired): a next / prev no longer counts as out. */
+  _tapSettled(tap, outcome) {
+    if (tap.body.cmd === "next" || tap.body.cmd === "prev") this._trackTapsOut = Math.max(0, this._trackTapsOut - 1);
+    tap.resolve(outcome);
   }
 
   async _pumpTaps() {
@@ -897,58 +823,47 @@ export class VolumioAdapter {
     this._tapInFlight = true;
     try {
       while (this._tapQueue.length) {
-        // Round 3: after an unknown outcome, a newly entered tap waits for the fresh state; none
-        // within REFRESH_BARRIER_MS -> the waiting taps are dropped (no toast).
-        if (this._barrier) {
-          const fresh = await this._barrier.promise;
-          if (!fresh) {
-            this._wt("no fresh state after the unknown outcome: waiting taps dropped");
-            this._dropWaitingTaps();
-            continue;
-          }
-        }
         const tap = this._tapQueue.shift();
-        if (!tap) continue;
-        if (Date.now() - tap.at > TAP_WAIT_MAX_MS) {
+        const cmd = tap.body.cmd;
+        if (Date.now() - tap.queuedAt > TAP_WAIT_MAX_MS) {
           // The user has moved on: no toast; the screen catches up with the real state.
-          this._wt(`tap ${tap.cmd} dropped (waited more than ${TAP_WAIT_MAX_MS}ms)`);
-          tap.resolve("expired");
-          this._tapDropped(tap.cmd);
+          this._wt(`tap ${cmd} dropped (waited more than ${TAP_WAIT_MAX_MS}ms)`);
+          this._tapSettled(tap, "expired");
+          this._tapDropped(cmd);
           this._requestState();
           continue;
         }
-        if (tap.cmd === "seek" && !this._seekStillValid(tap)) {
-          this._wt("seek dropped (the track may have changed since the tap)");
-          tap.resolve("dropped");
-          this._tapDropped(tap.cmd);
+        const sentSeq = this._pushSeq;
+        const { outcome, state, reason } = await this._sendTap(tap.body);
+        // Round 9: the device's queue was released by its 30 s cap before this tap ran
+        // (after_uncertain): kept in the debug trace.
+        this._wt(`tap ${cmd}: ${outcome}${reason ? ` (${reason})` : ""}`);
+        // The device's own state after the command: shown at once (round 5), unless a pushState
+        // came in since the tap was sent (round 6: never over newer socket state).
+        if (state && this._pushSeq === sentSeq) this._onDeviceState(state);
+        else if (!state && this._pushSeq === sentSeq && DEVICE_OUTCOMES.has(outcome)) this._requestState(); // neither source fresh
+        this._tapSettled(tap, outcome);
+        // ok / unchanged / timeout / stale are silent: the state shows the truth.
+        if (outcome === "ok" || outcome === "unchanged" || outcome === "timeout" || outcome === "stale") continue;
+        // Round 6: the device never started it (it waited too long in the device's queue).
+        if (outcome === "expired") {
+          this._tapDropped(cmd);
           continue;
         }
-        const epoch = tap.cmd === "next" || tap.cmd === "prev" ? this._bumpEpoch() : 0;
-        const outcome = await this._sendTap(tap.cmd, tap.value);
-        this._wt(`tap ${tap.cmd}: ${outcome}`);
-        tap.resolve(outcome);
-        // Round 4: every outcome of a track change (also a refusal) is known now: verify it.
-        if (epoch) this._outcomeKnown(epoch);
-        if (outcome === "ok") continue;
-        // Round 2: an unknown outcome (may have acted) stops the queue too: what waits was aimed at a
-        // state that may be gone; the screen catches up with fresh state first.
-        if (outcome === "auth" || outcome === "limited" || outcome === "unknown") this._dropWaitingTaps();
-        if (outcome === "unknown") {
-          this._startBarrier();
-          if (!this._stateReq) this._requestVerified(); // its reply releases the barrier
-        }
+        // What waits was aimed at a state that may be gone (unknown), or can't go (auth, limited).
+        if (outcome === "auth" || outcome === "limited" || outcome === "unknown" || outcome === "plugin_outdated") this._dropWaitingTaps();
         if (outcome === "auth") {
           if (this.onUnauthorized) this.onUnauthorized();
           continue;
         }
         if (this.onTapFailed) {
           try {
-            this.onTapFailed({ cmd: tap.cmd, outcome });
+            this.onTapFailed({ cmd, outcome });
           } catch (err) {
             console.error("[volumio-adapter] onTapFailed hook error:", err);
           }
         }
-        if (outcome !== "unknown" && !this._stateReq) this._requestState();
+        if (!state) this._requestState();
       }
     } finally {
       this._tapInFlight = false;
@@ -957,50 +872,115 @@ export class VolumioAdapter {
 
   _dropWaitingTaps() {
     for (const tap of this._tapQueue.splice(0)) {
-      this._wt(`tap ${tap.cmd}: dropped`);
-      tap.resolve("dropped");
-      this._tapDropped(tap.cmd);
+      this._wt(`tap ${tap.body.cmd}: dropped`);
+      this._tapSettled(tap, "dropped");
+      this._tapDropped(tap.body.cmd);
     }
   }
 
   /**
-   * The one request for a tap. A network error or the client timeout is "unknown": the request may
-   * have reached the device. The timer is the page's own (it covers reading the answer).
+   * Round 5: a tap's requests, all with the same body (same id): up to TAP_TRIES within
+   * TAP_BUDGET_MS, each bounded by TAP_TRY_MS. A try that may not have reached the device (network
+   * error, timeout, gateway trouble) is retried; the device runs the id once whichever try reaches
+   * it. Resolves { outcome, state }; "unknown" when no try got an answer.
    */
-  async _sendTap(cmd, value) {
-    const [url, init] = this._tapRequest(cmd, value);
+  async _sendTap(body) {
+    const start = Date.now();
+    let last = "unknown";
+    for (let n = 0; n < TAP_TRIES; n++) {
+      const left = TAP_BUDGET_MS - (Date.now() - start);
+      if (left <= 0) break;
+      if (n > 0) this._wt(`tap ${body.cmd}: retry ${n} (same id)`);
+      const r = await this._tapTry(body, Math.min(TAP_TRY_MS, left));
+      if (r.outcome !== "retry" && r.outcome !== "retry_not_delivered" && r.outcome !== "retry_busy") return r;
+      // Round 9: "busy" (the device's answer store is full of answers still inside their retry
+      // window) ran nothing and is not remembered: retried with the same id like not_delivered,
+      // but a budget that ends on it reports unknown (an earlier try may have reached the device).
+      last = r.outcome === "retry_not_delivered" && last !== "unknown_sent" ? "not_delivered" : "unknown_sent";
+      if (n + 1 < TAP_TRIES && TAP_BUDGET_MS - (Date.now() - start) > TAP_RETRY_GAP_MS) {
+        await new Promise((res) => setTimeout(res, TAP_RETRY_GAP_MS));
+      }
+    }
+    return { outcome: last === "not_delivered" ? "not_delivered" : "unknown", state: null };
+  }
+
+  /**
+   * One request. Resolves { outcome, state, reason? } or { outcome: "retry" | "retry_not_delivered" |
+   * "retry_busy" }.
+   * Round 6: the try's deadline covers the LAN port discovery too (same signal).
+   */
+  async _tapTry(body, ms) {
     const ctl = new AbortController();
-    const timer = setTimeout(() => ctl.abort(), TAP_TIMEOUT_MS);
+    const timer = setTimeout(() => ctl.abort(), ms);
     try {
+      const req = await this._tapRequest(body, ctl.signal);
+      if (!req) return { outcome: "retry_not_delivered" };
+      const [url, init] = req;
       const resp = await fetch(url, { ...init, cache: "no-store", signal: ctl.signal });
-      return await this._tapOutcome(resp);
+      let answer = null;
+      try {
+        answer = await resp.json();
+      } catch {
+        // not JSON
+      }
+      if (resp.status === 200 && answer && answer.id === body.id && DEVICE_OUTCOMES.has(answer.outcome)) {
+        if (answer.outcome === "refused" && answer.reason === "busy") return { outcome: "retry_busy" };
+        const st = answer.state;
+        const reason = typeof answer.reason === "string" ? answer.reason : undefined;
+        return { outcome: answer.outcome, state: st && typeof st === "object" && !Array.isArray(st) ? st : null, reason };
+      }
+      return { outcome: this._tapStatusOutcome(resp.status, answer) };
     } catch {
-      return "unknown";
+      return { outcome: "retry" };
     } finally {
       clearTimeout(timer);
     }
   }
 
-  /** LAN: Volumio's REST command API on the same origin as the socket (T70-T §2.4). Subclass override point. */
-  _tapRequest(cmd, value) {
-    // Round 2: a redirect is never followed (fetch rejects -> "unknown").
-    return [`${this._baseUrl}/api/v1/commands/?${tapQuery(cmd, value)}`, { method: "GET", credentials: "omit", redirect: "error" }];
+  /**
+   * LAN: the plugin's POST /api/tap on its Express port (discovered from cloud-config.json, the
+   * pairing path's discovery; same host, so the plugin's CORS rule admits a page on :3000 too).
+   * Subclass override point. null = not reachable right now (nothing was sent).
+   */
+  async _tapRequest(body, signal) {
+    const base = await this._cloudApiBase(signal);
+    if (!base) return null;
+    return [
+      `${base}/api/tap`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+        credentials: "omit",
+        redirect: "error",
+      },
+    ];
   }
 
   /**
-   * LAN: Volumio answers 200 {"response": "<cmd> Success"} once it processed the command, and
-   * 200 {"Error": ...} when it did not run it. Subclass override point.
+   * LAN: a non-answer status. 400 / 403 / 413 / 415 never reached a command (not_delivered); 404
+   * means a plugin without the tap route (round 6: plugin_outdated); anything else may be a
+   * passing fault: retry. Subclass override point.
    */
-  async _tapOutcome(resp) {
-    let body = null;
-    try {
-      body = await resp.json();
-    } catch {
-      // not JSON
+  _tapStatusOutcome(status) {
+    if (status === 404) return "plugin_outdated";
+    if (status === 400 || status === 403 || status === 413 || status === 415) return "not_delivered";
+    return "retry";
+  }
+
+  /**
+   * Round 5: the device's state from a tap answer, shown at once (it does not change the stale /
+   * verification marks of the socket).
+   */
+  _onDeviceState(data) {
+    data._receivedAt = new Date().toISOString();
+    this._state = data;
+    this._unavailable = false;
+    const next = normalizeState(this._state, this._baseUrl);
+    if (stateChanged(this._lastState, next)) {
+      this._lastState = next;
+      this._fireState(next);
     }
-    if (resp.status === 200 && typeof body?.response === "string" && body.response.endsWith(" Success")) return "ok";
-    if (body && typeof body === "object" && "Error" in body) return "refused";
-    return "unknown";
   }
 
   /**
@@ -1146,10 +1126,10 @@ export class VolumioAdapter {
    * when the config is unreachable, non-JSON (SPA fallback), or holds
    * an invalid port.
    */
-  async _cloudApiBase() {
+  async _cloudApiBase(signal) {
     if (this._cloudApiBaseUrl) return this._cloudApiBaseUrl;
     try {
-      const resp = await fetch("cloud-config.json");
+      const resp = await fetch("cloud-config.json", signal ? { signal } : undefined);
       if (!resp.ok) return null;
       const contentType = resp.headers.get("content-type") || "";
       if (!contentType.includes("application/json")) return null;
@@ -1410,7 +1390,6 @@ export class VolumioAdapter {
     // T70-W round 2: after a reconnect the stale mark lifts only with a pushState: bound the wait.
     this._afterCloseDelay = null;
     if (this._stale) this._awaitFresh();
-    else if (this._needState) this._requestVerified(); // round 4
   }
 
   _dispatchEvent(raw) {
@@ -1473,16 +1452,10 @@ export class VolumioAdapter {
     // clears the probe until the trailing check) cannot count a buffered pushState as fresh.
     const unverified =
       !!this._probeTimer || this._verifyPending || (!!this._ws && this._ws.readyState >= WS_CLOSING);
+    // Round 6/7: only a socket update accepted as fresh counts against a tap answer's state (a
+    // buffered pre-pong frame during the wake probe does not).
+    if (!unverified) this._pushSeq += 1;
     if (this._stale) this._wt(`pushState "${data.title || ""}"${this._pageHidden() ? " (page hidden)" : ""}${unverified ? " (before the probe's pong: not fresh)" : ""}`);
-    // Round 4: the reply to our state request, accepted as fresh (after any wake-probe check),
-    // verifies the epoch it was sent at and releases the refresh barrier. Nothing else does.
-    if (!unverified && this._stateReq && !this._pageHidden()) {
-      const req = this._stateReq;
-      clearTimeout(req.timer);
-      this._stateReq = null;
-      this._verifiedEpoch = Math.max(this._verifiedEpoch, req.epoch);
-      this._endBarrier(true);
-    }
     if (!unverified) {
       this._clearProbe(); // T70-W: alive, and fresh
       this._freshFailures = 0;
@@ -1497,8 +1470,6 @@ export class VolumioAdapter {
     // socket (T70-T). The socket's frames carry no ack; a send after the probe's pong reaches the
     // server typically within one round trip, but no bound is enforced.
     if (!unverified && this._stale && !this._pageHidden()) this._setStale(false);
-    // Round 4: a state request owed while the socket was not fresh goes now.
-    if (this._needState && !this._stale && !this._stateReq) this._requestVerified();
   }
 
   _onPushQueue(data) {
