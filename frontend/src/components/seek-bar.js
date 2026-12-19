@@ -14,6 +14,7 @@
  *   trackKey: string - identity of the shown track; a change cancels an interaction under way, so a
  *     seek never lands on a track the user did not see when they started
  *   tapFailures: number - T70-T: a failed tap -> the thumb returns to the shown position
+ *   seekDrops: number - a seek dropped before any request -> the thumb returns to the shown position
  *   collapse: boolean - take no room while hidden (Now Playing; the host's `active` attribute says
  *     whether it is shown); the full bar keeps its row so the bar does not change height
  *   stacked: boolean - track above, the two times under it (Now Playing); default is one row
@@ -24,7 +25,8 @@
  *   - pointerup sends exactly ONE seek, to the released position; pointercancel (or losing the
  *     pointer, Escape, a stale / track change) sends none; a tap is a drag of zero length;
  *   - after the release the thumb stays at the sought position (and keeps running from it) until the
- *     device's next state arrives, a failed tap, or 6 s;
+ *     device's next state arrives, a failed or dropped seek, or HOLD_MS (the adapter's tap budget
+ *     plus its longest queue wait, so a slow answer never snaps back and then jumps);
  *   - keyboard (role="slider"): arrows move +/-5 s on keydown (held keys repeat, the UI only); ONE
  *     seek per keyup, to the position shown.
  *
@@ -36,7 +38,7 @@ import { LitElement, html, css, nothing } from "lit";
 import { formatTime } from "../utils/format-utils.js";
 
 const KEY_STEP = 5;
-const HOLD_MS = 6000;
+const HOLD_MS = 13000; // adapter TAP_BUDGET_MS (8 s) + TAP_WAIT_MAX_MS (5 s)
 
 class VolumioSeekBar extends LitElement {
   static get properties() {
@@ -48,6 +50,7 @@ class VolumioSeekBar extends LitElement {
       stale: { type: Boolean, reflect: true },
       trackKey: { type: String, attribute: "track-key" },
       tapFailures: { type: Number },
+      seekDrops: { type: Number },
       collapse: { type: Boolean, reflect: true },
       stacked: { type: Boolean, reflect: true },
       _pos: { state: true },
@@ -95,7 +98,7 @@ class VolumioSeekBar extends LitElement {
         display: flex;
         align-items: center;
         cursor: pointer;
-        touch-action: none;
+        touch-action: pan-y; /* a vertical swipe scrolls (pointercancel: nothing sent) */
         outline: none;
         position: relative;
       }
@@ -211,6 +214,7 @@ class VolumioSeekBar extends LitElement {
     this.stale = false;
     this.trackKey = "";
     this.tapFailures = 0;
+    this.seekDrops = 0;
     this.collapse = false;
     this.stacked = false;
     this._pos = 0;
@@ -289,7 +293,7 @@ class VolumioSeekBar extends LitElement {
     // The device answered (a new state), a tap failed, or the state went stale: show the real position.
     if (
       this._held &&
-      (changed.has("position") || changed.has("positionUpdatedAt") || changed.has("duration") || changed.has("stale") || changed.has("playerState") || (changed.has("tapFailures") && changed.get("tapFailures") !== undefined))
+      (changed.has("position") || changed.has("positionUpdatedAt") || changed.has("duration") || changed.has("stale") || changed.has("playerState") || (changed.has("tapFailures") && changed.get("tapFailures") !== undefined) || (changed.has("seekDrops") && changed.get("seekDrops") !== undefined))
     ) {
       this._clearHold();
     }
@@ -344,12 +348,15 @@ class VolumioSeekBar extends LitElement {
   _onKeyDown(e) {
     if (e.key === "Escape" && (this._drag || this._key)) {
       e.preventDefault();
+      e.stopPropagation();
       this._cancel();
       return;
     }
     const step = e.key === "ArrowRight" || e.key === "ArrowUp" ? KEY_STEP : e.key === "ArrowLeft" || e.key === "ArrowDown" ? -KEY_STEP : 0;
-    if (!step || e.altKey || e.ctrlKey || e.metaKey) return;
+    if (!step || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
     e.preventDefault();
+    e.stopPropagation(); // the panel's window shortcuts must not act on the same key
+    if (e.repeat && !this._key) return; // a held key does not re-arm after a cancel
     if (!this._active || this.stale || this._drag) return;
     const base = this._key ? this._key.pos : Math.floor(this._pos);
     if (!this._key) this._clearHold();

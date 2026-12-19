@@ -105,6 +105,8 @@ class VolumioPanel extends LitElement {
       _toastUndoData: { type: Object, state: true },
       // T70-T: failed player taps so far (the player bar resyncs its volume thumb on a change)
       _tapFailures: { type: Number, state: true },
+      // T70-S: seek taps dropped before any request (the seek bar drops its post-release hold)
+      _seekDrops: { type: Number, state: true },
       // Queue panel state
       _queueConfirmClear: { type: Boolean, state: true },
       _queueSaveOpen: { type: Boolean, state: true },
@@ -717,6 +719,7 @@ class VolumioPanel extends LitElement {
     this._toastUndo = null;
     this._toastUndoData = null;
     this._tapFailures = 0;
+    this._seekDrops = 0;
     // Queue panel state
     this._queueConfirmClear = false;
     this._queueSaveOpen = false;
@@ -813,6 +816,7 @@ class VolumioPanel extends LitElement {
     // volume slider.
     this._adapter.onTapDropped = ({ cmd }) => {
       if (cmd === "volume") this._tapFailures += 1;
+      else if (cmd === "seek") this._seekDrops += 1;
     };
     // Standalone: connect immediately. HA mode connects in willUpdate
     // when hass arrives.
@@ -1085,6 +1089,7 @@ class VolumioPanel extends LitElement {
           .volumeEnabled=${s.volumeEnabled}
           .isFavorite=${this._isFavorite}
           .tapFailures=${this._tapFailures}
+          .seekDrops=${this._seekDrops}
           track-key="${this._trackKey(s)}"
           @volumio-command=${this._onCommand}
           @volumio-navigate=${this._onNavigate}
@@ -1232,6 +1237,7 @@ class VolumioPanel extends LitElement {
           player-state="${s.state}"
           ?stale=${!!this._adapter.stale}
           .tapFailures=${this._tapFailures}
+          .seekDrops=${this._seekDrops}
           title="${s.title}"
           artist="${s.artist}"
           album-art="${artUrl}"
@@ -1426,6 +1432,7 @@ class VolumioPanel extends LitElement {
             position-updated-at="${s.positionUpdatedAt}"
             track-key="${this._trackKey(s)}"
             .tapFailures=${this._tapFailures}
+            .seekDrops=${this._seekDrops}
             @volumio-command=${this._onCommand}
             @volumio-navigate=${this._onNavigate}
             @volumio-toggle-favorite=${this._onToggleFavorite}
@@ -3560,6 +3567,8 @@ class VolumioPanel extends LitElement {
   _onKeyDown(e) {
     const target = e.composedPath?.()?.[0] || e.target;
     if (target.tagName === "INPUT" || target.tagName === "TEXTAREA") return;
+    // T70-S: a focused control (the seek bar) already handled this key.
+    if (e.defaultPrevented) return;
     if (!this.isConnected) return;
 
     const s = this._adapter.getState();

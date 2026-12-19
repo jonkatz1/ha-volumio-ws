@@ -42,6 +42,7 @@ class VolumioNowPlaying extends LitElement {
       positionUpdatedAt: { type: String, attribute: "position-updated-at" },
       trackKey: { type: String, attribute: "track-key" },
       tapFailures: { type: Number },
+      seekDrops: { type: Number },
       _dominantColor: { type: String, state: true },
       _showLightbox: { type: Boolean, state: true },
     };
@@ -418,6 +419,7 @@ class VolumioNowPlaying extends LitElement {
     this.positionUpdatedAt = "";
     this.trackKey = "";
     this.tapFailures = 0;
+    this.seekDrops = 0;
     this._dominantColor = null;
     this._showLightbox = false;
     this._canvas = null;
@@ -497,6 +499,7 @@ class VolumioNowPlaying extends LitElement {
             position-updated-at="${this.positionUpdatedAt}"
             track-key="${this.trackKey}"
             .tapFailures=${this.tapFailures}
+            .seekDrops=${this.seekDrops}
           ></volumio-seek-bar>
 
           <div class="quality-row">

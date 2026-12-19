@@ -54,6 +54,7 @@ class VolumioPlayerBar extends LitElement {
       stale: { type: Boolean, reflect: true },
       // T70-T: bumped by the panel when a tap failed: the volume thumb goes back to the shown value.
       tapFailures: { type: Number },
+      seekDrops: { type: Number },
       trackKey: { type: String, attribute: "track-key" },
       _displayPosition: { type: Number, state: true },
       _miniVolOpen: { type: Boolean, state: true },
@@ -623,6 +624,7 @@ class VolumioPlayerBar extends LitElement {
     this.mini = false;
     this.stale = false;
     this.tapFailures = 0;
+    this.seekDrops = 0;
     this.trackKey = "";
     this._displayPosition = 0;
     this._rafId = null;
@@ -798,6 +800,7 @@ class VolumioPlayerBar extends LitElement {
               position-updated-at="${this.positionUpdatedAt}"
               track-key="${this.trackKey}"
               .tapFailures=${this.tapFailures}
+              .seekDrops=${this.seekDrops}
             ></volumio-seek-bar>
           </div>
         </div>
