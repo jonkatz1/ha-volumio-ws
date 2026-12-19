@@ -46,9 +46,18 @@ function volumio({ nextDelay = 1500, track = 1, queue = 10, mode = "normal" } = 
       if (mode === "stuck") { v.state = { ...v.state, status: "stop" }; return; }
       v.later(nextDelay, () => v.move(1));
     },
+    // Volumio's previous(): playing and no Previous in the last 3 s -> seek the track to 0
+    // (restart) and arm the 3 s window; otherwise go back a track (mode "volumio"). Mode
+    // "restart": always restarts (an older model without prevRestarts()).
     prev() {
       log("prev");
       if (mode === "restart") { v.state = { ...v.state, seek: 0 }; return; }
+      if (mode === "volumio" && v.state.status === "play" && !v.prevWindow) {
+        v.state = { ...v.state, seek: 0 };
+        v.prevWindow = true;
+        v.later(3000, () => { v.prevWindow = false; });
+        return;
+      }
       v.later(nextDelay, () => v.move(-1));
     },
     seek: (s) => { log("seek", s); v.state = { ...v.state, seek: s * 1000 }; },
@@ -56,6 +65,7 @@ function volumio({ nextDelay = 1500, track = 1, queue = 10, mode = "normal" } = 
     random: (b) => log("random", b),
     repeat: (b) => log("repeat", b)
   };
+  if (mode === "volumio") v.router.prevRestarts = () => v.state.status === "play" && !v.prevWindow;
   v.handler = new TapHandler({ router: v.router, now: v.now, sleep: (ms) => v.sleep(ms) });
   return v;
 }
@@ -151,6 +161,7 @@ test("bad commands / args / at -> 400 and no Volumio call", async () => {
     { id, cmd: "random", args: { value: 1 } }, { id, cmd: "repeat", args: { value: "true" } },
     { id, cmd: "seek", args: { value: 10 } }, { id, cmd: "seek", args: { value: 10 }, at: { uri: "a" } },
     { id, cmd: "seek", args: { value: 10 }, at: { uri: "a", position: -1 } }, { id, cmd: "seek", args: { value: 10 }, at: { uri: 5, position: 0 } },
+    { id, cmd: "seek", args: { value: 10 }, at: { uri: "", position: 0 } }, { id, cmd: "seek", args: { value: 10 }, at: { uri: "a", position: "0" } },
     { id, cmd: "seek", args: { value: 10 }, at: { uri: "a".repeat(2049), position: 0 } }, { id, cmd: "seek", args: { value: 86401 }, at: { uri: "a", position: 0 } }
   ];
   for (const b of bad) {
@@ -179,11 +190,12 @@ test("model: Volumio answers Next at once and moves 1.5 s later; two Nexts then 
   assert.deepEqual(v.calls, ["next", "next", "seek(60)"]);
 });
 
-test("ids are bounded (512) and expire after 10 min: a forgotten id runs again (documented residual)", async () => {
+test("finished ids are bounded (512) and expire after 10 min: a forgotten id runs again (documented residual)", async () => {
   const v = volumio();
   const first = tapId();
   await v.handler.handle({ id: first, cmd: "pause" });
   for (let i = 0; i < 512; i++) await v.handler.handle({ id: tapId(), cmd: "play" });
+  await new Promise((r) => setImmediate(r));
   assert.equal(v.handler.seen.size, 512);
   await v.handler.handle({ id: first, cmd: "pause" });
   assert.equal(v.calls.filter((c) => c === "pause").length, 2);
@@ -202,4 +214,106 @@ test("a Volumio call that rejects -> refused (the FIFO goes on)", async () => {
   assert.equal(r.body.outcome, "refused");
   const p = await v.handler.handle({ id: tapId(), cmd: "play" });
   assert.equal(p.body.outcome, "ok");
+});
+
+// ---- round 6 ----
+const flushAll = async () => { for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r)); };
+
+test("r6: a pending id is never evicted: 600 distinct ids pass while an early id is still queued; its retry joins it and it runs once", async () => {
+  const v = volumio({ nextDelay: 1500 });
+  v.handler.maxPending = 1000; // this case is about eviction, not admission
+  const early = tapId();
+  const first = v.handler.handle({ id: tapId(), cmd: "next" }); // occupies the FIFO
+  const queued = v.handler.handle({ id: early, cmd: "pause" });
+  const burst = [];
+  for (let i = 0; i < 600; i++) burst.push(v.handler.handle({ id: tapId(), cmd: "play" }));
+  const retry = v.handler.handle({ id: early, cmd: "pause" });
+  const all = await Promise.all([first, queued, retry, ...burst]);
+  assert.deepEqual(all[2], all[1]);
+  assert.equal(v.calls.filter((c) => c === "pause").length, 1);
+});
+
+test("r6: more than 16 pending -> refused (overloaded), not queued, never run", async () => {
+  const v = volumio({ nextDelay: 1500 });
+  const ps = [];
+  for (let i = 0; i < 16; i++) ps.push(v.handler.handle({ id: tapId(), cmd: i === 0 ? "next" : "play" }));
+  const over = await v.handler.handle({ id: tapId(), cmd: "pause" });
+  assert.equal(over.body.outcome, "refused");
+  assert.equal(over.body.reason, "overloaded");
+  await Promise.all(ps);
+  assert.equal(v.calls.includes("pause"), false);
+  assert.equal(v.calls.length, 16);
+});
+
+test("r6: a queued tap that waited more than 8 s to start -> expired, never runs; a retry of it stays expired", async () => {
+  const v = volumio({ mode: "stuck" }); // each next holds the FIFO for its 4 s deadline
+  const ns = [1, 2, 3].map(() => v.handler.handle({ id: tapId(), cmd: "next" })); // 12 s ahead of it
+  const id = tapId();
+  const late = v.handler.handle({ id, cmd: "pause" });
+  const r = await late;
+  await Promise.all(ns);
+  assert.equal(r.body.outcome, "expired");
+  assert.equal(v.calls.includes("pause"), false);
+  await flushAll();
+  const again = await v.handler.handle({ id, cmd: "pause" });
+  assert.equal(again.body.outcome, "expired");
+  assert.equal(v.calls.includes("pause"), false);
+});
+
+test("r6: TTL pruning after hits: a refreshed entry keeps its answer, an expired one behind it is pruned", async () => {
+  const v = volumio();
+  const a = tapId();
+  const b = tapId();
+  await v.handler.handle({ id: a, cmd: "pause" });
+  await flushAll();
+  await v.sleep(300_000);
+  await v.handler.handle({ id: b, cmd: "play" });
+  await flushAll();
+  await v.sleep(299_000);
+  await v.handler.handle({ id: a, cmd: "pause" }); // hit at 599 s: refreshed, moved to the end
+  await v.sleep(302_000); // b is 601 s old now, a 302 s
+  await v.handler.handle({ id: tapId(), cmd: "play" }); // prunes
+  assert.equal(v.handler.seen.has(b), false, "expired entry pruned (not skipped behind a refreshed one)");
+  assert.equal(v.handler.seen.has(a), true);
+  assert.equal(v.calls.filter((c) => c === "pause").length, 1);
+});
+
+test("r6: a Volumio call that never settles -> timeout at the 4 s deadline, and the queue continues", async () => {
+  const v = volumio();
+  v.router.pause = () => new Promise(() => {});
+  const t0 = Date.now();
+  const r = await v.handler.handle({ id: tapId(), cmd: "pause" });
+  const took = Date.now() - t0;
+  assert.equal(r.body.outcome, "timeout");
+  assert.ok(took >= 3900 && took < 5000, `took ${took} ms`);
+  const p = await v.handler.handle({ id: tapId(), cmd: "play" });
+  assert.equal(p.body.outcome, "ok");
+  const w = volumio();
+  w.router.next = () => new Promise(() => {});
+  const n = await w.handler.handle({ id: tapId(), cmd: "next" });
+  assert.equal(n.body.outcome, "timeout", "never unchanged for an unsettled call");
+});
+
+test("r6: double Previous within Volumio's 3 s window from 0.5 s into a track -> the previous track", async () => {
+  const v = volumio({ mode: "volumio", track: 3 });
+  v.state = { ...v.state, seek: 500 };
+  const t0 = v.now();
+  const r1 = await v.handler.handle({ id: tapId(), cmd: "prev" });
+  assert.equal(r1.body.outcome, "ok");
+  assert.equal(r1.body.state.uri, "track-3"); // restarted
+  assert.ok(v.now() - t0 < 1000, `first Previous finished after ${v.now() - t0} ms`);
+  await v.sleep(1000);
+  const r2 = await v.handler.handle({ id: tapId(), cmd: "prev" });
+  assert.equal(r2.body.outcome, "ok");
+  assert.equal(r2.body.state.uri, "track-2");
+});
+
+test("r6: seek on a track without a queue index: a matching uri runs, another uri -> stale", async () => {
+  const v = volumio();
+  v.state = { ...v.state, uri: "http://radio/stream", position: undefined };
+  const ok = await v.handler.handle({ id: tapId(), cmd: "seek", args: { value: 10 }, at: { uri: "http://radio/stream", position: null } });
+  assert.equal(ok.body.outcome, "ok");
+  const stale = await v.handler.handle({ id: tapId(), cmd: "seek", args: { value: 10 }, at: { uri: "http://radio/other", position: null } });
+  assert.equal(stale.body.outcome, "stale");
+  assert.deepEqual(v.calls, ["seek(10)"]);
 });

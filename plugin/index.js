@@ -151,6 +151,12 @@ ControllerLitGUI.prototype._tapRouter = function () {
     pause: function () { return r().volumioPause(); },
     next: function () { return r().volumioNext(); },
     prev: function () { return r().volumioPrevious(); },
+    // Round 6: Volumio's own Previous branch (statemachine.js previous(): playing, not volatile,
+    // no second Previous within 3 s -> it seeks the track to 0 instead of going back a track).
+    prevRestarts: function () {
+      var sm = r().stateMachine;
+      return !!sm && sm.currentStatus === 'play' && !sm.isVolatile && !sm.previousTrackonPrev;
+    },
     seek: function (sec) { return r().volumioSeek(sec); },
     volume: function (v) { return r().volumiosetvolume(v); },
     random: function (b) { return r().volumioRandom(b); },
@@ -276,7 +282,8 @@ ControllerLitGUI.prototype._startExpress = function () {
 
   // Parse JSON request bodies for the cloud API routes below. Mounted
   // before the routes (which read req.body) and before the SPA fallback.
-  app.use(express.json());
+  // Round 6: bodies are small (pair codes, taps); 4 KiB bounds /api/tap like the Worker's cap.
+  app.use(express.json({ limit: '4kb' }));
 
   // CORS for the /api routes. The same ui dir is also served by
   // Volumio's :3000, so a page from that origin must be able to call

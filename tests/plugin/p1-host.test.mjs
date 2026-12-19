@@ -505,3 +505,10 @@ test("tap: onStart registers the litgui-tap pluginEndpoint; onStop removes it", 
   assert.deepEqual(added, [{ endpoint: "litgui-tap", type: "user_interface", name: "litgui", method: "tapEndpoint" }]);
   assert.deepEqual(removed, [{ endpoint: "litgui-tap" }]);
 });
+
+test("tap (r6): a body over 4 KiB -> 413, nothing runs", async () => {
+  const body = JSON.stringify({ id: tapId(), cmd: "pause", pad: "x".repeat(4200) });
+  const r = await tap("localhost", body);
+  assert.equal(r.status, 413, r.body.slice(0, 80));
+  assert.deepEqual(volumioCalls, []);
+});

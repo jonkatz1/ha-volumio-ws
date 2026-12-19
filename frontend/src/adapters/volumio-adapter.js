@@ -67,7 +67,7 @@ const TAP_BUDGET_MS = 8000;       // all tries of one tap
 const TAP_RETRY_GAP_MS = 250;
 const TAP_WAIT_MAX_MS = 5000;     // a tap that waited longer than this (wall clock) is dropped
 const TAP_QUEUE_MAX = 8;          // waiting taps; a tap beyond this is dropped
-const DEVICE_OUTCOMES = new Set(["ok", "unchanged", "timeout", "stale", "refused"]);
+const DEVICE_OUTCOMES = new Set(["ok", "unchanged", "timeout", "stale", "refused", "expired"]);
 // T70-T round 2: the values a tap may carry (anything else is dropped before any request).
 const TAP_VALUE = {
   seek: (v) => Number.isInteger(v) && v >= 0 && v <= 86400,
@@ -298,6 +298,9 @@ export class VolumioAdapter {
     this._unavailable = false;
     this._tapQueue = [];              // T70-T: waiting taps { cmd, value, at, uri, pos, resolve }
     this._tapInFlight = false;
+    // Round 6: pushStates received so far; a tap answer's state is shown only if none arrived
+    // after the tap was sent (the socket then already shows something newer).
+    this._pushSeq = 0;
     // Round 5: a next / prev from this page is waiting or in flight: a seek tapped now is dropped
     // (the one browser rule; the device checks every seek against its tap-time track).
     this._trackTapsOut = 0;
@@ -766,12 +769,14 @@ export class VolumioAdapter {
           return;
         }
         const s = this._state;
-        if (!s || typeof s.uri !== "string" || !Number.isInteger(s.position) || s.position < 0) {
+        // Round 6: a track without a queue index (webradio, some services) goes with position
+        // null; the device then matches on the uri alone. Without a uri nothing can be checked.
+        if (!s || typeof s.uri !== "string" || s.uri === "") {
           this._tapDropped(cmd);
           resolve("dropped");
           return;
         }
-        at = { uri: s.uri, position: s.position };
+        at = { uri: s.uri, position: Number.isInteger(s.position) && s.position >= 0 ? s.position : null };
       }
       const kind = TAP_KIND[cmd];
       if (kind) {
@@ -828,15 +833,22 @@ export class VolumioAdapter {
           this._requestState();
           continue;
         }
+        const sentSeq = this._pushSeq;
         const { outcome, state } = await this._sendTap(tap.body);
         this._wt(`tap ${cmd}: ${outcome}`);
-        // The device's own state after the command: shown at once (round 5).
-        if (state) this._onDeviceState(state);
+        // The device's own state after the command: shown at once (round 5), unless a pushState
+        // came in since the tap was sent (round 6: never over newer socket state).
+        if (state && this._pushSeq === sentSeq) this._onDeviceState(state);
         this._tapSettled(tap, outcome);
         // ok / unchanged / timeout / stale are silent: the state shows the truth.
         if (outcome === "ok" || outcome === "unchanged" || outcome === "timeout" || outcome === "stale") continue;
+        // Round 6: the device never started it (it waited too long in the device's queue).
+        if (outcome === "expired") {
+          this._tapDropped(cmd);
+          continue;
+        }
         // What waits was aimed at a state that may be gone (unknown), or can't go (auth, limited).
-        if (outcome === "auth" || outcome === "limited" || outcome === "unknown") this._dropWaitingTaps();
+        if (outcome === "auth" || outcome === "limited" || outcome === "unknown" || outcome === "plugin_outdated") this._dropWaitingTaps();
         if (outcome === "auth") {
           if (this.onUnauthorized) this.onUnauthorized();
           continue;
@@ -886,14 +898,17 @@ export class VolumioAdapter {
     return { outcome: last === "not_delivered" ? "not_delivered" : "unknown", state: null };
   }
 
-  /** One request. Resolves { outcome, state } or { outcome: "retry" | "retry_not_delivered" }. */
+  /**
+   * One request. Resolves { outcome, state } or { outcome: "retry" | "retry_not_delivered" }.
+   * Round 6: the try's deadline covers the LAN port discovery too (same signal).
+   */
   async _tapTry(body, ms) {
-    const req = await this._tapRequest(body);
-    if (!req) return { outcome: "retry_not_delivered" };
-    const [url, init] = req;
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), ms);
     try {
+      const req = await this._tapRequest(body, ctl.signal);
+      if (!req) return { outcome: "retry_not_delivered" };
+      const [url, init] = req;
       const resp = await fetch(url, { ...init, cache: "no-store", signal: ctl.signal });
       let answer = null;
       try {
@@ -918,8 +933,8 @@ export class VolumioAdapter {
    * pairing path's discovery; same host, so the plugin's CORS rule admits a page on :3000 too).
    * Subclass override point. null = not reachable right now (nothing was sent).
    */
-  async _tapRequest(body) {
-    const base = await this._cloudApiBase();
+  async _tapRequest(body, signal) {
+    const base = await this._cloudApiBase(signal);
     if (!base) return null;
     return [
       `${base}/api/tap`,
@@ -934,11 +949,13 @@ export class VolumioAdapter {
   }
 
   /**
-   * LAN: a non-answer status. 400 / 403 / 415 never reached a command (not_delivered); anything
-   * else may be a passing fault: retry. Subclass override point.
+   * LAN: a non-answer status. 400 / 403 / 413 / 415 never reached a command (not_delivered); 404
+   * means a plugin without the tap route (round 6: plugin_outdated); anything else may be a
+   * passing fault: retry. Subclass override point.
    */
   _tapStatusOutcome(status) {
-    if (status === 400 || status === 403 || status === 404 || status === 415) return "not_delivered";
+    if (status === 404) return "plugin_outdated";
+    if (status === 400 || status === 403 || status === 413 || status === 415) return "not_delivered";
     return "retry";
   }
 
@@ -1100,10 +1117,10 @@ export class VolumioAdapter {
    * when the config is unreachable, non-JSON (SPA fallback), or holds
    * an invalid port.
    */
-  async _cloudApiBase() {
+  async _cloudApiBase(signal) {
     if (this._cloudApiBaseUrl) return this._cloudApiBaseUrl;
     try {
-      const resp = await fetch("cloud-config.json");
+      const resp = await fetch("cloud-config.json", signal ? { signal } : undefined);
       if (!resp.ok) return null;
       const contentType = resp.headers.get("content-type") || "";
       if (!contentType.includes("application/json")) return null;
@@ -1412,6 +1429,7 @@ export class VolumioAdapter {
 
   _onPushState(data) {
     if (!data || typeof data !== "object") return;
+    this._pushSeq += 1; // round 6
     // Stamp arrival time — used by progress interpolation in player-bar.
     data._receivedAt = new Date().toISOString();
     this._state = data;

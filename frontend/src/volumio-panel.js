@@ -799,7 +799,9 @@ class VolumioPanel extends LitElement {
       this._showToast(
         outcome === "unknown"
           ? "Your player didn't answer. Check what's playing."
-          : "Couldn't reach your player."
+          : outcome === "plugin_outdated"
+            ? "Update the LitGUI plugin on your player"
+            : "Couldn't reach your player."
       );
       this._tapFailures += 1;
     };
