@@ -12,6 +12,8 @@
  *   isFavorite: boolean
  *   stale: boolean - T70-W: state may be out of date (page slept / socket dropped); dims the
  *     view and shows "Updating…" until fresh state arrives
+ *   duration, position, positionUpdatedAt, trackKey, tapFailures: T70-S — feed the seek bar under the
+ *     track info (hidden without a duration, e.g. streams, or when nothing is playing)
  *
  * Events:
  *   volumio-command: { command, value }
@@ -21,6 +23,7 @@
 import { LitElement, html, css } from "lit";
 import "./quality-badge.js";
 import "./source-badge.js";
+import "./seek-bar.js";
 
 class VolumioNowPlaying extends LitElement {
   static get properties() {
@@ -34,6 +37,11 @@ class VolumioNowPlaying extends LitElement {
       source: { type: String },
       isFavorite: { type: Boolean, attribute: "is-favorite" },
       stale: { type: Boolean, reflect: true },
+      duration: { type: Number },
+      position: { type: Number },
+      positionUpdatedAt: { type: String, attribute: "position-updated-at" },
+      trackKey: { type: String, attribute: "track-key" },
+      tapFailures: { type: Number },
       _dominantColor: { type: String, state: true },
       _showLightbox: { type: Boolean, state: true },
     };
@@ -45,7 +53,10 @@ class VolumioNowPlaying extends LitElement {
         display: block;
         height: 100%;
         position: relative;
-        overflow: hidden;
+        /* T70-S: the seek bar makes the content taller; on a short viewport (landscape phone) it
+           scrolls instead of being cut off. */
+        overflow-x: hidden;
+        overflow-y: auto;
       }
 
       .container {
@@ -57,6 +68,7 @@ class VolumioNowPlaying extends LitElement {
         padding: var(--volumio-space-xl, 32px);
         position: relative;
         z-index: 1;
+        box-sizing: border-box;
       }
 
       /* T70-W: stale state (page slept / socket dropped) until fresh state arrives */
@@ -245,6 +257,42 @@ class VolumioNowPlaying extends LitElement {
         text-decoration: underline;
       }
 
+      volumio-seek-bar {
+        width: 100%;
+        margin-bottom: var(--volumio-space-md, 16px);
+      }
+
+      @media (max-height: 520px) {
+        /* a short viewport (landscape phone): cover on the left, info and seek bar on the right,
+           so the seek bar stays on screen without scrolling */
+        .container {
+          flex-direction: row;
+          gap: var(--volumio-space-lg, 24px);
+          padding: var(--volumio-space-sm, 8px) var(--volumio-space-md, 16px);
+        }
+        .art-container {
+          flex: none;
+          width: auto;
+          min-width: 0;
+          height: 34vh;
+          max-height: 160px;
+          margin-bottom: 0;
+        }
+        .info {
+          flex: 1;
+          min-width: 0;
+          max-width: 400px;
+        }
+        .title-row { margin-bottom: 2px; }
+        .track-title { font-size: 20px; }
+        .track-artist { font-size: 15px; }
+        .track-album { font-size: 13px; margin-bottom: 4px; }
+        volumio-seek-bar {
+          --volumio-seek-hit: 32px;
+          margin-bottom: 4px;
+        }
+      }
+
       .quality-row {
         display: flex;
         align-items: center;
@@ -365,6 +413,11 @@ class VolumioNowPlaying extends LitElement {
     this.source = "";
     this.isFavorite = false;
     this.stale = false;
+    this.duration = 0;
+    this.position = 0;
+    this.positionUpdatedAt = "";
+    this.trackKey = "";
+    this.tapFailures = 0;
     this._dominantColor = null;
     this._showLightbox = false;
     this._canvas = null;
@@ -433,6 +486,18 @@ class VolumioNowPlaying extends LitElement {
           ${this.album ? html`
             <div class="track-album" @click=${this._goToAlbum}>${this.album}</div>
           ` : ""}
+
+          <volumio-seek-bar
+            stacked
+            collapse
+            player-state="${this.playerState}"
+            ?stale=${this.stale}
+            .duration=${this.duration}
+            .position=${this.position}
+            position-updated-at="${this.positionUpdatedAt}"
+            track-key="${this.trackKey}"
+            .tapFailures=${this.tapFailures}
+          ></volumio-seek-bar>
 
           <div class="quality-row">
             <volumio-quality-badge .quality=${this.quality} size="large"></volumio-quality-badge>

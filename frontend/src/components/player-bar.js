@@ -18,6 +18,10 @@
  *   volumeEnabled: boolean - whether volume control is available
  *   stale: boolean - T70-W: state may be out of date (page slept / socket dropped); dims the
  *     track, shows "Updating…" and freezes the progress interpolation until fresh state arrives
+ *   trackKey: string - T70-S: identity of the shown track (the seek bar cancels a drag when it changes)
+ *
+ * The full bar's progress row is a <volumio-seek-bar> (drag / tap / keys, one seek per gesture); the
+ * mini bar's progress line is display-only.
  *
  * Events:
  *   volumio-command: { command, value }
@@ -26,6 +30,7 @@
 import { LitElement, html, css } from "lit";
 import "./quality-badge.js";
 import "./source-badge.js";
+import "./seek-bar.js";
 
 class VolumioPlayerBar extends LitElement {
   static get properties() {
@@ -49,8 +54,8 @@ class VolumioPlayerBar extends LitElement {
       stale: { type: Boolean, reflect: true },
       // T70-T: bumped by the panel when a tap failed: the volume thumb goes back to the shown value.
       tapFailures: { type: Number },
+      trackKey: { type: String, attribute: "track-key" },
       _displayPosition: { type: Number, state: true },
-      _isDragging: { type: Boolean, state: true },
       _miniVolOpen: { type: Boolean, state: true },
       _miniMenuOpen: { type: Boolean, state: true },
     };
@@ -217,57 +222,7 @@ class VolumioPlayerBar extends LitElement {
       }
 
       .progress-row {
-        display: flex;
-        align-items: center;
         width: 100%;
-        gap: 6px;
-      }
-
-      .time-label {
-        font-size: 11px;
-        color: var(--secondary-text-color);
-        min-width: 36px;
-        text-align: center;
-        font-variant-numeric: tabular-nums;
-      }
-
-      .progress-track {
-        flex: 1;
-        height: 4px;
-        background: var(--divider-color, rgba(255,255,255,0.15));
-        border-radius: 2px;
-        cursor: pointer;
-        position: relative;
-        transition: height 0.1s;
-      }
-
-      .progress-track:hover {
-        height: 6px;
-      }
-
-      .progress-fill {
-        height: 100%;
-        background: var(--primary-color, #03a9f4);
-        border-radius: 2px;
-        transition: none;
-        position: relative;
-      }
-
-      .progress-thumb {
-        position: absolute;
-        right: -6px;
-        top: 50%;
-        transform: translateY(-50%);
-        width: 12px;
-        height: 12px;
-        border-radius: 50%;
-        background: var(--primary-color, #03a9f4);
-        opacity: 0;
-        transition: opacity 0.1s;
-      }
-
-      .progress-track:hover .progress-thumb {
-        opacity: 1;
       }
 
       /* ── Right section (quality, volume) ────────── */
@@ -628,7 +583,7 @@ class VolumioPlayerBar extends LitElement {
       :host([stale]) .art,
       :host([stale]) .art-placeholder,
       :host([stale]) .track-title,
-      :host([stale]) .progress-row,
+      :host([stale]) .progress-row volumio-seek-bar,
       :host([stale]) .mini-art,
       :host([stale]) .mini-title,
       :host([stale]) .mini-progress {
@@ -668,8 +623,8 @@ class VolumioPlayerBar extends LitElement {
     this.mini = false;
     this.stale = false;
     this.tapFailures = 0;
+    this.trackKey = "";
     this._displayPosition = 0;
-    this._isDragging = false;
     this._rafId = null;
     this._miniVolOpen = false;
     this._miniMenuOpen = false;
@@ -689,9 +644,7 @@ class VolumioPlayerBar extends LitElement {
 
   updated(changed) {
     if (changed.has("position") || changed.has("positionUpdatedAt") || changed.has("playerState")) {
-      if (!this._isDragging) {
-        this._displayPosition = this.position || 0;
-      }
+      this._displayPosition = this.position || 0;
     }
     // T70-W round 2: fresh state after stale -> the sliders show it, even when the volume value is
     // unchanged (Lit leaves a user-moved thumb alone if the bound value did not change).
@@ -719,7 +672,8 @@ class VolumioPlayerBar extends LitElement {
   _startProgressAnimation() {
     const tick = () => {
       // T70-W: frozen while stale — resumes from the fresh seek when the next state arrives.
-      if (this.playerState === "playing" && !this._isDragging && this.positionUpdatedAt && !this.stale) {
+      // T70-S: only the mini bar's progress line reads this; the full bar's seek bar runs its own.
+      if (this.mini && this.playerState === "playing" && this.positionUpdatedAt && !this.stale) {
         const updatedAt = new Date(this.positionUpdatedAt).getTime();
         const elapsed = (Date.now() - updatedAt) / 1000;
         const interpolated = (this.position || 0) + elapsed;
@@ -766,9 +720,6 @@ class VolumioPlayerBar extends LitElement {
     }
 
     const isPlaying = this.playerState === "playing";
-    const progressPct = this.duration > 0
-      ? Math.min(100, (this._displayPosition / this.duration) * 100)
-      : 0;
 
     const repeatIcon = this.repeat === "one" ? "mdi:repeat-once" : "mdi:repeat";
     const repeatActive = this.repeat !== "off";
@@ -839,21 +790,15 @@ class VolumioPlayerBar extends LitElement {
           </div>
 
           <div class="progress-row">
-            <span class="time-label">${this._formatTime(this._displayPosition)}</span>
-            <div
-              class="progress-track"
-              @click=${this._onProgressClick}
-              aria-label="Playback progress: ${this._formatTime(this._displayPosition)} of ${this._formatTime(this.duration)}"
-              role="slider"
-              aria-valuemin="0"
-              aria-valuemax="${this.duration || 0}"
-              aria-valuenow="${Math.floor(this._displayPosition)}"
-            >
-              <div class="progress-fill" style="width: ${progressPct}%">
-                <div class="progress-thumb"></div>
-              </div>
-            </div>
-            <span class="time-label">${this._formatTime(this.duration)}</span>
+            <volumio-seek-bar
+              player-state="${this.playerState}"
+              ?stale=${this.stale}
+              .duration=${this.duration}
+              .position=${this.position}
+              position-updated-at="${this.positionUpdatedAt}"
+              track-key="${this.trackKey}"
+              .tapFailures=${this.tapFailures}
+            ></volumio-seek-bar>
           </div>
         </div>
 
@@ -999,15 +944,6 @@ class VolumioPlayerBar extends LitElement {
     this._command("repeat_set", next);
   }
 
-  _onProgressClick(e) {
-    // T70-T (T10): inert while "Updating…": the shown track may not be the playing one.
-    if (this.stale) return;
-    const rect = e.currentTarget.getBoundingClientRect();
-    const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    const seekTo = Math.floor(pct * (this.duration || 0));
-    this._command("seek", seekTo);
-  }
-
   _onVolumeInput(e) {
     // Live preview while dragging (no command yet). Round 3: a drag is under way.
     this._volDragging = true;
@@ -1057,14 +993,6 @@ class VolumioPlayerBar extends LitElement {
     placeholder.className = "art-placeholder";
     placeholder.innerHTML = '<litgui-icon icon="mdi:music-note"></litgui-icon>';
     e.target.parentNode.insertBefore(placeholder, e.target);
-  }
-
-  _formatTime(seconds) {
-    if (!seconds || seconds <= 0) return "0:00";
-    const s = Math.floor(seconds);
-    const m = Math.floor(s / 60);
-    const sec = s % 60;
-    return `${m}:${sec.toString().padStart(2, "0")}`;
   }
 }
 

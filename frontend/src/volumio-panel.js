@@ -184,6 +184,9 @@ class VolumioPanel extends LitElement {
         }
 
         .center-zone {
+          /* T70-S: always the 1fr column; with the left and right zones hidden (a landscape phone) it
+             used to fall into the first, auto-sized column and shrink to its content. */
+          grid-column: 2;
           overflow-y: auto;
           overflow-x: hidden;
           min-width: 0;
@@ -1082,6 +1085,7 @@ class VolumioPanel extends LitElement {
           .volumeEnabled=${s.volumeEnabled}
           .isFavorite=${this._isFavorite}
           .tapFailures=${this._tapFailures}
+          track-key="${this._trackKey(s)}"
           @volumio-command=${this._onCommand}
           @volumio-navigate=${this._onNavigate}
           @volumio-toggle-favorite=${this._onToggleFavorite}
@@ -1134,6 +1138,11 @@ class VolumioPanel extends LitElement {
     if (this._activeView === "album-detail" || this._activeView === "artist-detail") return true;
     if (this._browseStack.length >= 1) return true;
     return false;
+  }
+
+  /** T70-S: identity of the shown track; the seek bar cancels a drag when it changes. */
+  _trackKey(s) {
+    return `${s.uri ?? ""}|${s.queuePosition ?? ""}`;
   }
 
   // Mirrors the breadcrumb ternary's condition so visibility and the
@@ -1412,6 +1421,11 @@ class VolumioPanel extends LitElement {
             .quality=${qualityInfo}
             source="${s.source}"
             .isFavorite=${this._isFavorite}
+            .duration=${s.duration}
+            .position=${s.position}
+            position-updated-at="${s.positionUpdatedAt}"
+            track-key="${this._trackKey(s)}"
+            .tapFailures=${this._tapFailures}
             @volumio-command=${this._onCommand}
             @volumio-navigate=${this._onNavigate}
             @volumio-toggle-favorite=${this._onToggleFavorite}
