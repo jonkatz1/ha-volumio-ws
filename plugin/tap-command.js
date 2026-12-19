@@ -517,7 +517,8 @@ TapHandler.prototype._watch = function (pre, preId, branch, report) {
       // Round 12: against a branchInfo baseline, only a snapshot with an integer queue index can show a
       // change (a missing / null position never counts as one).
       var changed = preId !== null && (!branch.fromInfo ? id !== preId :
-        Number.isInteger(s.position) && (s.position !== pre.position || (typeof pre.uri === 'string' && s.uri !== pre.uri)));
+        Number.isInteger(s.position) && (s.position !== pre.position ||
+          (typeof pre.uri === 'string' && typeof s.uri === 'string' && s.uri !== pre.uri))); // uri only when both have one
       if (reactedAt === null && (!pre || changed || s.status !== pre.status ||
           (typeof s.seek === 'number' && typeof pre.seek === 'number' && s.seek + 1000 < pre.seek))) reactedAt = now;
       var end;

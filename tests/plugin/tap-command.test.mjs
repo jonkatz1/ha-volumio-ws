@@ -801,3 +801,15 @@ test("r12: a branchInfo baseline with a queue index; a later snapshot with posit
   assert.equal(r1.body.outcome, "timeout", "a missing queue index never counts as a change");
 });
 
+test("r12b: a branchInfo baseline with a uri; a later snapshot at the same index without a uri is not a change", async () => {
+  const v = volumio();
+  v.state = { ...v.state, status: "play", uri: "track-3", position: 2 };
+  let failFirst = true;
+  const getState = v.router.getState;
+  v.router.getState = () => { if (failFirst) { failFirst = false; throw new Error("busy"); } return getState(); };
+  v.router.branchInfo = () => info({ status: "play", position: 2, uri: "track-3" });
+  v.router.next = () => { v.calls.push("next"); v.later(100, () => { v.state = { ...v.state, uri: null }; }); };
+  const r1 = await v.drive(v.handler.handle({ id: tapId(), cmd: "next" }));
+  assert.equal(r1.body.outcome, "timeout", "a missing uri never counts as a change");
+});
+
