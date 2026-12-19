@@ -1,4 +1,5 @@
 // T72 P-1: Host allowlist on /api + 415 on non-JSON /api/pair.
+// T70-T round 5: the same rules on /api/tap, and the pluginEndpoint registration.
 //
 // Runs the REAL plugin/index.js Express app. The plugin is copied into
 // a scratch dir under LITGUI_PLUGIN_DEPS (a dir whose node_modules holds
@@ -34,6 +35,20 @@ let port;
 let statusFile;
 let pairDir;
 let apiBaseFile;
+let Controller_;
+// T70-T round 5: the Volumio calls a tap may make, logged.
+const volumioCalls = [];
+const fakeVolumio = {
+  volumioGetState: () => ({ status: "play", uri: "track-1", position: 0, seek: 1000, duration: 300 }),
+  volumioPause: () => volumioCalls.push("pause"),
+  volumioPlay: () => volumioCalls.push("play"),
+  volumioSeek: (s) => volumioCalls.push(`seek(${s})`),
+  volumiosetvolume: (v) => volumioCalls.push(`volume(${v})`),
+};
+let tapSeq = 0;
+const tapId = () => `p1tap${String(++tapSeq).padStart(17, "0")}`;
+const tap = (host, body, contentType = "application/json") =>
+  request({ method: "POST", urlPath: "/api/tap", host, contentType, body: typeof body === "string" ? body : JSON.stringify(body) });
 // The real drop file as this host resolves it (C:\var\lib\... on
 // Windows): must be no more present after the suite than before.
 const REAL_CODE_FILE = path.resolve("/var/lib/litgui-pair/code");
@@ -92,8 +107,9 @@ before(async () => {
   const require = createRequire(path.join(scratch, "index.js"));
   const Controller = require(path.join(scratch, "index.js"));
   const noop = () => {};
+  Controller_ = Controller;
   controller = new Controller({
-    coreCommand: { registerThirdPartyUI: noop, sharedVars: { get: () => "en" } },
+    coreCommand: { registerThirdPartyUI: noop, sharedVars: { get: () => "en" }, ...fakeVolumio },
     logger: { info: noop, warn: noop, error: noop },
     configManager: {},
   });
@@ -427,4 +443,65 @@ test("non-/api routes are not Host-gated (UI still served)", async () => {
   const r = await request({ urlPath: "/playback", host: "volumio.lan:7777" });
   assert.equal(r.status, 200);
   assert.match(r.headers["content-type"], /text\/html/);
+});
+
+// ---- T70-T round 5: /api/tap (LAN) and the pluginEndpoint method (cloud) ----
+test("tap: disallowed Host -> 403, nothing runs", async () => {
+  const r = await tap("evil.example", { id: tapId(), cmd: "pause" });
+  assert.equal(r.status, 403, r.body);
+  assert.deepEqual(volumioCalls, []);
+});
+
+test("tap: text/plain and form bodies -> 415, nothing runs", async () => {
+  for (const ct of ["text/plain", "application/x-www-form-urlencoded"]) {
+    const r = await tap("localhost", JSON.stringify({ id: tapId(), cmd: "pause" }), ct);
+    assert.equal(r.status, 415, r.body);
+  }
+  assert.deepEqual(volumioCalls, []);
+});
+
+test("tap: bad command -> 400 bad_command, nothing runs", async () => {
+  const r = await tap("localhost", { id: tapId(), cmd: "stop" });
+  assert.equal(r.status, 400, r.body);
+  assert.deepEqual(JSON.parse(r.body), { error: "bad_command" });
+  assert.deepEqual(volumioCalls, []);
+});
+
+test("tap: allowed Host + JSON -> 200 { id, outcome, state }; a repeated id runs once", async () => {
+  const id = tapId();
+  const r = await tap("192.168.0.26:7777", { id, cmd: "pause" });
+  assert.equal(r.status, 200, r.body);
+  const b = JSON.parse(r.body);
+  assert.equal(b.id, id);
+  assert.equal(b.outcome, "ok");
+  assert.equal(b.state.uri, "track-1");
+  const again = await tap("192.168.0.26:7777", { id, cmd: "pause" });
+  assert.deepEqual(JSON.parse(again.body), b);
+  assert.deepEqual(volumioCalls, ["pause"]);
+  volumioCalls.length = 0;
+});
+
+test("tap: pluginEndpoint method resolves the answer; a bad tap rejects bad_command", async () => {
+  const id = tapId();
+  const b = await controller.tapEndpoint({ id, cmd: "seek", args: { value: 10 }, at: { uri: "track-1", position: 0 } });
+  assert.equal(b.outcome, "ok");
+  await assert.rejects(controller.tapEndpoint({ id: tapId(), cmd: "seek", args: { value: 10 } }), (e) => e === "bad_command");
+  assert.deepEqual(volumioCalls, ["seek(10)"]);
+  volumioCalls.length = 0;
+});
+
+test("tap: onStart registers the litgui-tap pluginEndpoint; onStop removes it", async () => {
+  const added = [];
+  const removed = [];
+  const noop = () => {};
+  const c = new Controller_({
+    coreCommand: { registerThirdPartyUI: noop, addPluginRestEndpoint: (d) => added.push(d), removePluginRestEndpoint: (d) => removed.push(d), ...fakeVolumio },
+    logger: { info: noop, warn: noop, error: noop },
+    configManager: {},
+  });
+  c.port = await freePort();
+  await c.onStart();
+  await c.onStop();
+  assert.deepEqual(added, [{ endpoint: "litgui-tap", type: "user_interface", name: "litgui", method: "tapEndpoint" }]);
+  assert.deepEqual(removed, [{ endpoint: "litgui-tap" }]);
 });

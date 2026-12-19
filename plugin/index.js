@@ -32,8 +32,12 @@ var fs = require('fs');
 var crypto = require('crypto');
 var net = require('net');
 var os = require('os');
+var TapHandler = require('./tap-command.js').TapHandler;
 
 var DEFAULT_PORT = 7777;
+// T70-T round 5: Volumio's POST /api/v1/pluginEndpoint {endpoint: TAP_ENDPOINT, data} reaches
+// tapEndpoint() (the cloud path through the tunnel-auth Worker); the LAN page posts to /api/tap.
+var TAP_ENDPOINT = 'litgui-tap';
 
 var PAIR_DIR = '/var/lib/litgui-pair';
 var STATUS_FILE = '/run/litgui-tunnel/status.json';
@@ -133,7 +137,38 @@ function ControllerLitGUI(context) {
   this.statusFile = STATUS_FILE;
   this.pairDir = PAIR_DIR;
   this.apiBaseFile = API_BASE_FILE;
+  // T70-T round 5: device-checked player taps (tap-command.js), one handler for both paths.
+  this.taps = new TapHandler({ router: this._tapRouter() });
 }
+
+/** T70-T round 5: the Volumio calls a tap may make (CoreCommandRouter). */
+ControllerLitGUI.prototype._tapRouter = function () {
+  var self = this;
+  var r = function () { return self.commandRouter; };
+  return {
+    getState: function () { return r().volumioGetState(); },
+    play: function () { return r().volumioPlay(); },
+    pause: function () { return r().volumioPause(); },
+    next: function () { return r().volumioNext(); },
+    prev: function () { return r().volumioPrevious(); },
+    seek: function (sec) { return r().volumioSeek(sec); },
+    volume: function (v) { return r().volumiosetvolume(v); },
+    random: function (b) { return r().volumioRandom(b); },
+    repeat: function (b) { return r().volumioRepeat(b, false); }
+  };
+};
+
+/**
+ * T70-T round 5: Volumio's pluginEndpoint calls this with the request's `data` and answers
+ * {"success": true, "data": <resolved value>} or {"success": false, "error": <rejection>}.
+ * A bad tap rejects with "bad_command" (nothing runs).
+ */
+ControllerLitGUI.prototype.tapEndpoint = function (data) {
+  return this.taps.handle(data).then(function (r) {
+    if (r.status !== 200) throw r.body.error;
+    return r.body;
+  });
+};
 
 ControllerLitGUI.prototype.onVolumioStart = function () {
   // Read the Express port from config.json using plain fs — no external
@@ -168,6 +203,20 @@ ControllerLitGUI.prototype.onStart = function () {
   } catch (e) {
     self.logger.warn(
       '[LitGUI] Express server failed to start: ' + (e && e.message ? e.message : e)
+    );
+  }
+
+  // ── T70-T round 5: the tap endpoint on Volumio's pluginEndpoint ──
+  try {
+    self.commandRouter.addPluginRestEndpoint({
+      endpoint: TAP_ENDPOINT,
+      type: 'user_interface',
+      name: 'litgui',
+      method: 'tapEndpoint'
+    });
+  } catch (e) {
+    self.logger.warn(
+      '[LitGUI] addPluginRestEndpoint failed: ' + (e && e.message ? e.message : e)
     );
   }
 
@@ -335,6 +384,21 @@ ControllerLitGUI.prototype._startExpress = function () {
   // as-is. Absent or unreadable is itself a state ("unavailable"), not
   // an error — this route never 404s or 500s, so the UI can always
   // render something.
+  // T70-T round 5: a player tap from the LAN page (same handler as the pluginEndpoint path).
+  // JSON only, like /api/pair (a cross-site form can't send it without a preflight); the P-1
+  // Host allowlist and the same-host CORS rule above apply.
+  app.post('/api/tap', function (req, res) {
+    var mediaType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+    if (mediaType !== 'application/json') {
+      return res.status(415).json({ error: 'content-type must be application/json' });
+    }
+    self.taps.handle(req.body).then(function (r) {
+      res.status(r.status).json(r.body);
+    }, function () {
+      res.status(500).json({ error: 'tap failed' });
+    });
+  });
+
   app.get('/api/cloud', function (req, res) {
     var status;
     try {
@@ -394,6 +458,12 @@ ControllerLitGUI.prototype.onStop = function () {
     self.logger.warn(
       '[LitGUI] Error stopping Express server: ' + (e && e.message ? e.message : e)
     );
+  }
+
+  try {
+    if (self.commandRouter.removePluginRestEndpoint) self.commandRouter.removePluginRestEndpoint({ endpoint: TAP_ENDPOINT });
+  } catch (e) {
+    // ignore
   }
 
   // Volumio exposes no deregister API for Third Party UIs in the public
