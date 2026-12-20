@@ -65,13 +65,16 @@ function deferred() {
  * hass whose subscribe_queue and call_service requests stay pending:
  *   subs[i]:  { cei, push(queue), release(), unsubscribed, released }
  *   calls[i]: { service, cei, data, reply(response) }
- * list_devices answers at once from `h.devices`.
+ * list_devices answers at once from `h.devices`, or rejects with `h.listError` when set.
  */
 export function slowHass(devices) {
-  const h = { devices, subs: [], calls: [] };
+  const h = { devices, subs: [], calls: [], listError: null };
   h.connection = {
     async sendMessagePromise(msg) {
-      if (msg.type === "volumio_ws/list_devices") return { devices: h.devices };
+      if (msg.type === "volumio_ws/list_devices") {
+        if (h.listError) throw h.listError;
+        return { devices: h.devices };
+      }
       const d = deferred();
       const { config_entry_id: cei, ...data } = msg.service_data;
       h.calls.push({ service: msg.service, cei, data, reply: (response) => d.resolve({ response }) });

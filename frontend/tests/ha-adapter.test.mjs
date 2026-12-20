@@ -279,3 +279,28 @@ test("refresh-driven switch notifies listeners before the new device's first que
   assert.equal(activeId, "b");
   assert.deepEqual(queue, ["b1"]);
 });
+
+test("device discovery failure on refresh tears down the queue, including a subscription still in flight", async () => {
+  storage.reset();
+  const h = slowHass([A, B]);
+  const adapter = new HAAdapter();
+  adapter.connect({ hass: h.hass({ a: "playing", b: "playing" }), panel: {} });
+  await flush();
+  const subA = h.subs.at(-1);
+  assert.equal(subA.cei, "a");
+
+  h.listError = new Error("list_devices failed");
+  const error = console.error;
+  console.error = () => {};
+  try {
+    await adapter.refreshDevices();
+  } finally {
+    console.error = error;
+  }
+  assert.equal(adapter.getActiveDeviceId(), null);
+
+  subA.release(); // A's subscription resolves after the failure
+  await flush();
+  assert.equal(subA.unsubscribed, true);
+  assert.deepEqual(h.pending("queue_get").filter((c) => c.cei === "a"), []);
+});

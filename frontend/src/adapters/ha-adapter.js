@@ -177,6 +177,8 @@ export class HAAdapter {
     // Bumped on every queue (un)subscribe: pushes, subscription handles and
     // queue_get responses from a superseded subscription are dropped.
     this._queueGen = 0;
+    // Bumped on every device activation (switch or refreshed record).
+    this._deviceGen = 0;
   }
 
   // ── Lifecycle ──────────────────────────────────────────────
@@ -269,6 +271,15 @@ export class HAAdapter {
    */
   get entityId() {
     return this._entityId;
+  }
+
+  /**
+   * Changes on every device activation, including a switch back to the
+   * same device and a refreshed device record. A reply to a request made
+   * under another generation belongs to an earlier activation.
+   */
+  get deviceGeneration() {
+    return this._deviceGen;
   }
 
   // ── Devices ───────────────────────────────────────────────
@@ -642,6 +653,7 @@ export class HAAdapter {
   }
 
   _applyDevice(device) {
+    this._deviceGen++;
     if (!device) {
       this._activeDevice = null;
       this._configEntryId = null;
@@ -669,8 +681,7 @@ export class HAAdapter {
     } catch (err) {
       console.error("[ha-adapter] list_devices failed:", err);
       this._devices = [];
-      this._applyDevice(null);
-      this._fireDevices();
+      await this._switchDevice(null);
       return;
     }
 

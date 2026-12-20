@@ -130,3 +130,73 @@ test("Picking the device already shown: top bar forwards it, the adapter records
   adapter.updateHass(h.hass(A_DOWN));
   assert.equal(adapter.getActiveDeviceId(), "a");
 });
+
+test("Refresh queue: after A→B→A, a reply to the earlier A activation is dropped", async () => {
+  const { h, adapter, p } = await onA();
+  const refreshing = p._refreshQueue();
+  await flush();
+  const get = h.pending("queue_get").at(-1);
+  assert.equal(get.cei, "a");
+
+  adapter.setDevice("b");
+  adapter.setDevice("a");
+  await flush();
+  assert.equal(adapter.getActiveDeviceId(), "a");
+  p._queue = []; // the panel clears the queue on each switch
+  get.reply({ queue: ["a-late"] });
+  await refreshing;
+  assert.deepEqual(p._queue, []);
+});
+
+for (const [path, start] of [
+  ["queue row ✕", (p) => p._onQueueRemove({ stopPropagation() {} }, 1)],
+  ["context menu Remove", (p) => {
+    p._ctxTarget = { context: "queue", index: 1, uri: "a1-uri", title: "a1" };
+    return p._onContextAction({ detail: { action: "remove" } });
+  }],
+]) {
+  test(`Remove (${path}): switching away before it completes shows no Undo`, async () => {
+    const { h, adapter, p } = await onA();
+    const removing = start(p);
+    await flush();
+    const [remove] = h.pending("queue_remove");
+    assert.equal(remove.cei, "a");
+
+    adapter.updateHass(h.hass(A_DOWN));
+    remove.reply({});
+    await removing;
+    assert.equal(p._toastMessage, "Removed from queue");
+    assert.equal(p._toastUndo, null);
+    assert.equal(p._toastUndoData, null);
+  });
+}
+
+for (const [path, start] of [
+  ["Add to Queue", (p) => p._onAlbumAddQueue({ detail: { uri: "album-uri" } })],
+  ["Play Next", (p) => {
+    p._ctxTarget = { context: "album", type: "album", uri: "album-uri", title: "Album X" };
+    return p._onContextAction({ detail: { action: "play_next" } });
+  }],
+]) {
+  test(`Album ${path}: later tracks keep the album's service and title after a switch clears the browse context`, async () => {
+    const { h, adapter, p } = await onA();
+    p._browseItems = [
+      { type: "song", uri: "t1", title: "One" },
+      { type: "song", uri: "t2", title: "Two" },
+    ];
+    p._browseContext = { service: "qobuz", title: "Album X" };
+    start(p);
+    await flush();
+    const [first] = h.pending("queue_add");
+
+    adapter.updateHass(h.hass(A_DOWN));
+    p._browseContext = null; // what the panel's device-switch reset does
+    first.reply({});
+    await flush();
+
+    const [, second] = h.pending("queue_add");
+    assert.equal(second.cei, "a");
+    assert.equal(second.data.service, "qobuz");
+    assert.equal(second.data.album, "Album X");
+  });
+}

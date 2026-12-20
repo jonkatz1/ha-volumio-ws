@@ -2919,14 +2919,17 @@ class VolumioPanel extends LitElement {
       return;
     }
     const call = this._deviceCaller();
+    // Captured now: a device switch mid-loop clears _browseContext.
+    const albumService = this._browseContext?.service || "";
+    const albumTitle = this._browseContext?.title || "";
     try {
       for (const t of tracks) {
         await call("queue_add", {
           uri: t.uri,
           title: t.title || "",
-          service: t.service || this._browseContext?.service || "",
+          service: t.service || albumService,
           artist: t.artist || "",
-          album: t.album || this._browseContext?.title || "",
+          album: t.album || albumTitle,
           albumart: t.albumart || "",
         });
       }
@@ -3000,10 +3003,12 @@ class VolumioPanel extends LitElement {
   async _refreshQueue() {
     if (!this._adapter.ready) return;
     const deviceId = this._adapter.getActiveDeviceId();
+    const generation = this._adapter.deviceGeneration;
     try {
       const result = await this._adapter.call("queue_get", {}, deviceId);
-      // Switched devices meanwhile: this queue belongs to the previous one.
-      if (this._adapter.getActiveDeviceId() !== deviceId) return;
+      // Another activation meanwhile (switch, even back to this device):
+      // this reply belongs to the earlier one.
+      if (this._adapter.deviceGeneration !== generation) return;
       if (result?.response?.queue) {
         this._queue = result.response.queue.filter(Boolean);
       }
@@ -3018,11 +3023,11 @@ class VolumioPanel extends LitElement {
     e.stopPropagation();
     const removed = this._queue[index];
     const deviceId = this._adapter.getActiveDeviceId();
+    const generation = this._adapter.deviceGeneration;
     try {
       await this._adapter.call("queue_remove", { index }, deviceId);
       this._refreshQueue();
-      this._showToast("Removed from queue", "undo_queue_remove");
-      this._toastUndoData = { item: removed, index, deviceId };
+      this._showRemovedToast({ item: removed, index, deviceId }, generation);
     } catch (err) {
       console.error("[volumio-panel] Queue remove failed:", err);
     }
@@ -3213,7 +3218,11 @@ class VolumioPanel extends LitElement {
     const item = this._ctxTarget;
     if (!item) return;
     const deviceId = this._adapter.getActiveDeviceId();
+    const generation = this._adapter.deviceGeneration;
     const call = this._deviceCaller(deviceId);
+    // Captured now: a device switch mid-command clears _browseContext.
+    const albumService = this._browseContext?.service || "";
+    const albumTitle = this._browseContext?.title || "";
 
     try {
       switch (action) {
@@ -3253,9 +3262,9 @@ class VolumioPanel extends LitElement {
             await call("queue_add", {
               uri: t.uri,
               title: t.title || "",
-              service: t.service || this._browseContext?.service || "",
+              service: t.service || albumService,
               artist: t.artist || "",
-              album: t.album || (isAlbum ? this._browseContext?.title : "") || "",
+              album: t.album || (isAlbum ? albumTitle : ""),
               albumart: t.albumart || "",
             });
           }
@@ -3410,8 +3419,7 @@ class VolumioPanel extends LitElement {
           if (item.context === "queue" && item.index != null) {
             await call("queue_remove", { index: item.index });
             this._refreshQueue();
-            this._showToast("Removed from queue", "undo_queue_remove");
-            this._toastUndoData = { item, index: item.index, deviceId };
+            this._showRemovedToast({ item, index: item.index, deviceId }, generation);
           }
           break;
 
@@ -3459,6 +3467,19 @@ class VolumioPanel extends LitElement {
     this._toastMessage = message;
     this._toastUndo = undoAction;
     this._toastOpen = true;
+  }
+
+  /**
+   * "Removed from queue" toast; offers Undo only while the device
+   * activation the removal started under is still current.
+   */
+  _showRemovedToast(undoData, generation) {
+    if (this._adapter.deviceGeneration === generation) {
+      this._showToast("Removed from queue", "undo_queue_remove");
+      this._toastUndoData = undoData;
+    } else {
+      this._showToast("Removed from queue");
+    }
   }
 
   async _onToastUndo(e) {
