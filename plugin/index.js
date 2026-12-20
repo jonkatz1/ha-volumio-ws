@@ -422,10 +422,6 @@ ControllerLitGUI.prototype._startExpress = function () {
     res.status(200).json({ accepted: true });
   });
 
-  // Report cloud/tunnel status: the service's status file returned
-  // as-is. Absent or unreadable is itself a state ("unavailable"), not
-  // an error — this route never 404s or 500s, so the UI can always
-  // render something.
   // T70-T round 5: a player tap from the LAN page (same handler as the pluginEndpoint path).
   // JSON only, like /api/pair (a cross-site form can't send it without a preflight); the P-1
   // Host allowlist and the same-host CORS rule above apply.
@@ -441,16 +437,30 @@ ControllerLitGUI.prototype._startExpress = function () {
     });
   });
 
+  // Report cloud/tunnel status: the service's status file, plus
+  // `apiBase`. Absent, unreadable or not a JSON object is itself a state
+  // ("unavailable"), not an error — this route never 404s or 500s, so
+  // the UI can always render something.
   app.get('/api/cloud', function (req, res) {
-    var status;
+    var status = null;
     try {
       status = JSON.parse(fs.readFileSync(self.statusFile, 'utf8'));
-    } catch (e) {
+    } catch (e) {}
+    if (!status || typeof status !== 'object' || Array.isArray(status)) {
       status = {
         state: 'unavailable',
         detail: 'cloud service not running',
         deviceId: ''
       };
+    } else {
+      // T59 PC-8: the UI's dashboard link comes from root's api-base
+      // (root-owned 0644 in root-owned /etc/litgui-tunnel, the file
+      // /api/pair already reads), never from the service-writable status
+      // file: a compromised tunnel service must not choose where the LAN
+      // page sends the user. Always set here, so a status file's own
+      // `apiBase` never passes through; null when root's file is missing
+      // or not an https origin.
+      status.apiBase = readApiBase(self.apiBaseFile);
     }
     res.status(200).json(status);
   });

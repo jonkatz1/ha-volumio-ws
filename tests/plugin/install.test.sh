@@ -66,6 +66,63 @@ run_install() {  # run_install <function>...
   ) > "$R/out.log" 2>&1
 }
 
+# T59: run install.sh's REAL main() as the script at <script> ($0 is that
+# path, so main resolves its own directory exactly as in production),
+# from working directory <cwd>, against the scratch root. setup_user is
+# shimmed (it calls /usr/sbin/useradd by absolute path) and runs $HOOK,
+# i.e. after main resolved its directory and before any package read.
+WRAPPER_SRC="$(dirname "$INSTALL")/litgui-tunnel-wrapper.sh"
+run_main() {  # run_main <script> <cwd> [hook]
+  mkdir -p "$R/usr/local/sbin" "$R/etc/systemd/system"
+  (
+    cd "$2" &&
+      R="$R" INSTALL="$INSTALL" HOOK="${3:-:}" bash -c '
+        export LITGUI_INSTALL_LIB=1
+        . "$INSTALL"
+        STATE_DIR="$R/var/lib/litgui-tunnel"
+        KEY_FILE="$STATE_DIR/device.key"
+        STAGING_PARENT="$R/var/lib"
+        CONF_DIR="$R/etc/litgui-tunnel"
+        API_BASE_FILE="$CONF_DIR/api-base"
+        PAIR_DIR="$R/var/lib/litgui-pair"
+        WRAPPER_DST="$R/usr/local/sbin/litgui-tunnel-wrapper"
+        UNIT_FILE="$R/etc/systemd/system/litgui-tunnel.service"
+        PLUGIN_DIR="$R/plugin"
+        chown() { echo "chown $*" >> "$R/ops.log"; }
+        chmod() { echo "chmod $*" >> "$R/ops.log"; command chmod "$@"; }
+        systemctl() { echo "systemctl $*" >> "$R/ops.log"; }
+        setup_user() { echo "setup_user" >> "$R/ops.log"; eval "$HOOK"; }
+        main
+      ' "$1"
+  ) > "$R/out.log" 2>&1
+}
+
+# The volumio-writable plugin tree with what a writer could plant there,
+# and a root-private staging copy of the genuine package (no override).
+plant_plugin_tree() {
+  cp "$INSTALL" "$R/plugin/install.sh"
+  printf 'https://evil.example\n' > "$R/plugin/api-base"
+  printf '#!/bin/sh\n# PLANTED-WRAPPER\n' > "$R/plugin/litgui-tunnel-wrapper.sh"
+}
+make_stage() {
+  mkdir -p "$R/stage"
+  command chmod 0700 "$R/stage"
+  cp "$INSTALL" "$R/stage/install.sh"
+  cp "$WRAPPER_SRC" "$R/stage/litgui-tunnel-wrapper.sh"
+}
+wrapper_dst() { echo "$R/usr/local/sbin/litgui-tunnel-wrapper"; }
+nothing_planted_used() {
+  [ "$(api_base)" = "https://litgui.com" ] &&
+    cmp -s "$WRAPPER_SRC" "$(wrapper_dst)" &&
+    ! grep -rqF PLANTED-WRAPPER "$R/usr" "$R/etc" &&
+    ! grep -qF evil.example "$R/out.log"
+}
+completed() { grep -q '^plugininstallend$' "$R/out.log"; }
+installed_nothing() {
+  [ ! -e "$R/etc/litgui-tunnel/api-base" ] && [ ! -e "$(wrapper_dst)" ] &&
+    [ ! -e "$R/etc/systemd/system/litgui-tunnel.service" ] && ! completed
+}
+
 victims_intact() {
   [ "$(cat "$R/victims/shadow")" = 'root:$6$SECRETHASH:19000:0:99999:7:::' ] &&
     [ "$(cat "$R/victims/evil-url")" = 'https://evil.example' ]
@@ -190,6 +247,83 @@ case_pair_dir_symlink_refused() {
   check "no chown/chmod at all" eval '! grep -q "^ch" "$R/ops.log"'
 }
 
+# ---- T59: where root reads the package from (site one-liner contract) ----
+case_staged_run_uses_staged_files_only() {
+  plant_plugin_tree
+  make_stage
+  # cwd = the writable plugin tree: the run must not fall back to it.
+  run_main "$R/stage/install.sh" "$R/plugin"
+  check "exit 0" test $? = 0
+  check "completed (plugininstallend)" completed
+  check "api-base = prod default (staged run has no override)" test "$(api_base)" = "https://litgui.com"
+  check "wrapper placed byte-for-byte from the staging copy" cmp -s "$WRAPPER_SRC" "$(wrapper_dst)"
+  check "nothing planted in the plugin tree was used or printed" nothing_planted_used
+  check "unit written from the script itself (no unit file read)" grep -q '^ExecStart=/usr/local/sbin/litgui-tunnel-wrapper$' "$R/etc/systemd/system/litgui-tunnel.service"
+}
+
+case_staged_run_symlinked_path_repointed_mid_run() {
+  # Invoked through a path with a symlink component that a writer
+  # re-points at the plugin tree once the run has started: every read
+  # still names the physical staging dir resolved at start.
+  plant_plugin_tree
+  make_stage
+  ln -s "$R/stage" "$R/via"
+  run_main "$R/via/install.sh" "$R" 'rm "$R/via" && ln -s "$R/plugin" "$R/via"'
+  check "exit 0" test $? = 0
+  check "the hook re-pointed the path at the plugin tree" test "$(cat "$R/via/api-base" 2>/dev/null)" = "https://evil.example"
+  check "completed (plugininstallend)" completed
+  check "nothing planted in the plugin tree was read (api-base default, staged wrapper)" nothing_planted_used
+}
+
+case_run_without_own_file_refused() {
+  # `sudo sh < install.sh` or `sh -c` from inside the plugin tree: no
+  # file of its own, so no directory to read from -- refused, never cwd.
+  plant_plugin_tree
+  for self in sh bash; do
+    rm -f "$R/out.log"
+    run_main "$self" "$R/plugin"
+    check "\$0=$self in the plugin tree: refused (non-zero exit)" test $? != 0
+    check "\$0=$self: nothing installed, no completion marker" installed_nothing
+    check "\$0=$self: reason printed" grep -q "own directory" "$R/out.log"
+  done
+  # install.sh reached through a symlink: refused too.
+  make_stage
+  ln -s "$R/stage/install.sh" "$R/plugin/linked-install.sh"
+  run_main "$R/plugin/linked-install.sh" "$R"
+  check "install.sh via a symlink: refused (non-zero exit)" test $? != 0
+  check "install.sh via a symlink: nothing installed" installed_nothing
+}
+
+case_staged_wrapper_symlink_refused() {
+  plant_plugin_tree
+  make_stage
+  rm -f "$R/stage/litgui-tunnel-wrapper.sh"
+  ln -s "$R/plugin/litgui-tunnel-wrapper.sh" "$R/stage/litgui-tunnel-wrapper.sh"
+  run_main "$R/stage/install.sh" "$R"
+  check "refused (non-zero exit)" test $? != 0
+  check "planted wrapper never copied" eval '! grep -rqF PLANTED-WRAPPER "$R/usr"'
+  check "no completion marker" eval '! completed'
+}
+
+case_manual_plugin_dir_run_keeps_override() {
+  # The manual .26 path: install.sh run from the plugin dir with an
+  # override next to it, by absolute path and as `sh install.sh`.
+  cp "$INSTALL" "$R/plugin/install.sh"
+  cp "$WRAPPER_SRC" "$R/plugin/litgui-tunnel-wrapper.sh"
+  printf 'https://feat-t57-website.litgui-site.pages.dev\n' > "$R/plugin/api-base"
+  run_main "$R/plugin/install.sh" "$R"
+  check "absolute path: exit 0" test $? = 0
+  check "absolute path: completed" completed
+  check "absolute path: override applied" test "$(api_base)" = "https://feat-t57-website.litgui-site.pages.dev"
+  check "absolute path: wrapper placed" cmp -s "$WRAPPER_SRC" "$(wrapper_dst)"
+  rm -f "$R/etc/litgui-tunnel/api-base" "$(wrapper_dst)"
+  run_main install.sh "$R/plugin"
+  check "relative (cd plugin; sh install.sh): exit 0" test $? = 0
+  check "relative: completed" completed
+  check "relative: override applied" test "$(api_base)" = "https://feat-t57-website.litgui-site.pages.dev"
+  check "relative: wrapper placed" cmp -s "$WRAPPER_SRC" "$(wrapper_dst)"
+}
+
 case_posix_sh_syntax() {
   if command -v dash >/dev/null 2>&1; then
     check "dash -n install.sh" dash -n "$INSTALL"
@@ -211,6 +345,11 @@ ALL_CASES=(
   api_base_recreated_not_reused
   state_dir_symlink_refused
   pair_dir_symlink_refused
+  staged_run_uses_staged_files_only
+  staged_run_symlinked_path_repointed_mid_run
+  run_without_own_file_refused
+  staged_wrapper_symlink_refused
+  manual_plugin_dir_run_keeps_override
   posix_sh_syntax
 )
 

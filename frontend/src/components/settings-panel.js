@@ -608,10 +608,11 @@ class VolumioSettingsPanel extends LitElement {
     return cloudDotClass(this.cloudStatus);
   }
 
-  // T59 PC-8: a link to the dashboard of the server the status names (its `origin`), in every
-  // state; nothing when there is no valid https origin (older plugin, service unavailable).
+  // T59 PC-8: a link to the dashboard of the server this device is set up for, in every state. The
+  // origin is the plugin's `apiBase` (root's api-base file), not the status's service-written
+  // `origin`; nothing when there is no valid https apiBase (older plugin, service unavailable).
   _renderDashboardLink() {
-    const link = dashboardLink(this.cloudStatus && this.cloudStatus.origin);
+    const link = dashboardLink(this.cloudStatus && this.cloudStatus.apiBase);
     if (!link) return "";
     return html`
       <div class="setting-desc"><a class="cloud-link dashboard-link" href=${link.href} target="_blank" rel="noopener noreferrer">Open your LitGUI dashboard on ${link.host}</a></div>

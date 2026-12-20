@@ -444,6 +444,50 @@ test("cloud: returns the fixture status", async () => {
   }
 });
 
+// T59 PC-8: the dashboard link's origin (`apiBase`) is root's api-base,
+// never anything the service-writable status file says.
+const getCloud = async () => JSON.parse((await request({ urlPath: "/api/cloud", host: "localhost" })).body);
+test("cloud (T59): apiBase = root's api-base; a tampered status origin/apiBase does not change it", async () => {
+  fs.writeFileSync(statusFile, JSON.stringify({ state: "lapsed", detail: "subscription_required", deviceId: "d", name: "", origin: "https://evil.example", apiBase: "https://evil.example" }));
+  try {
+    const s = await getCloud();
+    assert.equal(s.apiBase, "https://preview.example");
+    assert.equal(s.state, "lapsed");
+    assert.equal(s.origin, "https://evil.example", "the service's own origin still passes through (pairing checks it against api-base)");
+  } finally {
+    setStatus(null);
+  }
+});
+
+for (const [label, content] of [["missing", null], ["not https", "http://preview.example\n"], ["with a path", "https://preview.example/x\n"]]) {
+  test(`cloud (T59): api-base ${label} -> apiBase null even if the status names one`, async () => {
+    fs.writeFileSync(statusFile, JSON.stringify({ state: "running", detail: "", deviceId: "d", name: "Den", origin: "https://preview.example", apiBase: "https://preview.example" }));
+    if (content === null) fs.rmSync(apiBaseFile, { force: true });
+    else fs.writeFileSync(apiBaseFile, content);
+    try {
+      const s = await getCloud();
+      assert.equal(s.apiBase, null);
+      assert.equal(s.state, "running");
+    } finally {
+      fs.writeFileSync(apiBaseFile, "https://preview.example \nignored\n");
+      setStatus(null);
+    }
+  });
+}
+
+for (const [label, raw] of [["absent", null], ["not JSON", "{oops"], ["JSON null", "null"], ["a JSON array", '["https://evil.example"]'], ["a JSON string", '"https://evil.example"']]) {
+  test(`cloud (T59): status file ${label} -> unavailable, no apiBase`, async () => {
+    if (raw === null) fs.rmSync(statusFile, { force: true });
+    else fs.writeFileSync(statusFile, raw);
+    try {
+      const s = await getCloud();
+      assert.deepEqual(s, { state: "unavailable", detail: "cloud service not running", deviceId: "" });
+    } finally {
+      setStatus(null);
+    }
+  });
+}
+
 test("CORS still reflects a same-host origin for an allowed Host", async () => {
   const r = await new Promise((resolve, reject) => {
     const req = http.request(

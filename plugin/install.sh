@@ -23,6 +23,15 @@
 # follows a symlink), and refuses symlinks where it expects directories.
 # Root-trusted config lives under the root-owned /etc/litgui-tunnel.
 #
+# T59 source rule: the only files root reads from the package (the
+# tunnel wrapper and the optional api-base override) come from THIS
+# script's own directory, resolved physically (pwd -P) once at start,
+# never from a fixed plugin path. The site one-liner runs this script
+# from a root-private staging copy of the sha-verified zip (no
+# override there -> prod default), so a staged run never reads the
+# volumio-writable /data/plugins tree. Run from the plugin dir (store
+# install, manual .26 path) its own directory is the plugin dir.
+#
 # Plain POSIX sh (Volumio documents install.sh as a bash script, but
 # nothing here needs bash). LITGUI_INSTALL_LIB=1 makes the script define
 # its functions and do nothing else (tests/plugin/install.test.sh).
@@ -70,13 +79,25 @@ valid_api_base() {
 }
 
 # First 200 bytes of a regular, non-symlink file, whitespace stripped.
-# Only used for the install-time override in the plugin dir (written by
-# the installing administrator; volumio-owned, and volumio is
-# root-equivalent anyway, H-1). The -L/-f checks plus valid_api_base
-# bound what a swap race can leak; timeout bounds a FIFO.
+# Only used for the install-time override next to this script (root-
+# private in a staged run; in the plugin dir it is written by the
+# installing administrator, volumio-owned, and volumio is root-equivalent
+# anyway, H-1). The -L/-f checks plus valid_api_base bound what a swap
+# race can leak; timeout bounds a FIFO.
 read_small_file() {
   if [ -L "$1" ] || [ ! -f "$1" ]; then return 1; fi
   timeout 5 head -c 200 "$1" 2>/dev/null | tr -d '[:space:]'
+}
+
+# The physical directory of the script at <path> (normally "$0").
+# Fails unless <path> is a regular, non-symlink file: a piped or
+# `sh -c` run has no file of its own and would otherwise fall back to
+# the caller's working directory. Every component is resolved (cd -P /
+# pwd -P), so re-pointing a symlink in the invoked path after this
+# returns can't redirect later reads.
+script_dir() {  # <path>
+  if [ -L "$1" ] || [ ! -f "$1" ]; then return 1; fi
+  (cd -P -- "$(dirname -- "$1")" && pwd -P)
 }
 
 # -- 1. Unprivileged tunnel user --------------------------------
@@ -124,9 +145,10 @@ setup_key() {
 # The SERVICE reads its API base from this root-owned file -- a
 # volumio-writable source (config.json) would let a compromised
 # volumio point the service at a hostile API. Install-time override:
-# a one-line 'api-base' file dropped next to the plugin before
-# install, read ONCE here as root (install-time trust, same as this
-# script). Absent -> prod default, re-asserted every install. (T72: no
+# a one-line 'api-base' file next to this install.sh (its own
+# directory, see the T59 source rule above), read ONCE here as root
+# (install-time trust, same as this script). Absent (always, in the
+# one-liner's staged run) -> prod default, re-asserted every install. (T72: no
 # migration from the legacy state-dir file -- a device that must keep a
 # non-prod API base keeps its override file in the plugin dir. Root
 # never opens the legacy file; it is left for the SERVICE, whose own
@@ -160,7 +182,10 @@ setup_api_base() {
 # network needed at install.
 setup_wrapper() {
   src="$PLUGIN_DIR/litgui-tunnel-wrapper.sh"
-  [ -f "$src" ] || die "litgui-tunnel-wrapper.sh missing from plugin package"
+  # A symlink could lead out of the installer's directory: refused.
+  if [ -L "$src" ] || [ ! -f "$src" ]; then
+    die "litgui-tunnel-wrapper.sh missing from the installer's directory (or not a regular file)"
+  fi
   cp "$src" "$WRAPPER_DST"
   chown root:root "$WRAPPER_DST"
   chmod 0755 "$WRAPPER_DST"
@@ -223,7 +248,8 @@ UNIT
 
 main() {
   echo "Installing LitGUI"
-  PLUGIN_DIR="$(cd "$(dirname "$0")" && pwd)"
+  PLUGIN_DIR="$(script_dir "$0")" ||
+    die "cannot find install.sh's own directory -- run it by its path, not from stdin or a symlink"
   cd "$PLUGIN_DIR" || exit 1
   setup_user
   setup_key

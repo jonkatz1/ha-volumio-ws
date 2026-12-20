@@ -3,9 +3,10 @@
  * and the tests share one table.
  *
  * Input is the litgui-tunnel wrapper's status snapshot from the plugin's GET /api/cloud
- * ({ state, detail, deviceId, name?, origin? }). The detail strings are the wrapper's own
- * (T72, frozen for the .26 test); an unknown detail falls back to "Error: <detail>" and an unknown
- * state to its raw name, so a future wrapper never renders a blank row.
+ * ({ state, detail, deviceId, name?, origin? }, plus the plugin's own `apiBase` since T59). The
+ * detail strings are the wrapper's own (T72, frozen for the .26 test); an unknown detail falls
+ * back to "Error: <detail>" and an unknown state to its raw name, so a future wrapper never
+ * renders a blank row.
  */
 
 const STATE_LABELS = {
@@ -63,8 +64,9 @@ const LAPSED_LABELS = {
 };
 
 /**
- * T59 PC-8: the dashboard of the LitGUI server this device is set up for, from the status's
- * `origin` (the plugin's api-base). Returns { href, host } only when `origin` is a bare https
+ * T59 PC-8: the dashboard of the LitGUI server this device is set up for. Callers pass the
+ * status's `apiBase` (the plugin reads it from root's /etc/litgui-tunnel/api-base), never the
+ * service-written `origin`. Returns { href, host } only when `origin` is a bare https
  * origin: https scheme, a host, no credentials, and nothing after it but an optional "/" (no path,
  * query or fragment, not even an empty "?" or "#"). The href is built from the PARSED origin, never
  * from the raw string. null otherwise (missing, older plugin, http, javascript:, garbage).
