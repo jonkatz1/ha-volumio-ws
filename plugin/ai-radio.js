@@ -1,0 +1,1484 @@
+'use strict';
+
+/**
+ * T73 P1: AI playlists on the device (T73-DESIGN.md rev 14 @ litgui-site f4bd2a3; §22 wins).
+ *
+ * Volumio's POST /api/v1/pluginEndpoint {endpoint: "litgui-ai", data} reaches aiEndpoint(data)
+ * in index.js, which calls AiRadio#handle(data). Only the device-host Worker can mint a request:
+ * data = {auth: {ts, nonce, mac}, owner, op, ...op fields}, MACed under the day's route key that
+ * the tunnel wrapper writes to /run/litgui-ai/token (§3.2, §4.2-4.3, §22.1). The answer resolves
+ * with the minimal status / op answer, or rejects with a code string (Volumio answers
+ * {success:false, error:<code>}); stale_gen rejects with {code:"stale_gen", gens} (agreed with
+ * the site side, so the Worker's 409 carries the generations).
+ *
+ * Checks, in order, before any state is read or changed (§3.2, §22.1):
+ *   1. data is a plain object                          else unauthorized
+ *   2. serialised data <= 2048 bytes                   else bad_request
+ *   3. the token file is valid (O_NOFOLLOW, regular, litgui-tunnel:volumio, 0640, <= 4096 B)
+ *                                                      else ai_not_ready
+ *   4. auth: |localNow - skew - ts| <= 120 s; the MAC under today's / tomorrow's key of the current
+ *      token file (or the previous file's keys for 10 min, same pairing only), constant time;
+ *      owner == aiOwner; then the best-effort nonce journal (ts > horizon else replay_horizon,
+ *      a known nonce -> unauthorized)                 else unauthorized
+ *   5. owner is a UUID; 6. the op schema (unknown keys) else bad_request
+ *   7. pairing identity: a changed token-file identity {sub, aiOwner, aiPairEpoch} wipes the state
+ *      (new epoch); a request owner that differs from the token file was refused at 4 (no wipe)
+ *   8. mutating ops: blocked while uncertain (ai_uncertain), then the generation compare-and-swap
+ *      of §22.14 in the same atomic state write as the effect, else stale_gen.
+ *
+ * Durable state (§22.14): ai-history.json holds {identity, gens, consent}. Every write is a full
+ * atomic replacement (O_EXCL temp, fdatasync, rename, directory fsync), synchronous, so the state
+ * lock is Node's single thread: the CAS, the state change and the generation bump are one write,
+ * before any external effect. A failed temp write / fdatasync / rename -> ai_not_ready, no effect.
+ * Rename ok + directory fsync failed -> ai_uncertain: the published state stays in memory, the op's
+ * external effects are skipped, every further mutation answers ai_uncertain, and the directory
+ * fsync is retried on every status and every 10 s.
+ *
+ * Builds (§5, §9.5, §20): plan (AI Worker) -> gather (Volumio search/browse on 127.0.0.1:3000,
+ * allowlisted URIs only) -> pick (AI Worker, ids only) -> Ready {count, stateToken, rev}. place is
+ * single-use and token-bound; Add to queue is the default; Play now ships only when B-2 and B-16
+ * establish the mutation boundary (opts.playNow, default off).
+ */
+
+var fs = require('fs');
+var path = require('path');
+var crypto = require('crypto');
+var http = require('http');
+var https = require('https');
+
+var TOKEN_FILE = '/run/litgui-ai/token';
+var DATA_DIR = '/data/configuration/user_interface/litgui';
+var STATE_NAME = 'ai-history.json';
+var JOURNAL_NAME = 'ai-nonces.log';
+var CONSENT_VERSION = 1;
+var DATA_MAX = 2048;
+var TOKEN_MAX = 4096;
+var STATE_MAX = 2 * 1024 * 1024;
+var JOURNAL_READ_MAX = 4 * 1024 * 1024;
+var FRESH_S = 120;
+var PREV_KEY_GRACE_S = 600;
+var TOKEN_POLL_MS = 60000;
+var UNCERTAIN_RETRY_MS = 10000;
+var COMPACT_EVERY_S = 600;
+var JOURNAL_MAX = 16384;
+var READY_TTL_MS = 10 * 60 * 1000;
+var SALT_TTL_MS = 120000;
+var SALT_MAX = 32;
+var MIN_PICKS = 5;
+var PER_QUERY_MAX = 25;
+var CANDIDATES_MAX = 200;
+var ALBUM_SONGS_MAX = 15;
+var PICK_BYTES_MAX = 20480 - 1024; // build pick byte cap (§7.2) less a margin for the server template
+var SEARCH_CONCURRENCY = 3;
+var MAX_SAFE = 9007199254740991;
+
+var HEX32 = /^[0-9a-f]{32}$/;
+var HEX64 = /^[0-9a-f]{64}$/;
+var HEX16 = /^[0-9a-f]{16}$/;
+var HEX12 = /^[0-9a-f]{12}$/;
+var NONCE_RE = /^[A-Za-z0-9_-]{22}$/;
+var UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+var JOB_ID_RE = /^[0-9a-f]{32}:(0|[1-9][0-9]{0,15})$/;
+var B64URL_SEG = /^[A-Za-z0-9_-]+$/;
+var INT_RE = /^(0|[1-9][0-9]{0,15})$/;
+
+// §5.2 step 2 / step 3: the URI allowlist per service, and album expansion.
+var SONG_URI = {
+  mpd: /^music-library\/[^\0]{1,1024}$/,
+  qobuz: /^qobuz:\/\/song\/[0-9]{1,20}$/,
+  tidal: /^tidal:\/\/song\/[0-9]{1,20}$/
+};
+var SERVICE_RANK = { mpd: 0, qobuz: 1, tidal: 2 };
+var ALBUM_URI = [/^albums:\/\/[^\0]{1,512}$/, /^qobuz:\/\/album\/[A-Za-z0-9]{1,40}$/, /^tidal:\/\/album\/[0-9]{1,20}$/];
+// §6.4, re-validated on the device (§11.4).
+var QUERY_RE = /^[\p{L}\p{N} '&.,:!?()/-]{1,60}$/u;
+
+var LIVE = { planning: 1, searching: 1, choosing: 1 };
+
+// ── small helpers ─────────────────────────────────────────────────────────────
+
+function own(o, k) {
+  return Object.prototype.hasOwnProperty.call(o, k);
+}
+
+function plainObject(o) {
+  return !!o && typeof o === 'object' && !Array.isArray(o) && Object.getPrototypeOf(o) === Object.prototype;
+}
+
+function nonNegInt(v) {
+  return typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+}
+
+function exactKeys(o, required, optional) {
+  if (!plainObject(o)) return false;
+  var keys = Object.keys(o);
+  for (var i = 0; i < required.length; i++) if (!own(o, required[i])) return false;
+  for (var j = 0; j < keys.length; j++) {
+    if (required.indexOf(keys[j]) === -1 && (!optional || optional.indexOf(keys[j]) === -1)) return false;
+  }
+  return true;
+}
+
+function hex(bytes) {
+  return crypto.randomBytes(bytes).toString('hex');
+}
+
+function sha256hex(s) {
+  return crypto.createHash('sha256').update(s, 'utf8').digest('hex');
+}
+
+/** §22.1: canonical JSON = keys sorted recursively (UTF-16 code-unit order), arrays in order, no whitespace. */
+function canonicalJson(v) {
+  if (Array.isArray(v)) return '[' + v.map(canonicalJson).join(',') + ']';
+  if (v && typeof v === 'object') {
+    return '{' + Object.keys(v).sort().map(function (k) {
+      return JSON.stringify(k) + ':' + canonicalJson(v[k]);
+    }).join(',') + '}';
+  }
+  return JSON.stringify(v);
+}
+
+/** The op fields the MAC covers: every data key except auth and owner (op included). */
+function macFields(data) {
+  var out = {};
+  Object.keys(data).forEach(function (k) {
+    if (k !== 'auth' && k !== 'owner') out[k] = data[k];
+  });
+  return out;
+}
+
+/**
+ * §22.1: HMAC-SHA256(aiRouteKey (32 raw bytes), "litgui-ai-req-v1" 0 deviceId 0 owner 0 pairEpoch 0
+ * ts 0 nonce 0 hex(sha256(canonical JSON))), 64 lowercase hex.
+ */
+function requestMac(keyHex, deviceId, owner, pairEpoch, ts, nonce, fields) {
+  var msg = ['litgui-ai-req-v1', deviceId, owner, String(pairEpoch), String(ts), nonce, sha256hex(canonicalJson(fields))].join('\u0000');
+  return crypto.createHmac('sha256', Buffer.from(keyHex, 'hex')).update(msg, 'utf8').digest('hex');
+}
+
+function constEq(a, b) {
+  var x = Buffer.from(String(a), 'utf8');
+  var y = Buffer.from(String(b), 'utf8');
+  if (x.length !== y.length) {
+    crypto.timingSafeEqual(x, x); // same work either way
+    return false;
+  }
+  return crypto.timingSafeEqual(x, y);
+}
+
+function stripControls(s) {
+  return String(s).normalize('NFC').replace(/[\u0000-\u001f\u007f-\u009f]/g, '');
+}
+
+function clip(s, n) {
+  if (typeof s !== 'string') return '';
+  var t = stripControls(s).trim();
+  return Array.from(t).slice(0, n).join('');
+}
+
+// ── §20.1 song key ────────────────────────────────────────────────────────────
+
+var FEAT_INLINE = /\s(?:feat\.?|ft\.?|featuring)\s.*$/;
+var KEEP_WORDS = /\b(?:remix|acoustic|instrumental|demo|extended)\b/;
+var QUALIFIER = new RegExp('^(?:' + [
+  '(?:feat\\.?|ft\\.?|featuring)\\s.*',
+  'remaster(?:ed)?(?:\\s\\d{4})?(?:\\s(?:version|edit|mix))?',
+  '\\d{4}\\s(?:digital\\s)?remaster(?:ed)?(?:\\s(?:version|edit|mix))?',
+  'live(?:\\s(?:at|from|in)\\s.*)?',
+  '(?:album|single|radio|original|mono|stereo)(?:\\s(?:version|edit|mix))?',
+  'version',
+  'edit'
+].join('|') + ')$');
+
+function fold(s) {
+  return String(s || '').normalize('NFKC').toLowerCase().normalize('NFKD').replace(/\p{M}/gu, '');
+}
+
+function isQualifier(seg) {
+  var t = seg.trim().replace(/\s+/g, ' ');
+  return !!t && !KEEP_WORDS.test(t) && QUALIFIER.test(t);
+}
+
+function finish(s) {
+  return s.replace(/[^\p{L}\p{N}\s]/gu, '').replace(/\s+/g, ' ').trim();
+}
+
+function normTitle(title) {
+  var t = fold(title);
+  // bracketed qualifiers: "(feat. ...)", "[Remastered 2009]", "(Live at Knebworth)", "(Radio Edit)"
+  t = t.replace(/\s*[(\[]([^()\[\]]*)[)\]]/g, function (m, inner) {
+    return isQualifier(inner) ? '' : m;
+  });
+  // dash suffixes: "Here Comes the Sun - Remastered 2009"
+  var parts = t.split(/\s+-\s+/);
+  t = [parts[0]].concat(parts.slice(1).filter(function (p) { return !isQualifier(p); })).join(' - ');
+  t = t.replace(FEAT_INLINE, '');
+  return finish(t);
+}
+
+function normArtist(artist) {
+  var a = fold(artist);
+  a = a.replace(/\s*[(\[]\s*(?:feat\.?|ft\.?|featuring)\s[^()\[\]]*[)\]]/g, '');
+  a = a.replace(FEAT_INLINE, '');
+  a = a.trim().replace(/^the\s+/, '');
+  a = a.replace(/&/g, ' and ');
+  return finish(a);
+}
+
+function songKey(artist, title) {
+  return normArtist(artist) + '|' + normTitle(title);
+}
+
+// ── default I/O (real filesystem; tests inject faults through opts.io) ─────────
+
+var realIo = {
+  open: function (p, flags, mode) { return fs.openSync(p, flags, mode); },
+  fstat: function (fd) { return fs.fstatSync(fd); },
+  read: function (fd, max) {
+    var buf = Buffer.alloc(max);
+    var n = 0;
+    var r;
+    while (n < max && (r = fs.readSync(fd, buf, n, max - n, null)) > 0) n += r;
+    return buf.slice(0, n);
+  },
+  write: function (fd, data) {
+    var buf = Buffer.isBuffer(data) ? data : Buffer.from(data, 'utf8');
+    var n = 0;
+    while (n < buf.length) n += fs.writeSync(fd, buf, n, buf.length - n);
+  },
+  fdatasync: function (fd) { fs.fdatasyncSync(fd); },
+  close: function (fd) { fs.closeSync(fd); },
+  rename: function (a, b) { fs.renameSync(a, b); },
+  unlink: function (p) { fs.unlinkSync(p); },
+  fsyncDir: function (dir) {
+    var fd = fs.openSync(dir, 'r');
+    try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  },
+  mkdir: function (dir) { fs.mkdirSync(dir, { recursive: true, mode: 488 }); } // 0750
+};
+
+var C = fs.constants;
+var O_NOFOLLOW = C.O_NOFOLLOW || 0;
+
+/** uid of <name> in /etc/passwd, gid of <name> in /etc/group; null when absent. */
+function lookupId(file, name) {
+  try {
+    var lines = fs.readFileSync(file, 'utf8').split('\n');
+    for (var i = 0; i < lines.length; i++) {
+      var f = lines[i].split(':');
+      if (f[0] === name && INT_RE.test(f[2] || '')) return Number(f[2]);
+    }
+  } catch (e) {}
+  return null;
+}
+
+// ── token file (§4.3) ─────────────────────────────────────────────────────────
+
+/**
+ * Parse "<exp> <aiToken> <aiRouteKey> <aiRouteKeyNext> <aiOwner> <aiPairEpoch> <aiIat>\n".
+ * Returns the fields plus the JWT's sub (signature not checked here), or null.
+ */
+function parseToken(text) {
+  if (typeof text !== 'string' || !/^[^\n]+\n?$/.test(text)) return null;
+  var f = text.replace(/\n$/, '').split(' ');
+  if (f.length !== 7) return null;
+  if (!INT_RE.test(f[0]) || !INT_RE.test(f[5]) || !INT_RE.test(f[6])) return null;
+  var segs = f[1].split('.');
+  if (f[1].length > 2048 || segs.length !== 3 || !segs.every(function (s) { return B64URL_SEG.test(s); })) return null;
+  if (!HEX64.test(f[2]) || !HEX64.test(f[3]) || !UUID_RE.test(f[4])) return null;
+  var sub = null;
+  try {
+    var claims = JSON.parse(Buffer.from(segs[1], 'base64url').toString('utf8'));
+    sub = claims && typeof claims.sub === 'string' && UUID_RE.test(claims.sub) ? claims.sub : null;
+  } catch (e) {
+    sub = null;
+  }
+  if (!sub) return null;
+  return {
+    raw: text,
+    exp: Number(f[0]),
+    token: f[1],
+    key: f[2],
+    keyNext: f[3],
+    owner: f[4],
+    pairEpoch: Number(f[5]),
+    iat: Number(f[6]),
+    sub: sub
+  };
+}
+
+function sameIdentity(a, b) {
+  return !!a && !!b && a.deviceId === b.deviceId && a.owner === b.owner && a.pairEpoch === b.pairEpoch;
+}
+
+function freshGens() {
+  return { epoch: hex(16), consentGen: 0, historyGen: 0, radioGen: 0, stationsGen: 0, jobSeq: 0 };
+}
+
+function validState(s) {
+  if (!plainObject(s) || s.v !== 1 || !plainObject(s.gens)) return false;
+  var g = s.gens;
+  if (!HEX32.test(g.epoch || '')) return false;
+  if (!['consentGen', 'historyGen', 'radioGen', 'stationsGen', 'jobSeq'].every(function (k) { return nonNegInt(g[k]); })) return false;
+  if (s.identity !== null) {
+    if (!plainObject(s.identity) || !UUID_RE.test(s.identity.deviceId || '') || !UUID_RE.test(s.identity.owner || '') || !nonNegInt(s.identity.pairEpoch)) return false;
+  }
+  if (s.consent !== null) {
+    if (!plainObject(s.consent) || !nonNegInt(s.consent.version) || typeof s.consent.owner !== 'string' || typeof s.consent.deviceId !== 'string') return false;
+  }
+  return true;
+}
+
+function copyGens(g) {
+  return { epoch: g.epoch, consentGen: g.consentGen, historyGen: g.historyGen, radioGen: g.radioGen, stationsGen: g.stationsGen, jobSeq: g.jobSeq };
+}
+
+function AiError(code, extra) {
+  this.aiCode = code;
+  this.extra = extra || null;
+}
+
+function fail(code, extra) {
+  throw new AiError(code, extra);
+}
+
+// ── op schema (§3.1, §22.14) ──────────────────────────────────────────────────
+
+var BASE_KEYS = ['auth', 'owner', 'op'];
+
+function expectOk(e, required, optional) {
+  if (!exactKeys(e, required, optional)) return false;
+  return Object.keys(e).every(function (k) {
+    return k === 'epoch' ? HEX32.test(typeof e.epoch === 'string' ? e.epoch : '') : nonNegInt(e[k]);
+  });
+}
+
+/** The validated op, or null. */
+function parseOp(data) {
+  var op = data.op;
+  var k = function (extra, optional) { return exactKeys(data, BASE_KEYS.concat(extra), optional); };
+  switch (op) {
+    case 'status':
+      return k([]) ? { op: op } : null;
+    case 'build': {
+      if (!k(['prompt', 'count', 'expect'], ['seed'])) return null;
+      if (typeof data.prompt !== 'string' || data.prompt.length > 200) return null;
+      var prompt = clip(data.prompt, 200);
+      if (!prompt) return null;
+      if ([10, 25, 50].indexOf(data.count) === -1) return null;
+      var seed = own(data, 'seed') ? data.seed : null;
+      if (seed !== null && !(exactKeys(seed, ['marker']) && typeof seed.marker === 'string' && HEX12.test(seed.marker))) return null;
+      if (!expectOk(data.expect, ['epoch', 'jobSeq', 'consentGen', 'historyGen'])) return null;
+      return { op: op, prompt: prompt, count: data.count, seedMarker: seed ? seed.marker : null, expect: data.expect };
+    }
+    case 'place': {
+      if (!k(['jobId', 'jobToken', 'choice', 'stateToken'], ['expect'])) return null;
+      if (typeof data.jobId !== 'string' || !JOB_ID_RE.test(data.jobId)) return null;
+      if (typeof data.jobToken !== 'string' || !HEX32.test(data.jobToken)) return null;
+      if (['append', 'playnow', 'discard'].indexOf(data.choice) === -1) return null;
+      if (typeof data.stateToken !== 'string' || !HEX16.test(data.stateToken)) return null;
+      if (own(data, 'expect') && !expectOk(data.expect, ['epoch', 'rev'])) return null;
+      if (data.choice === 'playnow' && !own(data, 'expect')) return null; // §22.14: Play now needs expect.rev
+      return { op: op, jobId: data.jobId, jobToken: data.jobToken, choice: data.choice, stateToken: data.stateToken, expect: data.expect || null };
+    }
+    case 'cancel':
+      if (!k(['jobId', 'jobToken'])) return null;
+      if (typeof data.jobId !== 'string' || !JOB_ID_RE.test(data.jobId)) return null;
+      if (typeof data.jobToken !== 'string' || !HEX32.test(data.jobToken)) return null;
+      return { op: op, jobId: data.jobId, jobToken: data.jobToken };
+    case 'consent':
+      if (own(data, 'withdraw')) {
+        if (!k(['withdraw', 'expect'], ['clear'])) return null;
+        if (data.withdraw !== true) return null;
+        if (own(data, 'clear') && typeof data.clear !== 'boolean') return null;
+        var clear = data.clear === true;
+        if (!expectOk(data.expect, clear ? ['epoch', 'consentGen', 'radioGen', 'historyGen'] : ['epoch', 'consentGen', 'radioGen'])) return null;
+        return { op: 'withdraw', clear: clear, expect: data.expect };
+      }
+      if (!k(['version', 'expect'])) return null;
+      if (data.version !== CONSENT_VERSION) return null;
+      if (!expectOk(data.expect, ['epoch', 'consentGen'])) return null;
+      return { op: 'consent', version: data.version, expect: data.expect };
+    case 'clearHistory':
+      if (!k(['expect'])) return null;
+      if (!expectOk(data.expect, ['epoch', 'historyGen'])) return null;
+      return { op: op, expect: data.expect };
+    default:
+      return null; // radio / thumb / notArtist / station are P2/P3: not served by this plugin
+  }
+}
+
+// ── AiRadio ───────────────────────────────────────────────────────────────────
+
+/**
+ * @param {object} opts
+ *   volumio   {readState(), addQueueItems(items), replaceAndPlay(arg), search(q), browse(uri),
+ *              transitionPending?()}  (index.js wires Volumio; tests inject a fake)
+ *   postStep  (body, bearer) -> Promise<{status, body}>  the AI Worker call (default: HTTPS to
+ *             apiBase()/api/ai/step)
+ *   apiBase   () -> https origin or null (root's /etc/litgui-tunnel/api-base)
+ *   io, now, setTimer, clearTimer, log, tokenFile, dataDir, tunnelUid, volumioGid, playNow
+ */
+function AiRadio(opts) {
+  opts = opts || {};
+  this.io = opts.io || realIo;
+  this.now = opts.now || Date.now;
+  this.setTimer = opts.setTimer || function (fn, ms) { var t = setTimeout(fn, ms); if (t.unref) t.unref(); return t; };
+  this.clearTimer = opts.clearTimer || clearTimeout;
+  this.log = opts.log || function () {};
+  this.tokenFile = opts.tokenFile || TOKEN_FILE;
+  this.dataDir = opts.dataDir || DATA_DIR;
+  this.statePath = path.join(this.dataDir, STATE_NAME);
+  this.journalPath = path.join(this.dataDir, JOURNAL_NAME);
+  this.tunnelUid = opts.tunnelUid !== undefined ? opts.tunnelUid : lookupId('/etc/passwd', 'litgui-tunnel');
+  this.volumioGid = opts.volumioGid !== undefined ? opts.volumioGid : lookupId('/etc/group', 'volumio');
+  this.volumio = opts.volumio;
+  this.apiBase = opts.apiBase || function () { return null; };
+  this.postStep = opts.postStep || defaultPostStep(this);
+  // B-2 + B-16 (§22.3): Play now only when both establish the mutation boundary. Default off.
+  this.playNow = opts.playNow === true;
+
+  this.state = null;
+  this.uncertain = false;
+  this.tok = null;
+  this.skew = 0;
+  this.prevKeys = null; // {keys, until (local s), identity}
+  this.job = null;
+  this.rev = 0;
+  this.lastSnapshot = null;
+  this.salts = []; // [{salt, at}]
+  this.reason = null; // sticky availability reason from the AI Worker (§10)
+  this.commitChain = Promise.resolve();
+  this.journal = { horizon: 0, nonces: new Set(), maxTs: 0, lastCompact: 0, ok: false };
+  this.refusals = { windowStart: 0, n: 0, loggedAt: -Infinity };
+  this.timers = { poll: null, uncertain: null, ready: null };
+  this.started = false;
+}
+
+AiRadio.prototype._nowS = function () {
+  return Math.floor(this.now() / 1000);
+};
+
+AiRadio.prototype.start = function () {
+  // (paths resolved here: the controller's tests point dataDir / tokenFile at fixtures first)
+  this.statePath = path.join(this.dataDir, STATE_NAME);
+  this.journalPath = path.join(this.dataDir, JOURNAL_NAME);
+  try { this.io.mkdir(this.dataDir); } catch (e) {}
+  this._loadState();
+  this._loadJournal();
+  this.journal.lastCompact = this._nowS();
+  this.started = true;
+  this._poll();
+};
+
+AiRadio.prototype.stop = function () {
+  this.started = false;
+  var t = this.timers;
+  Object.keys(t).forEach(function (k) { if (t[k]) this.clearTimer(t[k]); t[k] = null; }, this);
+  if (this.job && (LIVE[this.job.phase] || this.job.phase === 'ready')) this._endJob(this.job, 'cancelled', 'cancelled');
+};
+
+/** §4.3: re-read the token file at least every 60 s (key refresh, re-pair detection). */
+AiRadio.prototype._poll = function () {
+  var self = this;
+  var tok = this._token();
+  if (tok) this._ensureIdentity(tok);
+  if (this.started) this.timers.poll = this.setTimer(function () { self._poll(); }, TOKEN_POLL_MS);
+};
+
+// ── token file ────────────────────────────────────────────────────────────────
+
+AiRadio.prototype._readTokenFile = function () {
+  var io = this.io;
+  var fd;
+  try {
+    fd = io.open(this.tokenFile, C.O_RDONLY | O_NOFOLLOW);
+  } catch (e) {
+    return null;
+  }
+  try {
+    var st = io.fstat(fd);
+    if (!st.isFile() || st.size > TOKEN_MAX) return null;
+    if (this.tunnelUid === null || this.volumioGid === null) return null;
+    if (st.uid !== this.tunnelUid || st.gid !== this.volumioGid || (st.mode & 4095) !== 416) return null; // 0640
+    var t = parseToken(io.read(fd, TOKEN_MAX + 1).toString('utf8'));
+    if (!t) return null;
+    t.mtime = Math.floor(st.mtimeMs / 1000);
+    return t;
+  } catch (e) {
+    return null;
+  } finally {
+    try { io.close(fd); } catch (e) {}
+  }
+};
+
+/**
+ * The current token file, or null (keys dropped at once). A refreshed file keeps the previous
+ * file's keys for 10 minutes only when its pairing {sub, aiOwner, aiPairEpoch} is the same.
+ * skew = mtime - aiIat, recorded when a new aiIat is first seen (§22.1, rev 10).
+ */
+AiRadio.prototype._token = function () {
+  var t = this._readTokenFile();
+  var nowS = this._nowS();
+  if (t) {
+    var skew = this.tok && this.tok.iat === t.iat ? this.skew : t.mtime - t.iat;
+    if (t.exp <= nowS - skew) t = null; // expired
+    else this.skew = skew;
+  }
+  if (!t) {
+    this.tok = null;
+    this.prevKeys = null;
+    return null;
+  }
+  var old = this.tok;
+  if (old && old.raw !== t.raw) {
+    if (old.sub === t.sub && old.owner === t.owner && old.pairEpoch === t.pairEpoch) {
+      this.prevKeys = { keys: [old.key, old.keyNext], until: nowS + PREV_KEY_GRACE_S, sub: t.sub, owner: t.owner, pairEpoch: t.pairEpoch };
+    } else {
+      this.prevKeys = null;
+    }
+  }
+  if (this.prevKeys && (this.prevKeys.until < nowS || this.prevKeys.sub !== t.sub || this.prevKeys.owner !== t.owner || this.prevKeys.pairEpoch !== t.pairEpoch)) {
+    this.prevKeys = null;
+  }
+  this.tok = t;
+  return t;
+};
+
+function tokIdentity(t) {
+  return { deviceId: t.sub, owner: t.owner, pairEpoch: t.pairEpoch };
+}
+
+/** §3.2: only the token file's identity decides; a change wipes everything (logical replacement). */
+AiRadio.prototype._ensureIdentity = function (tok) {
+  var id = tokIdentity(tok);
+  if (sameIdentity(this.state.identity, id)) return;
+  if (this.state.identity) {
+    this.log('[LitGUI] ai-identity-changed: AI state wiped');
+    if (this.job) this._endJob(this.job, 'cancelled', 'auth');
+    this.salts = [];
+    this._resetJournal();
+    this._replaceState(id);
+  } else {
+    var next = this._clone();
+    next.identity = id;
+    this._commitBestEffort(next);
+  }
+};
+
+// ── durable state (§22.11, §22.14) ────────────────────────────────────────────
+
+AiRadio.prototype._clone = function () {
+  return JSON.parse(JSON.stringify(this.state));
+};
+
+AiRadio.prototype._loadState = function () {
+  var s = null;
+  var io = this.io;
+  var fd;
+  try {
+    fd = io.open(this.statePath, C.O_RDONLY | O_NOFOLLOW);
+    try {
+      var st = io.fstat(fd);
+      if (st.isFile() && st.size <= STATE_MAX) s = JSON.parse(io.read(fd, STATE_MAX + 1).toString('utf8'));
+    } finally {
+      io.close(fd);
+    }
+  } catch (e) {
+    s = null;
+  }
+  if (validState(s)) {
+    this.state = s;
+    return;
+  }
+  // missing, unreadable, oversized or invalid -> recreated at start with a new epoch
+  this._replaceState(null);
+};
+
+/** A logical replacement: new epoch, generations from zero, no consent (§22.14). */
+AiRadio.prototype._replaceState = function (identity) {
+  var fresh = { v: 1, identity: identity, gens: freshGens(), consent: null };
+  this.state = fresh; // in memory even if the write fails: the next mutation writes it whole
+  this._commitBestEffort(fresh);
+};
+
+AiRadio.prototype._commitBestEffort = function (next) {
+  try {
+    this._commit(next);
+  } catch (e) {
+    if (!(e instanceof AiError)) throw e;
+    this.state = next;
+    this.log('[LitGUI] ai-state-write-failed (retried with the next mutation)');
+  }
+};
+
+/**
+ * One atomic replacement of ai-history.json. Returns "ok" or "uncertain" (published, directory
+ * fsync failed); throws ai_not_ready when nothing was published (temp write, fdatasync, rename).
+ */
+AiRadio.prototype._commit = function (next) {
+  var io = this.io;
+  var tmp = this.statePath + '.tmp-' + hex(6);
+  var body = JSON.stringify(next);
+  var fd = null;
+  var published = false;
+  try {
+    fd = io.open(tmp, C.O_WRONLY | C.O_CREAT | C.O_EXCL | O_NOFOLLOW, 416);
+    io.write(fd, body);
+    io.fdatasync(fd);
+    io.close(fd);
+    fd = null;
+    io.rename(tmp, this.statePath);
+    published = true;
+    io.fsyncDir(this.dataDir);
+    this.state = next;
+    return 'ok';
+  } catch (e) {
+    if (fd !== null) { try { io.close(fd); } catch (e2) {} }
+    if (!published) {
+      try { io.unlink(tmp); } catch (e3) {}
+      this.log('[LitGUI] ai-state-write-failed before publication');
+      fail('ai_not_ready');
+    }
+    this.state = next;
+    this._enterUncertain();
+    return 'uncertain';
+  }
+};
+
+AiRadio.prototype._enterUncertain = function () {
+  var self = this;
+  if (!this.uncertain) this.log('[LitGUI] ai-state-uncertain: directory fsync failed; mutations blocked');
+  this.uncertain = true;
+  if (this.timers.uncertain) return;
+  var tick = function () {
+    self.timers.uncertain = null;
+    if (!self.uncertain) return;
+    self._retryUncertain();
+    if (self.uncertain) self.timers.uncertain = self.setTimer(tick, UNCERTAIN_RETRY_MS);
+  };
+  this.timers.uncertain = this.setTimer(tick, UNCERTAIN_RETRY_MS);
+};
+
+AiRadio.prototype._retryUncertain = function () {
+  if (!this.uncertain) return;
+  try {
+    this.io.fsyncDir(this.dataDir);
+  } catch (e) {
+    return;
+  }
+  this.uncertain = false;
+  if (this.timers.uncertain) { this.clearTimer(this.timers.uncertain); this.timers.uncertain = null; }
+  this.log('[LitGUI] ai-state-confirmed: directory fsync succeeded');
+};
+
+// ── nonce journal (§22.1; best-effort filter) ─────────────────────────────────
+
+AiRadio.prototype._resetJournal = function () {
+  this.journal.horizon = 0;
+  this.journal.nonces = new Set();
+  this.journal.maxTs = 0;
+  this._writeJournal(0, []);
+};
+
+/** Missing, empty, torn or unreadable -> recreated; a torn last line is dropped. Never fail-closed. */
+AiRadio.prototype._loadJournal = function () {
+  var text = null;
+  var io = this.io;
+  var fd;
+  try {
+    fd = io.open(this.journalPath, C.O_RDONLY | O_NOFOLLOW);
+    try {
+      var st = io.fstat(fd);
+      if (st.isFile() && st.size <= JOURNAL_READ_MAX) text = io.read(fd, JOURNAL_READ_MAX + 1).toString('utf8');
+    } finally {
+      io.close(fd);
+    }
+  } catch (e) {
+    text = null;
+  }
+  var j = this.journal;
+  j.horizon = 0;
+  j.nonces = new Set();
+  j.maxTs = 0;
+  var lines = text ? text.split('\n') : [];
+  var torn = lines.length > 0 && lines[lines.length - 1] !== '';
+  if (!torn) lines.pop(); // the "" after the final newline
+  var m = lines.length ? /^H (0|[1-9][0-9]{0,15})$/.exec(lines[0]) : null;
+  if (!m) {
+    if (text) this.log('[LitGUI] ai-journal-recreated');
+    this._writeJournal(0, []);
+    return;
+  }
+  var recs = [];
+  var last = lines.length - 1;
+  for (var i = 1; i < lines.length; i++) {
+    var r = /^(0|[1-9][0-9]{0,15}) ([A-Za-z0-9_-]{22})$/.exec(lines[i]);
+    if (!r) {
+      if (i === last && torn) break; // torn final line: dropped
+      this.log('[LitGUI] ai-journal-recreated');
+      this._writeJournal(0, []);
+      return;
+    }
+    recs.push([Number(r[1]), r[2]]);
+  }
+  j.horizon = Number(m[1]);
+  recs.forEach(function (rec) {
+    j.nonces.add(rec[1]);
+    if (rec[0] > j.maxTs) j.maxTs = rec[0];
+  });
+  if (torn) this._writeJournal(j.horizon, recs);
+  j.recs = recs;
+};
+
+/** Atomic rewrite (temp, fdatasync, rename, directory fsync). Returns true when published. */
+AiRadio.prototype._writeJournal = function (horizon, recs) {
+  var io = this.io;
+  var tmp = this.journalPath + '.tmp-' + hex(6);
+  var body = 'H ' + horizon + '\n' + recs.map(function (r) { return r[0] + ' ' + r[1] + '\n'; }).join('');
+  var fd = null;
+  try {
+    fd = io.open(tmp, C.O_WRONLY | C.O_CREAT | C.O_EXCL | O_NOFOLLOW, 416);
+    io.write(fd, body);
+    io.fdatasync(fd);
+    io.close(fd);
+    fd = null;
+    io.rename(tmp, this.journalPath);
+    this.journal.recs = recs.slice();
+    this.journal.ok = true;
+    try { io.fsyncDir(this.dataDir); } catch (e) { /* best-effort filter: no durability claim */ }
+    return true;
+  } catch (e) {
+    if (fd !== null) { try { io.close(fd); } catch (e2) {} }
+    try { io.unlink(tmp); } catch (e3) {}
+    this.journal.ok = false;
+    this.log('[LitGUI] ai-journal-write-failed');
+    return false;
+  }
+};
+
+/**
+ * Compaction, at most every 10 minutes: horizon' = max(horizon, min(serverNowEst, maxAcceptedTs)
+ * - 600), bounded by Worker-signed timestamps, never lowered. Synchronous with the check-and-append
+ * (one lock: Node's thread), from the snapshot through the rename and directory fsync.
+ */
+AiRadio.prototype._maybeCompact = function (force) {
+  var j = this.journal;
+  var nowS = this._nowS();
+  if (!force && nowS - j.lastCompact < COMPACT_EVERY_S) return;
+  j.lastCompact = nowS;
+  var serverNow = nowS - this.skew;
+  var h = Math.max(j.horizon, Math.min(serverNow, j.maxTs) - 600);
+  var keep = (j.recs || []).filter(function (r) { return r[0] > h; });
+  if (!this._writeJournal(h, keep)) return;
+  j.horizon = h;
+  j.nonces = new Set(keep.map(function (r) { return r[1]; }));
+};
+
+/** §22.1 step 4. Throws replay_horizon / unauthorized / busy. */
+AiRadio.prototype._journalFilter = function (ts, nonce) {
+  var j = this.journal;
+  this._maybeCompact(false);
+  if (!(ts > j.horizon)) fail('replay_horizon');
+  if (j.nonces.has(nonce)) fail('unauthorized');
+  if (j.nonces.size >= JOURNAL_MAX) {
+    this._maybeCompact(true);
+    if (j.nonces.size >= JOURNAL_MAX) fail('busy');
+    if (!(ts > j.horizon)) fail('replay_horizon');
+  }
+  j.nonces.add(nonce);
+  if (ts > j.maxTs) j.maxTs = ts;
+  if (!j.recs) j.recs = [];
+  j.recs.push([ts, nonce]);
+  var io = this.io;
+  var fd = null;
+  try {
+    if (!j.ok) {
+      // not established (creation failed earlier): publish the whole journal instead
+      if (!this._writeJournal(j.horizon, j.recs)) throw new Error('journal');
+    } else {
+      fd = io.open(this.journalPath, C.O_WRONLY | C.O_APPEND | O_NOFOLLOW);
+      io.write(fd, ts + ' ' + nonce + '\n');
+      io.fdatasync(fd);
+    }
+  } catch (e) {
+    // The filter is skipped for this request; the generation fences still hold (test 56).
+    this.log('[LitGUI] ai-journal-append-failed');
+  } finally {
+    if (fd !== null) { try { io.close(fd); } catch (e2) {} }
+  }
+};
+
+// ── request admission ─────────────────────────────────────────────────────────
+
+AiRadio.prototype._refused = function () {
+  var r = this.refusals;
+  var nowS = this._nowS();
+  if (nowS - r.windowStart >= 60) { r.windowStart = nowS; r.n = 0; }
+  r.n++;
+  if (r.n > 20 && nowS - r.loggedAt >= 3600) {
+    r.loggedAt = nowS;
+    this.log('[LitGUI] ai-route-refusals: more than 20 refused requests in a minute');
+  }
+};
+
+/** Steps 1-6 (no state read before the MAC passes). Returns the parsed op and the token. */
+AiRadio.prototype._admit = function (data) {
+  if (!plainObject(data)) fail('unauthorized');
+  var size;
+  try { size = Buffer.byteLength(JSON.stringify(data), 'utf8'); } catch (e) { fail('bad_request'); }
+  if (size > DATA_MAX) fail('bad_request');
+  var tok = this._token();
+  if (!tok) fail('ai_not_ready');
+  var a = data.auth;
+  if (!exactKeys(a, ['ts', 'nonce', 'mac']) || !nonNegInt(a.ts) || typeof a.nonce !== 'string' || !NONCE_RE.test(a.nonce) ||
+      typeof a.mac !== 'string' || !HEX64.test(a.mac) || typeof data.owner !== 'string') {
+    fail('unauthorized');
+  }
+  if (Math.abs(this._nowS() - this.skew - a.ts) > FRESH_S) fail('unauthorized');
+  var fields = macFields(data);
+  var keys = [tok.key, tok.keyNext];
+  if (this.prevKeys && this.prevKeys.until >= this._nowS()) keys = keys.concat(this.prevKeys.keys);
+  var okMac = false;
+  for (var i = 0; i < keys.length; i++) {
+    // every candidate is compared, in constant time, whatever matched before
+    if (constEq(requestMac(keys[i], tok.sub, data.owner, tok.pairEpoch, a.ts, a.nonce, fields), a.mac)) okMac = true;
+  }
+  if (!okMac) fail('unauthorized');
+  if (!constEq(data.owner, tok.owner)) fail('unauthorized');
+  this._journalFilter(a.ts, a.nonce);
+  if (!UUID_RE.test(data.owner)) fail('bad_request');
+  var op = parseOp(data);
+  if (!op) fail('bad_request');
+  return { op: op, tok: tok };
+};
+
+/** Resolves with the answer; rejects with a code string, or {code:"stale_gen", gens}. */
+AiRadio.prototype.handle = function (data) {
+  var self = this;
+  var r;
+  try {
+    r = this._admit(data);
+    this._ensureIdentity(r.tok);
+    var out = this._dispatch(r.op, r.tok);
+    return Promise.resolve(out).catch(function (e) { return Promise.reject(self._rejection(e)); });
+  } catch (e) {
+    return Promise.reject(this._rejection(e));
+  }
+};
+
+AiRadio.prototype._rejection = function (e) {
+  if (!(e instanceof AiError)) {
+    this.log('[LitGUI] ai-endpoint-error: ' + (e && e.message ? e.message : e));
+    return 'device_error';
+  }
+  if (e.aiCode === 'unauthorized') this._refused();
+  if (e.aiCode === 'stale_gen') return { code: 'stale_gen', gens: copyGens(this.state.gens) };
+  return e.aiCode;
+};
+
+AiRadio.prototype._dispatch = function (op, tok) {
+  if (op.op === 'status') {
+    this._retryUncertain();
+    return this._status();
+  }
+  if (this.uncertain) fail('ai_uncertain');
+  switch (op.op) {
+    case 'build': return this._build(op, tok);
+    case 'place': return this._place(op);
+    case 'cancel': return this._cancel(op);
+    case 'consent': return this._consent(op);
+    case 'withdraw': return this._withdraw(op);
+    case 'clearHistory': return this._clearHistory(op);
+  }
+  fail('bad_request');
+};
+
+AiRadio.prototype._cas = function (expect) {
+  var g = this.state.gens;
+  var ok = Object.keys(expect).every(function (k) { return expect[k] === g[k]; });
+  if (!ok) fail('stale_gen');
+};
+
+AiRadio.prototype._consentCurrent = function () {
+  var c = this.state.consent;
+  var id = this.state.identity;
+  return !!c && !!id && c.version === CONSENT_VERSION && c.owner === id.owner && c.deviceId === id.deviceId;
+};
+
+/** Commit or answer: ok -> continue; uncertain -> ai_uncertain with the op's effects skipped. */
+AiRadio.prototype._mutate = function (next) {
+  if (this._commit(next) === 'uncertain') fail('ai_uncertain');
+};
+
+// ── status ────────────────────────────────────────────────────────────────────
+
+AiRadio.prototype._issueSalt = function () {
+  var nowMs = this.now();
+  this.salts = this.salts.filter(function (s) { return nowMs - s.at < SALT_TTL_MS; });
+  var salt = hex(16);
+  this.salts.push({ salt: salt, at: nowMs });
+  if (this.salts.length > SALT_MAX) this.salts.shift();
+  return salt;
+};
+
+function marker(salt, uri) {
+  return sha256hex(salt + uri).slice(0, 12);
+}
+
+AiRadio.prototype._readState = function () {
+  var s = this.volumio.readState();
+  // rev: monotonic; advanced by own commits and by any change seen in the authoritative state
+  // (B-16's transition wrappers replace this observation when Play now ships).
+  var snap = JSON.stringify([s.queue.map(function (q) { return q.uri; }), s.position, s.status, s.service]);
+  if (this.lastSnapshot !== null && snap !== this.lastSnapshot) this.rev++;
+  this.lastSnapshot = snap;
+  return s;
+};
+
+/** §3.2: hex(sha256(serialised queue URIs ‖ position ‖ status ‖ service))[0:16]. */
+function stateToken(s) {
+  return sha256hex(JSON.stringify([s.queue.map(function (q) { return q.uri; }), s.position, s.status, s.service])).slice(0, 16);
+}
+
+AiRadio.prototype._publicJob = function (job) {
+  if (!job) return undefined;
+  var out = { id: job.id, phase: job.phase };
+  if (LIVE[job.phase] || job.phase === 'ready' || job.phase === 'placing') out.token = job.token;
+  if (job.phase === 'placed') out.added = job.added;
+  if (job.error) out.error = job.error;
+  if (job.phase === 'ready' && job.ready) out.ready = { count: job.ready.count, stateToken: job.ready.stateToken, rev: job.ready.rev };
+  return out;
+};
+
+AiRadio.prototype._status = function () {
+  var consent = this._consentCurrent();
+  var out = {
+    enabled: consent,
+    consent: consent,
+    uncertain: this.uncertain,
+    gens: copyGens(this.state.gens),
+    radio: { on: false }
+  };
+  if (!consent) out.reason = 'consent_required';
+  else if (this.reason) out.reason = this.reason;
+  this._expireReady();
+  var job = this._publicJob(this.job);
+  if (job) out.job = job;
+  try {
+    var s = this._readState();
+    var cur = s.queue[s.position];
+    if (cur && typeof cur.uri === 'string' && cur.uri && s.status !== undefined) {
+      var salt = this._issueSalt();
+      out.radio.current = { position: s.position, marker: marker(salt, cur.uri), salt: salt };
+    }
+  } catch (e) {}
+  return out;
+};
+
+// ── jobs ──────────────────────────────────────────────────────────────────────
+
+AiRadio.prototype._endJob = function (job, phase, error) {
+  job.phase = phase;
+  if (error) job.error = error;
+  job.items = null;
+  if (this.timers.ready && this.job === job) { this.clearTimer(this.timers.ready); this.timers.ready = null; }
+};
+
+AiRadio.prototype._expireReady = function () {
+  var j = this.job;
+  if (j && j.phase === 'ready' && this.now() - j.readyAt >= READY_TTL_MS) this._endJob(j, 'expired', 'expired');
+};
+
+AiRadio.prototype._build = function (op, tok) {
+  this._cas(op.expect);
+  if (!this._consentCurrent()) fail('consent_required');
+  if (this.job && LIVE[this.job.phase]) fail('busy');
+  var next = this._clone();
+  next.gens.jobSeq += 1;
+  // jobSeq + 1 (= the job id) is durable before any search or model call (§22.14). On
+  // ai_uncertain the job never starts (G3): _mutate throws before it is created.
+  this._mutate(next);
+  if (this.job && this.job.phase === 'ready') this._endJob(this.job, 'discarded', 'superseded');
+  var g = this.state.gens;
+  var job = {
+    id: g.epoch + ':' + g.jobSeq,
+    token: hex(16),
+    phase: 'planning',
+    prompt: op.prompt,
+    count: op.count,
+    consentGen: g.consentGen,
+    historyGen: g.historyGen,
+    identity: tokIdentity(tok),
+    seed: null,
+    items: null,
+    ready: null,
+    added: 0,
+    error: null
+  };
+  this.job = job;
+  if (op.seedMarker) {
+    // §5.1: the marker must be the one this plugin issued for the track playing at job start.
+    job.seed = this._seedFor(op.seedMarker);
+    if (!job.seed) this._endJob(job, 'failed', 'seed_changed');
+  }
+  if (job.phase === 'planning') this._runJob(job);
+  return { job: this._publicJob(job), gens: copyGens(g) };
+};
+
+AiRadio.prototype._seedFor = function (m) {
+  var s;
+  try { s = this._readState(); } catch (e) { return null; }
+  var cur = s.queue[s.position];
+  if (!cur || typeof cur.uri !== 'string' || !cur.uri) return null;
+  var nowMs = this.now();
+  var hit = this.salts.some(function (x) { return nowMs - x.at < SALT_TTL_MS && constEq(marker(x.salt, cur.uri), m); });
+  if (!hit) return null;
+  return { title: clip(cur.title, 80), artist: clip(cur.artist, 60), album: clip(cur.album, 60) };
+};
+
+function JobStop(code) {
+  this.code = code;
+}
+
+/** §5.0 + §22.2: re-checked before every outbound step and after every answer. */
+AiRadio.prototype._gate = function (job) {
+  if (this.job !== job || job.phase === 'cancelled') throw new JobStop(null);
+  var g = this.state.gens;
+  if (!this._consentCurrent() || g.consentGen !== job.consentGen) throw new JobStop('consent_withdrawn');
+  if (g.historyGen !== job.historyGen) throw new JobStop('cleared');
+  var tok = this._token();
+  if (!tok || !sameIdentity(tokIdentity(tok), job.identity) || !sameIdentity(this.state.identity, job.identity)) throw new JobStop('auth');
+  return tok;
+};
+
+/** One AI Worker call. Maps refusals to job errors (§8.4, §10). */
+AiRadio.prototype._step = function (job, body) {
+  var self = this;
+  var tok = this._gate(job);
+  return Promise.resolve()
+    .then(function () { return self.postStep(body, tok.token); })
+    .then(function (r) {
+      self._gate(job);
+      var b = r && plainObject(r.body) ? r.body : {};
+      var st = r ? r.status : 0;
+      if (st === 200) return b;
+      if (st === 402) {
+        var c = ['subscription_required', 'device_limit', 'payment_grace'].indexOf(b.code) !== -1 ? b.code : 'subscription_required';
+        self.reason = c;
+        throw new JobStop(c);
+      }
+      if (st === 401) throw new JobStop('auth');
+      if (st === 429) {
+        throw new JobStop(['ai_busy', 'ai_daily_cap', 'ai_plan_cap', 'ai_global_cap', 'ai_rate'].indexOf(b.error) !== -1 ? b.error : 'ai_rate');
+      }
+      if (st === 503) { self.reason = 'unavailable'; throw new JobStop('unavailable'); }
+      if (st === 502) throw new JobStop('ai_unavailable');
+      if (st === 413) throw new JobStop('too_large');
+      throw new JobStop('unreachable');
+    }, function (e) {
+      if (e instanceof JobStop) throw e;
+      self._gate(job);
+      throw new JobStop('unreachable');
+    });
+};
+
+AiRadio.prototype._services = function (job) {
+  var self = this;
+  this._gate(job);
+  return Promise.resolve()
+    .then(function () { return self.volumio.browse(''); })
+    .then(function (res) {
+      var out = ['mpd'];
+      var lists = res && res.navigation && Array.isArray(res.navigation.lists) ? res.navigation.lists : [];
+      var seen = {};
+      lists.forEach(function (l) {
+        (Array.isArray(l.items) ? l.items : []).forEach(function (it) {
+          var u = it && typeof it.uri === 'string' ? it.uri : '';
+          if (/^qobuz(:|$)/.test(u)) seen.qobuz = 1;
+          if (/^tidal(:|$)/.test(u)) seen.tidal = 1;
+        });
+      });
+      if (seen.qobuz) out.push('qobuz');
+      if (seen.tidal) out.push('tidal');
+      return out;
+    }, function () { return ['mpd']; });
+};
+
+/** §5.2 step 2: a validated candidate or null. */
+function validSong(it) {
+  if (!plainObject(it) || it.type !== 'song') return null;
+  var service = it.service;
+  if (!own(SONG_URI, service) || typeof it.uri !== 'string' || !SONG_URI[service].test(it.uri)) return null;
+  if (service === 'mpd' && it.uri.split('/').some(function (seg) { return seg === '..'; })) return null;
+  var title = clip(it.title, 80);
+  var artist = clip(it.artist, 60);
+  if (!title || !artist) return null;
+  var c = { uri: it.uri, service: service, title: title, artist: artist, album: clip(it.album, 60) };
+  if (typeof it.albumart === 'string' && it.albumart.length <= 2048) c.albumart = it.albumart;
+  var y = typeof it.year === 'number' ? it.year : (typeof it.year === 'string' && /^[0-9]{4}/.test(it.year) ? Number(it.year.slice(0, 4)) : null);
+  if (Number.isInteger(y) && y >= 1000 && y <= 2999) c.year = y;
+  if (typeof it.duration === 'number' && it.duration > 0 && it.duration < 86400) c.duration = Math.round(it.duration);
+  c.key = songKey(c.artist, c.title);
+  return c;
+}
+
+function resultItems(res) {
+  var lists = res && res.navigation && Array.isArray(res.navigation.lists) ? res.navigation.lists : [];
+  var out = [];
+  lists.forEach(function (l) { if (l && Array.isArray(l.items)) out = out.concat(l.items); });
+  return out;
+}
+
+AiRadio.prototype._gatherQuery = function (job, q) {
+  var self = this;
+  this._gate(job);
+  return Promise.resolve()
+    .then(function () { return self.volumio.search(q); })
+    .then(function (res) {
+      self._gate(job);
+      var items = resultItems(res);
+      var songs = [];
+      var album = null;
+      items.forEach(function (it) {
+        var c = validSong(it);
+        if (c && songs.length < PER_QUERY_MAX) songs.push(c);
+        if (!album && it && typeof it.uri === 'string' && it.type !== 'song' && ALBUM_URI.some(function (re) { return re.test(it.uri); })) album = it.uri;
+      });
+      if (!album) return songs;
+      self._gate(job);
+      return Promise.resolve()
+        .then(function () { return self.volumio.browse(album); })
+        .then(function (b) {
+          self._gate(job);
+          var n = 0;
+          resultItems(b).forEach(function (it) {
+            if (n >= ALBUM_SONGS_MAX) return;
+            var c = validSong(it);
+            if (c) { n++; if (songs.length < PER_QUERY_MAX) songs.push(c); }
+          });
+          return songs;
+        }, function (e) { if (e instanceof JobStop) throw e; return songs; });
+    }, function (e) { if (e instanceof JobStop) throw e; return []; });
+};
+
+/** D1 pool dedup (preference local -> qobuz -> tidal) and the queue part of D2. */
+function dedupe(cands, queuedKeys) {
+  var best = new Map();
+  cands.forEach(function (c) {
+    if (queuedKeys.has(c.key)) return;
+    var prev = best.get(c.key);
+    if (!prev || SERVICE_RANK[c.service] < SERVICE_RANK[prev.service]) best.set(c.key, c);
+  });
+  var seen = new Set();
+  var out = [];
+  cands.forEach(function (c) {
+    var b = best.get(c.key);
+    if (b && !seen.has(c.key)) { seen.add(c.key); out.push(b); }
+  });
+  return out;
+}
+
+function queueKeys(s) {
+  var set = new Set();
+  s.queue.forEach(function (q) {
+    if (q && typeof q.title === 'string' && typeof q.artist === 'string') set.add(songKey(q.artist, q.title));
+  });
+  return set;
+}
+
+function validPlan(b) {
+  if (!plainObject(b) || !Array.isArray(b.queries)) return null;
+  var seen = new Set();
+  var qs = [];
+  b.queries.forEach(function (x) {
+    var q = x && typeof x.q === 'string' ? x.q : '';
+    if (!QUERY_RE.test(q) || q.indexOf('://') !== -1 || /[0-9]{5}/.test(q) || q.indexOf('@') !== -1) return;
+    var k = q.toLowerCase();
+    if (seen.has(k) || qs.length >= 10) return;
+    seen.add(k);
+    qs.push(q);
+  });
+  return qs.length ? qs : null;
+}
+
+AiRadio.prototype._runJob = function (job) {
+  var self = this;
+  var base = { prompt: job.prompt };
+  if (job.seed) base.seed = job.seed;
+  return this._services(job)
+    .then(function (services) {
+      return self._step(job, Object.assign({ stage: 'plan' }, base, { services: services }));
+    })
+    .then(function (plan) {
+      var qs = validPlan(plan);
+      if (!qs) throw new JobStop('ai_unavailable');
+      job.phase = 'searching';
+      var all = [];
+      var i = 0;
+      var worker = function () {
+        if (i >= qs.length) return Promise.resolve();
+        var q = qs[i++];
+        return self._gatherQuery(job, q).then(function (songs) { all = all.concat(songs); return worker(); });
+      };
+      var pool = [];
+      for (var w = 0; w < SEARCH_CONCURRENCY; w++) pool.push(worker());
+      return Promise.all(pool).then(function () { return all; });
+    })
+    .then(function (all) {
+      self._gate(job);
+      var s = self._readState();
+      var cands = dedupe(all, queueKeys(s)).slice(0, CANDIDATES_MAX);
+      var rows = [];
+      var map = new Map();
+      var body = Object.assign({ stage: 'pick' }, base, { count: job.count, candidates: rows });
+      for (var k = 0; k < cands.length; k++) {
+        var c = cands[k];
+        var row = { id: 'c' + (k + 1), t: c.title, a: c.artist, al: c.album };
+        if (c.year !== undefined) row.y = c.year;
+        if (c.duration !== undefined) row.d = c.duration;
+        rows.push(row);
+        if (Buffer.byteLength(JSON.stringify(body), 'utf8') > PICK_BYTES_MAX) { rows.pop(); break; }
+        map.set(row.id, c);
+      }
+      if (rows.length < MIN_PICKS) throw new JobStop('not_enough_matches');
+      job.phase = 'choosing';
+      return self._step(job, body).then(function (r) { return { r: r, map: map }; });
+    })
+    .then(function (x) {
+      var picks = plainObject(x.r) && Array.isArray(x.r.picks) ? x.r.picks : null;
+      if (!picks) throw new JobStop('ai_unavailable');
+      var seenId = new Set();
+      var seenKey = new Set();
+      var items = [];
+      picks.forEach(function (id) {
+        if (typeof id !== 'string' || seenId.has(id) || !x.map.has(id) || items.length >= job.count) return;
+        seenId.add(id);
+        var c = x.map.get(id);
+        if (!validSong({ type: 'song', service: c.service, uri: c.uri, title: c.title, artist: c.artist })) return;
+        if (seenKey.has(c.key)) return; // D3 duplicates
+        seenKey.add(c.key);
+        items.push(c);
+      });
+      self._gate(job);
+      var s = self._readState();
+      var qk = queueKeys(s);
+      items = items.filter(function (c) { return !qk.has(c.key); });
+      if (items.length < MIN_PICKS) throw new JobStop('not_enough_matches');
+      job.items = items;
+      job.ready = { count: items.length, stateToken: stateToken(s), rev: self.rev };
+      job.readyAt = self.now();
+      job.phase = 'ready';
+      self.reason = null;
+      self.timers.ready = self.setTimer(function () { self.timers.ready = null; self._expireReady(); }, READY_TTL_MS);
+      self.log('[LitGUI] ai-build ready job=' + job.id + ' count=' + items.length);
+    })
+    .catch(function (e) {
+      if (self.job !== job || !(LIVE[job.phase])) return;
+      var code = e instanceof JobStop ? e.code : 'device_error';
+      if (!(e instanceof JobStop)) self.log('[LitGUI] ai-build-error job=' + job.id + ': ' + (e && e.message ? e.message : e));
+      if (code) self._endJob(job, 'failed', code);
+      self.log('[LitGUI] ai-build failed job=' + job.id + ' reason=' + (code || 'cancelled'));
+    });
+};
+
+/** A live job matching id + token (constant time), or null. A wrong token consumes nothing. */
+AiRadio.prototype._jobFor = function (jobId, jobToken) {
+  var j = this.job;
+  if (!j) return null;
+  var idOk = constEq(j.id, jobId);
+  var tokOk = constEq(j.token, jobToken);
+  return idOk && tokOk ? j : null;
+};
+
+AiRadio.prototype._place = function (op) {
+  var self = this;
+  var job = this._jobFor(op.jobId, op.jobToken);
+  if (!job) fail('job_not_found');
+  this._expireReady();
+  if (job.phase === 'placing' || job.phase === 'placed' || job.phase === 'discarded') fail('already_placed');
+  if (LIVE[job.phase]) fail('busy');
+  if (job.phase !== 'ready') fail('job_not_found');
+  if (op.choice === 'playnow' && !this.playNow) fail('bad_request'); // not offered until B-2 + B-16
+  // §22.3: single use, before anything else.
+  job.phase = 'placing';
+  if (op.choice === 'discard') {
+    this._endJob(job, 'discarded');
+    return { job: this._publicJob(job) };
+  }
+  var run = function () {
+    // One synchronous block: authoritative read, every check, then the Volumio call (§9.5, §22.3).
+    if (self.job !== job) fail('job_not_found');
+    var g = self.state.gens;
+    var tok = self._token();
+    if (!tok || !sameIdentity(tokIdentity(tok), job.identity) || !sameIdentity(self.state.identity, job.identity)) {
+      self._endJob(job, 'failed', 'auth');
+      fail('job_not_found');
+    }
+    if (!self._consentCurrent() || g.consentGen !== job.consentGen) {
+      self._endJob(job, 'failed', 'consent_withdrawn');
+      fail('consent_required');
+    }
+    if (g.historyGen !== job.historyGen) {
+      self._endJob(job, 'failed', 'cleared');
+      fail('job_not_found');
+    }
+    if (self.uncertain) { job.phase = 'ready'; fail('ai_uncertain'); }
+    var s = self._readState();
+    var tokNow = stateToken(s);
+    var changed = tokNow !== op.stateToken || tokNow !== job.ready.stateToken;
+    if (op.choice === 'playnow') {
+      var pending = typeof self.volumio.transitionPending === 'function' ? self.volumio.transitionPending() !== false : true;
+      if (op.expect.epoch !== g.epoch || op.expect.rev !== job.ready.rev || self.rev !== job.ready.rev || pending) changed = true;
+    }
+    if (changed) {
+      // the decision is not consumed: the card refreshes with a new token (§9.5)
+      job.ready = { count: job.items.length, stateToken: tokNow, rev: self.rev };
+      job.readyAt = self.now();
+      job.phase = 'ready';
+      fail('state_changed');
+    }
+    // D4 (queue part): drop picks whose key is queued now
+    var qk = queueKeys(s);
+    var items = job.items.filter(function (c) { return !qk.has(c.key); });
+    var list = items.map(function (c) {
+      var it = { uri: c.uri, service: c.service, title: c.title, name: c.title, artist: c.artist, album: c.album };
+      if (c.albumart) it.albumart = c.albumart;
+      if (c.duration !== undefined) it.duration = c.duration;
+      return it;
+    });
+    self.rev++;
+    var call = op.choice === 'playnow'
+      ? self.volumio.replaceAndPlay({ item: list[0], list: list, index: 0 })
+      : self.volumio.addQueueItems(list);
+    return Promise.resolve(call).then(function () {
+      self.lastSnapshot = null;
+      job.added = list.length;
+      self._endJob(job, 'placed');
+      self.log('[LitGUI] ai-build placed job=' + job.id + ' n=' + list.length + ' choice=' + op.choice);
+      return { job: self._publicJob(job) };
+    }, function () {
+      self._endJob(job, 'failed', 'queue_failed');
+      fail('queue_failed');
+    });
+  };
+  // §9.5: one promise chain per device for every AI commit.
+  var p = this.commitChain.then(run);
+  this.commitChain = p.catch(function () {});
+  return p;
+};
+
+AiRadio.prototype._cancel = function (op) {
+  var job = this._jobFor(op.jobId, op.jobToken);
+  this._expireReady();
+  if (!job || !(LIVE[job.phase] || job.phase === 'ready')) fail('job_not_found');
+  this._endJob(job, 'cancelled', 'cancelled');
+  return { job: this._publicJob(job) };
+};
+
+// ── consent and history (§22.2, §22.10, §22.14) ───────────────────────────────
+
+AiRadio.prototype._consent = function (op) {
+  this._cas(op.expect);
+  var next = this._clone();
+  next.consent = { version: op.version, owner: next.identity ? next.identity.owner : '', deviceId: next.identity ? next.identity.deviceId : '' };
+  next.gens.consentGen += 1;
+  this._mutate(next);
+  return { consent: this._consentCurrent(), gens: copyGens(this.state.gens) };
+};
+
+AiRadio.prototype._withdraw = function (op) {
+  this._cas(op.expect);
+  var next = this._clone();
+  next.consent = null;
+  next.gens.consentGen += 1;
+  next.gens.radioGen += 1;
+  if (op.clear) next.gens.historyGen += 1;
+  var r = this._commit(next); // ai_not_ready propagates: no effect
+  // jobs end after the write (their gate also sees the new consentGen in memory)
+  if (this.job && (LIVE[this.job.phase] || this.job.phase === 'ready')) this._endJob(this.job, 'cancelled', 'consent_withdrawn');
+  this.reason = null;
+  if (r === 'uncertain') fail('ai_uncertain');
+  return { consent: false, gens: copyGens(this.state.gens) };
+};
+
+AiRadio.prototype._clearHistory = function (op) {
+  this._cas(op.expect);
+  var next = this._clone();
+  next.gens.historyGen += 1; // P1 keeps no play history yet; the generation fences running builds
+  var r = this._commit(next);
+  if (this.job && (LIVE[this.job.phase] || this.job.phase === 'ready')) this._endJob(this.job, 'cancelled', 'cleared');
+  if (r === 'uncertain') fail('ai_uncertain');
+  return { gens: copyGens(this.state.gens) };
+};
+
+// ── default network calls ─────────────────────────────────────────────────────
+
+function readBounded(res, max, cb) {
+  var chunks = [];
+  var n = 0;
+  var done = false;
+  res.on('data', function (d) {
+    if (done) return;
+    n += d.length;
+    if (n > max) { done = true; res.destroy(); cb(new Error('too_large')); return; }
+    chunks.push(d);
+  });
+  res.on('end', function () { if (!done) { done = true; cb(null, Buffer.concat(chunks).toString('utf8')); } });
+  res.on('error', function (e) { if (!done) { done = true; cb(e); } });
+}
+
+/** POST {apiBase}/api/ai/step, bearer aiToken; no redirects; 64 KiB answer cap; 60 s. */
+function defaultPostStep(ai) {
+  return function (body, bearer) {
+    return new Promise(function (resolve, reject) {
+      var base = ai.apiBase();
+      if (!base || !/^https:\/\//.test(base)) return reject(new Error('no api base'));
+      var payload = JSON.stringify(body);
+      var req = https.request(base + '/api/ai/step', {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer ' + bearer,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'Content-Length': Buffer.byteLength(payload)
+        },
+        timeout: 60000
+      }, function (res) {
+        readBounded(res, 65536, function (err, text) {
+          if (err) return reject(err);
+          var json = null;
+          try { json = JSON.parse(text); } catch (e) { json = null; }
+          resolve({ status: res.statusCode, body: json });
+        });
+      });
+      req.on('timeout', function () { req.destroy(new Error('timeout')); });
+      req.on('error', reject);
+      req.end(payload);
+    });
+  };
+}
+
+/** GET http://127.0.0.1:3000<path> (fixed destination), 8 s, 4 MiB cap, JSON. */
+function localGet(pathAndQuery) {
+  return new Promise(function (resolve, reject) {
+    var req = http.get({ host: '127.0.0.1', port: 3000, path: pathAndQuery, timeout: 8000, headers: { Accept: 'application/json' } }, function (res) {
+      if (res.statusCode !== 200) { res.resume(); return reject(new Error('HTTP ' + res.statusCode)); }
+      readBounded(res, 4 * 1024 * 1024, function (err, text) {
+        if (err) return reject(err);
+        try { resolve(JSON.parse(text)); } catch (e) { reject(e); }
+      });
+    });
+    req.on('timeout', function () { req.destroy(new Error('timeout')); });
+    req.on('error', reject);
+  });
+}
+
+module.exports = {
+  AiRadio: AiRadio,
+  canonicalJson: canonicalJson,
+  songKey: songKey,
+  parseToken: parseToken,
+  localGet: localGet,
+  CONSENT_VERSION: CONSENT_VERSION
+};

@@ -1,0 +1,986 @@
+// T73 P1: plugin/ai-radio.js (the litgui-ai pluginEndpoint) against T73-DESIGN.md rev 14
+// (litgui-site f4bd2a3): §3.2 T-R1..T-R6, §22.1 request MAC + nonce journal, §22.2 withdrawal,
+// §22.14 generation fences, §16.16 gates G1-G3 (tests 61, 65-70), §20.4 plugin-side tests
+// (1-7, 15, 16, 43, 44, 55-63) and the builder. Requests are built from the DOC's formula
+// (specMac below), never from the plugin's code. Real files in a scratch dir; faults injected
+// through the io layer; virtual clock and timers. No dependencies:
+//   node --test tests/plugin/ai-radio.test.mjs
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import { createRequire } from "node:module";
+import { withEnv, flush, stateFile, PLAN, songs, hexN, uuid, T0, UID, GID } from "./ai-harness.mjs";
+
+const require = createRequire(import.meta.url);
+const { songKey } = require("../../plugin/ai-radio.js");
+
+// ── §3.2 T-R1..T-R6, LAN re-check ─────────────────────────────────────────────
+
+test("T-R1: no auth -> unauthorized, and no state read (spy)", withEnv(async (env) => {
+  const ai = env.start();
+  let reads = 0;
+  let st = ai.state;
+  Object.defineProperty(ai, "state", { get() { reads++; return st; }, set(x) { st = x; }, configurable: true });
+  const opens = env.stateOpens;
+  for (const data of [{ op: "status" }, { op: "status", owner: env.owner }, { auth: null, owner: env.owner, op: "status" }]) {
+    const r = await env.call(data);
+    assert.equal(r.err, "unauthorized");
+  }
+  assert.equal(reads, 0, "AI state was read before the MAC passed");
+  assert.equal(env.stateOpens, opens, "state file opened");
+}));
+
+test("T-R2: a MAC of the right length under the wrong key, or over a different op -> unauthorized (constant-time compare)", withEnv(async (env) => {
+  env.start();
+  assert.equal((await env.send("status", {}, { key: hexN(32) })).err, "unauthorized");
+  const good = env.req("status");
+  const other = env.req("clearHistory", { expect: { epoch: hexN(16), historyGen: 0 } });
+  // the MAC of one op on the body of another
+  assert.equal((await env.call({ ...other, auth: { ...other.auth, nonce: good.auth.nonce, mac: good.auth.mac } })).err, "unauthorized");
+  // a changed field after signing
+  const b = env.req("status");
+  assert.equal((await env.call({ ...b, extra: 1 })).err, "unauthorized");
+  const spy = crypto.timingSafeEqual;
+  let calls = 0;
+  crypto.timingSafeEqual = (a, c) => { calls++; return spy(a, c); };
+  try {
+    await env.send("status", {}, { key: hexN(32) });
+  } finally {
+    crypto.timingSafeEqual = spy;
+  }
+  assert.ok(calls >= 2, "MAC compared with timingSafeEqual (both keys)");
+}));
+
+test("T-R3 / LAN re-check: data as a string (GET form) or null -> unauthorized; a LAN status without a MAC -> unauthorized", withEnv(async (env) => {
+  env.start();
+  for (const d of ["op=status", null, ["status"], 5]) assert.equal((await env.call(d)).err, "unauthorized");
+  assert.equal((await env.call({ op: "status" })).err, "unauthorized");
+  assert.equal((await env.call({ op: ["status"] })).err, "unauthorized"); // a query parsed into an object
+}));
+
+test("T-R4: serialised data > 2 KiB -> bad_request", withEnv(async (env) => {
+  env.start();
+  const g = (await env.status()).gens;
+  const r = await env.send("build", env.buildFields(g, { pad: "x".repeat(2100) }));
+  assert.equal(r.err, "bad_request");
+}));
+
+test("T-R5: valid MAC + unknown op key or unknown op -> bad_request; malformed owner -> refused (§22.1 owner check precedes)", withEnv(async (env) => {
+  env.start();
+  assert.equal((await env.send("status", { extra: true })).err, "bad_request");
+  assert.equal((await env.send("radio", { on: false, expect: {} })).err, "bad_request");
+  assert.equal((await env.send("status", {}, { owner: "not-a-uuid" })).err, "unauthorized");
+}));
+
+test("T-R6: token file missing -> ai_not_ready; bad owner / group / mode / size / expired -> ai_not_ready", withEnv(async (env) => {
+  env.start();
+  fs.rmSync(env.tokenFile);
+  assert.equal((await env.send("status")).err, "ai_not_ready");
+  env.writeToken();
+  assert.ok((await env.send("status")).ok);
+  for (const bad of [{ uid: 0 }, { gid: 0 }, { mode: 0o644 }, { mode: 0o600 }, { isFile: false }]) {
+    env.tokenStat = { uid: UID, gid: GID, mode: 0o640, ...bad };
+    assert.equal((await env.send("status")).err, "ai_not_ready", JSON.stringify(bad));
+  }
+  env.tokenStat = { uid: UID, gid: GID, mode: 0o640 };
+  fs.writeFileSync(env.tokenFile, "x".repeat(5000));
+  assert.equal((await env.send("status")).err, "ai_not_ready");
+  env.writeToken({ exp: Math.floor(env.t / 1000) - 1 });
+  assert.equal((await env.send("status")).err, "ai_not_ready");
+  env.writeToken({ key: "zz" });
+  assert.equal((await env.send("status")).err, "ai_not_ready");
+}));
+
+test("a valid MAC + status -> the minimal status (gens, consent, current marker)", withEnv(async (env) => {
+  env.start();
+  const s = await env.status();
+  assert.deepEqual(Object.keys(s).sort(), ["consent", "enabled", "gens", "radio", "reason", "uncertain"]);
+  assert.equal(s.enabled, false);
+  assert.equal(s.consent, false);
+  assert.equal(s.reason, "consent_required");
+  assert.equal(s.uncertain, false);
+  assert.match(s.gens.epoch, /^[0-9a-f]{32}$/);
+  for (const k of ["consentGen", "historyGen", "radioGen", "stationsGen", "jobSeq"]) assert.equal(s.gens[k], 0);
+  const cur = s.radio.current;
+  assert.equal(cur.position, 0);
+  assert.equal(cur.marker, crypto.createHash("sha256").update(cur.salt + env.v.queue[0].uri).digest("hex").slice(0, 12));
+  assert.ok(!JSON.stringify(s).includes(env.v.queue[0].uri), "no URI in status");
+}));
+
+// ── §22.1 freshness, keys, owner ─────────────────────────────────────────────
+
+test("§22.1: ts outside ±120 s of the server estimate (file mtime - aiIat) -> unauthorized; skew is taken from the file", withEnv(async (env) => {
+  // device clock 300 s behind the Worker: the token's aiIat is 300 s ahead of its mtime
+  env.workerSkew = 300;
+  env.writeToken();
+  env.start();
+  assert.ok((await env.send("status")).ok, "fresh by the Worker clock");
+  assert.equal((await env.send("status", {}, { ts: env.workerNow() - 121 })).err, "unauthorized");
+  assert.equal((await env.send("status", {}, { ts: env.workerNow() + 121 })).err, "unauthorized");
+  assert.ok((await env.send("status", {}, { ts: env.workerNow() - 119 })).ok);
+}));
+
+test("route keys: tomorrow's key accepted; the previous file's keys for 10 min only with the same pairing; a 2-day-old key refused", withEnv(async (env) => {
+  env.start();
+  assert.ok((await env.send("status", {}, { key: env.keyNext })).ok, "tomorrow's key");
+  const oldKey = env.key;
+  const oldNext = env.keyNext;
+  // midnight refresh: today <- tomorrow, new tomorrow
+  env.key = oldNext;
+  env.keyNext = hexN(32);
+  env.t += 1000;
+  env.writeToken();
+  assert.ok((await env.send("status", {}, { key: oldKey })).ok, "previous file's key inside 10 min");
+  env.t += 601 * 1000;
+  env.writeToken();
+  assert.equal((await env.send("status", {}, { key: oldKey })).err, "unauthorized", "previous key after 10 min");
+  // a re-pair: the old pairing's keys never carry over
+  const k2 = env.key;
+  env.deviceId = uuid();
+  env.key = hexN(32);
+  env.keyNext = hexN(32);
+  env.writeToken();
+  assert.equal((await env.send("status", {}, { key: k2 })).err, "unauthorized", "old-pairing key after a re-pair");
+  assert.ok((await env.send("status")).ok);
+}));
+
+test("a request owner that differs from the token file -> refused, no wipe; a token-file identity change wipes (new epoch, consent gone, job cancelled)", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const before = await env.status();
+  assert.equal((await env.send("status", {}, { owner: uuid() })).err, "unauthorized");
+  const after = await env.status();
+  assert.deepEqual(after.gens, before.gens, "no wipe on a request owner mismatch");
+  assert.equal(after.consent, true);
+  // a running job, then a re-pair in the token file
+  let release;
+  env.stepScript.plan = () => new Promise((r) => { release = r; });
+  const b = await env.build();
+  assert.ok(b.ok);
+  await flush();
+  env.deviceId = uuid();
+  env.owner = uuid();
+  env.pairEpoch += 10;
+  env.writeToken();
+  const s = await env.status();
+  assert.notEqual(s.gens.epoch, before.gens.epoch, "new epoch");
+  assert.equal(s.consent, false);
+  assert.equal(s.job.phase, "cancelled");
+  assert.equal(s.job.error, "auth");
+  release({ status: 200, body: PLAN });
+  await flush();
+  assert.equal(env.v.searches.length, 0, "no search after the wipe");
+  assert.equal(JSON.parse(stateFile(env)).identity.deviceId, env.deviceId);
+}));
+
+test("the 60 s token poll detects a re-pair without any request", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const e0 = (await env.status()).gens.epoch;
+  env.deviceId = uuid();
+  env.writeToken();
+  await env.advance(60000);
+  const st = JSON.parse(stateFile(env));
+  assert.notEqual(st.gens.epoch, e0);
+  assert.equal(st.consent, null);
+  assert.equal(st.identity.deviceId, env.deviceId);
+}));
+
+test("refusals are counted: more than 20 in a minute logs ai-route-refusals once per hour, with no lockout", withEnv(async (env) => {
+  env.start();
+  for (let i = 0; i < 30; i++) await env.call({ op: "status" });
+  assert.equal(env.logs.filter((l) => l.includes("ai-route-refusals")).length, 1);
+  assert.ok((await env.send("status")).ok, "the owner is not locked out");
+}));
+
+// ── nonce journal (§22.1; tests 43, 55-58, 63) ───────────────────────────────
+
+test("55: two requests in the same second with different nonces both accepted; a replay refused; ts = horizon refused", withEnv(async (env) => {
+  env.start();
+  const a = env.req("status");
+  const b = env.req("status", {}, { ts: a.auth.ts });
+  assert.ok((await env.call(a)).ok);
+  assert.ok((await env.call(b)).ok);
+  assert.equal((await env.call(a)).err, "unauthorized");
+  // set a horizon by compaction, then a request exactly at it
+  env.t += 11 * 60 * 1000;
+  env.writeToken();
+  assert.ok((await env.send("status")).ok); // triggers compaction: horizon = maxTs - 600
+  const h = Number(fs.readFileSync(env.journalPath, "utf8").split("\n")[0].slice(2));
+  assert.ok(h > 0);
+  env.t = (h + 60) * 1000; // still fresh for ts = h? move the clock so ts = h is within ±120 s
+  env.writeToken();
+  assert.equal((await env.send("status", {}, { ts: h })).err, "replay_horizon");
+  assert.ok((await env.send("status", {}, { ts: h + 1 })).ok);
+}));
+
+test("43: a consent / clearHistory accepted, the plugin restarts with the same aged token file, replay within 120 s -> refused, no effect; token file removed + restored -> refused", withEnv(async (env) => {
+  env.start();
+  const g = (await env.status()).gens;
+  const consent = env.req("consent", { version: 1, expect: { epoch: g.epoch, consentGen: 0 } });
+  assert.ok((await env.call(consent)).ok);
+  const clr = env.req("clearHistory", { expect: { epoch: g.epoch, historyGen: 0 } });
+  assert.ok((await env.call(clr)).ok);
+  const file = stateFile(env);
+  env.t += 30000;
+  env.start(); // restart, same aged token file
+  assert.equal((await env.call(consent)).err, "unauthorized");
+  assert.equal((await env.call(clr)).err, "unauthorized");
+  const tok = fs.readFileSync(env.tokenFile);
+  fs.rmSync(env.tokenFile);
+  assert.equal((await env.send("status")).err, "ai_not_ready");
+  fs.writeFileSync(env.tokenFile, tok);
+  fs.utimesSync(env.tokenFile, T0 / 1000, T0 / 1000);
+  assert.equal((await env.call(consent)).err, "unauthorized");
+  assert.equal(stateFile(env), file, "no effect");
+}));
+
+test("56: the journal append alone fails -> logged, the filter is skipped, the request proceeds to the generation fence", withEnv(async (env) => {
+  env.start();
+  const g = (await env.status()).gens;
+  env.faults.append = { n: 1, match: "ai-nonces" };
+  const consent = env.req("consent", { version: 1, expect: { epoch: g.epoch, consentGen: 0 } });
+  const r = await env.call(consent);
+  assert.ok(r.ok, "applied");
+  assert.ok(env.logs.some((l) => l.includes("ai-journal-append-failed")));
+  assert.ok(!fs.readFileSync(env.journalPath, "utf8").includes(consent.auth.nonce), "nonce not journaled");
+  env.start(); // the in-memory filter is gone too
+  const rr = await env.call(consent);
+  assert.equal(rr.err?.code, "stale_gen", "the replay meets the fence");
+  assert.equal(rr.err.gens.consentGen, 1);
+}));
+
+test("57: compaction while requests arrive; a crash between temp write and rename leaves the old journal intact", withEnv(async (env) => {
+  env.start();
+  const accepted = [];
+  for (let i = 0; i < 5; i++) {
+    const d = env.req("status");
+    assert.ok((await env.call(d)).ok);
+    accepted.push(d.auth);
+    env.t += 1000;
+  }
+  const before = fs.readFileSync(env.journalPath, "utf8");
+  env.t += 10 * 60 * 1000;
+  env.writeToken();
+  env.faults.rename = { n: 1, match: "ai-nonces" };
+  const d = env.req("status");
+  assert.ok((await env.call(d)).ok);
+  accepted.push(d.auth);
+  const after = fs.readFileSync(env.journalPath, "utf8");
+  assert.ok(after.startsWith(before), "old journal intact (append only)");
+  assert.ok(!fs.readdirSync(env.dataDir).some((f) => f.includes(".tmp-")), "no temp file left");
+  const h = Number(after.split("\n")[0].slice(2));
+  for (const a of accepted) if (a.ts > h) assert.ok(after.includes(`${a.ts} ${a.nonce}`), "accepted nonce missing");
+}));
+
+test("58: an append that lands with a compaction is in the published journal; replaying it is refused, also after a restart", withEnv(async (env) => {
+  env.start();
+  for (let i = 0; i < 3; i++) { assert.ok((await env.send("status")).ok); env.t += 1000; }
+  env.t += 10 * 60 * 1000;
+  env.writeToken();
+  const d = env.req("status");
+  assert.ok((await env.call(d)).ok);
+  const j = fs.readFileSync(env.journalPath, "utf8");
+  assert.ok(j.includes(`${d.auth.ts} ${d.auth.nonce}\n`));
+  assert.ok(Number(j.split("\n")[0].slice(2)) > 0, "compacted (horizon raised)");
+  assert.equal((await env.call(d)).err, "unauthorized");
+  env.start();
+  assert.equal((await env.call(d)).err, "unauthorized");
+}));
+
+test("63: the local clock jumps forward 1 h before a compaction -> horizon <= newest Worker-signed ts - 600; fresh requests not refused", withEnv(async (env) => {
+  env.start();
+  const d = env.req("status");
+  assert.ok((await env.call(d)).ok);
+  // the device clock jumps +1 h; the token file (and skew) stay from before; the Worker's clock didn't move
+  env.t += 3600 * 1000;
+  env.workerSkew = -3600;
+  assert.ok((await env.send("status")).err, "refused: freshness recovers only with the next token file");
+  // a compaction now, while the device's server-time estimate is 1 h ahead (old skew)
+  env.ai._maybeCompact(true);
+  const h = Number(fs.readFileSync(env.journalPath, "utf8").split("\n")[0].slice(2));
+  assert.ok(h <= d.auth.ts - 600, `horizon ${h} jumped past maxTs - 600 = ${d.auth.ts - 600}`);
+  env.writeToken(); // next refresh: mtime (device) - aiIat (server) = +3600
+  const fresh = env.req("status");
+  assert.ok((await env.call(fresh)).ok, "fresh request accepted");
+  assert.ok(fresh.auth.ts > h);
+}));
+
+test("journal loss is not fail-closed: missing, empty, header-only, torn -> recreated and processing continues", withEnv(async (env) => {
+  env.start();
+  for (const content of [null, "", "H 0\n", "H 0\n17661", "garbage\n1 2\n"]) {
+    if (content === null) fs.rmSync(env.journalPath, { force: true });
+    else fs.writeFileSync(env.journalPath, content);
+    env.start();
+    assert.ok((await env.send("status")).ok, JSON.stringify(content));
+    assert.match(fs.readFileSync(env.journalPath, "utf8"), /^H \d+\n/);
+  }
+}));
+
+// ── generation fences (§22.14; tests 59-62) ──────────────────────────────────
+
+const LOSS = {
+  missing: (env) => fs.rmSync(env.journalPath, { force: true }),
+  empty: (env) => fs.writeFileSync(env.journalPath, ""),
+  header: (env) => fs.writeFileSync(env.journalPath, "H 0\n"),
+  torn: (env) => fs.writeFileSync(env.journalPath, `H 0\n${env.workerNow()} abc`),
+};
+
+async function acceptEveryOp(env) {
+  // every P1 mutating op, accepted once; returns the signed requests
+  const out = {};
+  let g = (await env.status()).gens;
+  out.consent = env.req("consent", { version: 1, expect: { epoch: g.epoch, consentGen: g.consentGen } });
+  assert.ok((await env.call(out.consent)).ok);
+  g = (await env.status()).gens;
+  out.build = env.req("build", env.buildFields(g));
+  const b = await env.call(out.build);
+  assert.ok(b.ok);
+  await flush();
+  const s = await env.status();
+  out.place = env.req("place", { jobId: s.job.id, jobToken: b.ok.job.token, choice: "append", stateToken: s.job.ready.stateToken });
+  assert.ok((await env.call(out.place)).ok);
+  g = (await env.status()).gens;
+  out.clearHistory = env.req("clearHistory", { expect: { epoch: g.epoch, historyGen: g.historyGen } });
+  assert.ok((await env.call(out.clearHistory)).ok);
+  g = (await env.status()).gens;
+  out.withdraw = env.req("consent", { withdraw: true, expect: { epoch: g.epoch, consentGen: g.consentGen, radioGen: g.radioGen } });
+  assert.ok((await env.call(out.withdraw)).ok);
+  await env.consent();
+  g = (await env.status()).gens;
+  out.withdrawClear = env.req("consent", { withdraw: true, clear: true, expect: { epoch: g.epoch, consentGen: g.consentGen, radioGen: g.radioGen, historyGen: g.historyGen } });
+  assert.ok((await env.call(out.withdrawClear)).ok);
+  return out;
+}
+
+for (const [variant, lose] of Object.entries(LOSS)) {
+  test(`59 (${variant}): every mutating op accepted, the journal lost, replayed within 120 s -> refused by generation, no second effect`, withEnv(async (env) => {
+    env.start();
+    const reqs = await acceptEveryOp(env);
+    const file = stateFile(env);
+    const added = env.v.added.length;
+    const steps = env.steps.length;
+    env.t += 20000;
+    lose(env);
+    env.start(); // the in-memory filter dies with the process; the journal is recreated
+    for (const [name, d] of Object.entries(reqs)) {
+      const r = await env.call(d);
+      if (name === "place") assert.equal(r.err, "job_not_found", name);
+      else assert.equal(r.err?.code, "stale_gen", `${name}: ${JSON.stringify(r)}`);
+    }
+    await flush();
+    assert.equal(stateFile(env), file, "no state change");
+    assert.equal(env.v.added.length, added, "no second append");
+    assert.equal(env.steps.length, steps, "no second model call");
+    assert.match(fs.readFileSync(env.journalPath, "utf8"), /^H \d+\n/, "journal recreated");
+    assert.ok((await env.send("status")).ok, "processing continues");
+  }));
+}
+
+test("59 (in process): a replayed place on the same job after journal loss -> already_placed, appended once", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const { job, ready } = await env.ready();
+  const place = env.req("place", { jobId: job.id, jobToken: job.token, choice: "append", stateToken: ready.stateToken });
+  assert.ok((await env.call(place)).ok);
+  fs.rmSync(env.journalPath);
+  env.ai._loadJournal(); // the journal is lost while the process (and the job) live on
+  assert.equal((await env.call(place)).err, "already_placed");
+  assert.equal(env.v.added.length, 1);
+}));
+
+test("60: ops accepted; 10 min later the clock steps back 10 min and the journal is deleted; replays pass freshness and miss the journal -> refused by generation", withEnv(async (env) => {
+  env.start();
+  const reqs = await acceptEveryOp(env);
+  const file = stateFile(env);
+  env.t += 10 * 60 * 1000;
+  env.writeToken();
+  env.t -= 10 * 60 * 1000; // backward step: the replays' ts are "fresh" again
+  fs.rmSync(env.journalPath);
+  env.start();
+  for (const [name, d] of Object.entries(reqs)) {
+    const r = await env.call(d);
+    if (name === "place") assert.equal(r.err, "job_not_found", name);
+    else assert.equal(r.err?.code, "stale_gen", `${name}: ${JSON.stringify(r)}`);
+  }
+  assert.equal(stateFile(env), file);
+}));
+
+test("61: a legitimate retry with unchanged expect of an op lost before the plugin, or refused before publication -> applied once", withEnv(async (env) => {
+  env.start();
+  const g = (await env.status()).gens;
+  // lost in transit: the first attempt never arrived; the client's retry is a new signed request, same expect
+  env.req("consent", { version: 1, expect: { epoch: g.epoch, consentGen: 0 } });
+  assert.ok((await env.send("consent", { version: 1, expect: { epoch: g.epoch, consentGen: 0 } })).ok);
+  for (const step of ["write", "fdatasync", "rename"]) {
+    const g2 = (await env.status()).gens;
+    const fields = { expect: { epoch: g2.epoch, historyGen: g2.historyGen } };
+    env.faults[step] = { n: 1, match: "ai-history" };
+    assert.equal((await env.send("clearHistory", fields)).err, "ai_not_ready", step);
+    assert.equal((await env.status()).gens.historyGen, g2.historyGen, `${step}: no effect`);
+    const r = await env.send("clearHistory", fields);
+    assert.ok(r.ok, `${step}: retry`);
+    assert.equal(r.ok.gens.historyGen, g2.historyGen + 1, `${step}: applied once`);
+    assert.equal((await env.send("clearHistory", fields)).err?.code, "stale_gen", `${step}: not twice`);
+  }
+}));
+
+test("62: logical replacement (file lost, unreadable, identity change) draws a new epoch: gen-fenced replays -> stale_gen, live-job -> job_not_found, consent_required until re-accepted; 100 routine writes keep the epoch", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const e0 = (await env.status()).gens.epoch;
+  for (let i = 0; i < 100; i++) {
+    const g = (await env.status()).gens;
+    assert.ok((await env.send("clearHistory", { expect: { epoch: g.epoch, historyGen: g.historyGen } })).ok);
+  }
+  assert.equal((await env.status()).gens.epoch, e0, "epoch unchanged across routine writes");
+  const replacements = {
+    lost: (env) => { fs.rmSync(env.statePath); env.start(); },
+    unreadable: (env) => { fs.writeFileSync(env.statePath, "{not json"); env.start(); },
+    identity: (env) => { env.pairEpoch += 1; env.writeToken(); },
+  };
+  for (const [name, replace] of Object.entries(replacements)) {
+    await env.consent();
+    const g = (await env.status()).gens;
+    const { job, ready } = await env.ready();
+    const clr = env.req("clearHistory", { expect: { epoch: g.epoch, historyGen: g.historyGen } });
+    const cancel = env.req("cancel", { jobId: job.id, jobToken: job.token });
+    const place = env.req("place", { jobId: job.id, jobToken: job.token, choice: "append", stateToken: ready.stateToken });
+    const build = env.req("build", env.buildFields((await env.status()).gens));
+    replace(env);
+    const s = await env.status();
+    assert.notEqual(s.gens.epoch, g.epoch, `${name}: new epoch`);
+    // (after an identity change the old pairing's MAC no longer verifies: refused even earlier)
+    const fenced = (r) => (name === "identity" ? r.err === "unauthorized" : r.err?.code === "stale_gen");
+    const live = (r) => (name === "identity" ? r.err === "unauthorized" : r.err === "job_not_found");
+    assert.ok(fenced(await env.call(clr)), name);
+    assert.ok(fenced(await env.call(build)), name);
+    assert.ok(live(await env.call(cancel)), name);
+    assert.ok(live(await env.call(place)), name);
+    assert.equal(s.consent, false, `${name}: consent gone`);
+    const b = await env.build();
+    assert.equal(b.err, "consent_required", name);
+  }
+}));
+
+// ── durability (§22.14; gates G2/G3: tests 65, 67, 69, 70) ────────────────────
+
+for (const step of ["open", "write", "fdatasync", "rename"]) {
+  test(`65/69 (${step}): the state write's ${step} fails for each mutating op -> ai_not_ready, no state change, no external effect; status answers; an unchanged retry succeeds once`, withEnv(async (env) => {
+    env.start();
+    await env.consent();
+    const ops = {
+      consent: (g) => ["consent", { version: 1, expect: { epoch: g.epoch, consentGen: g.consentGen } }],
+      clearHistory: (g) => ["clearHistory", { expect: { epoch: g.epoch, historyGen: g.historyGen } }],
+      build: (g) => ["build", env.buildFields(g)],
+      withdraw: (g) => ["consent", { withdraw: true, clear: true, expect: { epoch: g.epoch, consentGen: g.consentGen, radioGen: g.radioGen, historyGen: g.historyGen } }],
+    };
+    for (const [name, mk] of Object.entries(ops)) {
+      if (!(await env.status()).consent) await env.consent();
+      const g = (await env.status()).gens;
+      const file = stateFile(env);
+      const steps = env.steps.length;
+      const searches = env.v.searches.length;
+      const [op, fields] = mk(g);
+      env.faults[step] = { n: 1, match: "ai-history" };
+      assert.equal((await env.send(op, fields)).err, "ai_not_ready", `${name}`);
+      await flush();
+      assert.equal(stateFile(env), file, `${name}: file unchanged`);
+      const s = await env.status();
+      assert.deepEqual(s.gens, g, `${name}: gens unchanged`);
+      assert.equal(s.uncertain, false);
+      assert.equal(env.steps.length, steps, `${name}: no model call`);
+      assert.equal(env.v.searches.length, searches, `${name}: no search`);
+      assert.ok(!fs.readdirSync(env.dataDir).some((f) => f.includes(".tmp-")), `${name}: temp removed`);
+      const r = await env.send(op, fields);
+      assert.ok(r.ok, `${name}: retry ${JSON.stringify(r.err)}`);
+      assert.equal((await env.send(op, fields)).err?.code, "stale_gen", `${name}: exactly once`);
+      await flush();
+      const j = (await env.status()).job;
+      if (j && j.token) await env.send("cancel", { jobId: j.id, jobToken: j.token });
+    }
+  }));
+}
+
+test("67 (G2): rename ok, directory fsync fails -> ai_uncertain; effects skipped; mutations blocked; status shows uncertain + advanced gens; recovery through a status read", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const g = (await env.status()).gens;
+  env.faults.fsyncDir = { n: 1e9, match: "data" };
+  const r = await env.send("build", env.buildFields(g));
+  assert.equal(r.err, "ai_uncertain");
+  await flush();
+  assert.equal(env.steps.length, 0, "the op's external effects are skipped (no model call)");
+  assert.equal(env.v.searches.length + env.v.browses.length, 0, "no search or browse");
+  const s = await env.status();
+  assert.equal(s.uncertain, true);
+  assert.equal(s.gens.jobSeq, g.jobSeq + 1, "published generation shown");
+  assert.equal(s.job, undefined, "no job");
+  assert.equal((await env.send("clearHistory", { expect: { epoch: s.gens.epoch, historyGen: s.gens.historyGen } })).err, "ai_uncertain");
+  assert.equal((await env.send("consent", { version: 1, expect: { epoch: s.gens.epoch, consentGen: s.gens.consentGen } })).err, "ai_uncertain");
+  env.faults.fsyncDir = { n: 0 };
+  const s2 = await env.status(); // trigger 1: a status read retries the directory fsync
+  assert.equal(s2.uncertain, false);
+  assert.deepEqual(s2.gens, s.gens, "the published state stands");
+  assert.equal(s2.job, undefined, "a build whose job never started shows no job");
+  assert.ok((await env.send("clearHistory", { expect: { epoch: s2.gens.epoch, historyGen: s2.gens.historyGen } })).ok, "mutations allowed again");
+}));
+
+test("67 (G2): recovery through the 10-second timer alone, with no status traffic", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const g = (await env.status()).gens;
+  env.faults.fsyncDir = { n: 2, match: "data" };
+  assert.equal((await env.send("clearHistory", { expect: { epoch: g.epoch, historyGen: g.historyGen } })).err, "ai_uncertain");
+  assert.equal(env.ai.uncertain, true);
+  await env.advance(10000); // retry 1 fails (second injected fault)
+  assert.equal(env.ai.uncertain, true);
+  await env.advance(10000); // retry 2 succeeds
+  assert.equal(env.ai.uncertain, false, "cleared by the timer");
+  assert.ok(env.logs.some((l) => l.includes("ai-state-confirmed")));
+  const s = await env.status();
+  assert.equal(s.uncertain, false);
+  assert.equal(s.gens.historyGen, g.historyGen + 1, "the change applied");
+}));
+
+test("67 (G2): a power cut while uncertain -> the restarted plugin reports whichever state survived", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const g = (await env.status()).gens;
+  env.faults.fsyncDir = { n: 1e9, match: "data" };
+  assert.equal((await env.send("clearHistory", { expect: { epoch: g.epoch, historyGen: g.historyGen } })).err, "ai_uncertain");
+  // survived: the renamed file
+  env.faults.fsyncDir = { n: 0 };
+  env.start();
+  let s = await env.status();
+  assert.equal(s.uncertain, false);
+  assert.equal(s.gens.historyGen, g.historyGen + 1);
+  // lost: the old file came back
+  const old = JSON.parse(stateFile(env));
+  old.gens.historyGen = g.historyGen;
+  fs.writeFileSync(env.statePath, JSON.stringify(old));
+  env.start();
+  s = await env.status();
+  assert.equal(s.gens.historyGen, g.historyGen, "not applied: the UI offers a retry from gens");
+  assert.ok((await env.send("clearHistory", { expect: { epoch: s.gens.epoch, historyGen: s.gens.historyGen } })).ok);
+}));
+
+test("70 (G3): post-rename fault on build in tab A; tab B's build while blocked; after recovery jobSeq advanced but neither job started; a retry from fresh status starts exactly one job", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const gA = (await env.status()).gens;
+  const gB = (await env.status()).gens; // tab B read the same status
+  env.faults.fsyncDir = { n: 1e9, match: "data" };
+  assert.equal((await env.send("build", env.buildFields(gA))).err, "ai_uncertain", "tab A");
+  assert.equal((await env.send("build", env.buildFields(gB))).err, "ai_uncertain", "tab B blocked");
+  env.faults.fsyncDir = { n: 0 };
+  await env.advance(10000);
+  await flush();
+  const s = await env.status();
+  assert.equal(s.uncertain, false);
+  assert.equal(s.gens.jobSeq, gA.jobSeq + 1, "jobSeq advanced once");
+  assert.equal(s.job, undefined, "no job to poll");
+  assert.equal(env.steps.length, 0, "neither job started");
+  // tab B's stale expect is refused; an explicit retry from fresh status starts one job
+  assert.equal((await env.send("build", env.buildFields(gB))).err?.code, "stale_gen");
+  const r = await env.send("build", env.buildFields(s.gens));
+  assert.ok(r.ok);
+  await flush();
+  assert.equal(env.steps.filter((x) => x.body.stage === "plan").length, 1, "exactly one job");
+  assert.equal((await env.status()).job.id, r.ok.job.id);
+}));
+
+// ── live jobs (gate G1: tests 66, 68) ─────────────────────────────────────────
+
+test("66 (G1): a cancel signed before its job existed (guessed id, any token), its journal entry lost, replayed after the job starts -> job_not_found; the job continues", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const g = (await env.status()).gens;
+  const guessed = `${g.epoch}:${g.jobSeq + 1}`;
+  const early = env.req("cancel", { jobId: guessed, jobToken: hexN(16) });
+  assert.equal((await env.call(early)).err, "job_not_found");
+  let release;
+  env.stepScript.plan = () => new Promise((r) => { release = r; });
+  const b = await env.build();
+  assert.equal(b.ok.job.id, guessed);
+  fs.rmSync(env.journalPath);
+  env.ai._loadJournal(); // the entry is lost
+  assert.equal((await env.call(early)).err, "job_not_found");
+  release({ status: 200, body: PLAN });
+  await flush();
+  assert.equal((await env.status()).job.phase, "ready", "the job continued");
+}));
+
+test("66 (G1): a cancel replayed after the job finished -> job_not_found; place / cancel with a wrong token on a live Ready job -> job_not_found without consuming the decision", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const { job, ready } = await env.ready();
+  const wrong = hexN(16);
+  assert.equal((await env.send("place", { jobId: job.id, jobToken: wrong, choice: "append", stateToken: ready.stateToken })).err, "job_not_found");
+  assert.equal((await env.send("cancel", { jobId: job.id, jobToken: wrong })).err, "job_not_found");
+  assert.equal((await env.status()).job.phase, "ready", "still Ready");
+  const cancel = env.req("cancel", { jobId: job.id, jobToken: job.token });
+  const p = await env.send("place", { jobId: job.id, jobToken: job.token, choice: "append", stateToken: ready.stateToken });
+  assert.ok(p.ok, "the correct place still works");
+  assert.equal(p.ok.job.phase, "placed");
+  assert.equal((await env.call(cancel)).err, "job_not_found", "cancel after the job finished");
+}));
+
+test("68 (G1): build -> Ready {count, stateToken, rev}; playnow without expect.rev -> bad_request and the job stays Ready; append without expect twice -> appended exactly once, then already_placed", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const { job, ready } = await env.ready();
+  assert.ok(Number.isSafeInteger(ready.count) && ready.count === 10, `count ${ready.count}`);
+  assert.match(ready.stateToken, /^[0-9a-f]{16}$/);
+  assert.ok(Number.isSafeInteger(ready.rev) && ready.rev >= 0);
+  const pn = await env.send("place", { jobId: job.id, jobToken: job.token, choice: "playnow", stateToken: ready.stateToken });
+  assert.equal(pn.err, "bad_request");
+  assert.equal((await env.status()).job.phase, "ready", "still Ready");
+  const fields = { jobId: job.id, jobToken: job.token, choice: "append", stateToken: ready.stateToken };
+  // a duplicate submission while the first is still in Volumio's hands, and one after
+  let done;
+  env.v.addHold = new Promise((r) => { done = r; });
+  const first = env.send("place", fields);
+  const dupP = env.send("place", fields);
+  await flush();
+  done();
+  const [r1, dup] = await Promise.all([first, dupP]);
+  assert.equal(dup.err, "already_placed");
+  assert.ok(r1.ok);
+  assert.equal(r1.ok.job.added, 10);
+  env.v.addHold = null;
+  assert.equal((await env.send("place", fields)).err, "already_placed");
+  assert.equal(env.v.added.length, 1, "appended exactly once");
+  assert.equal(env.v.added[0].length, 10);
+  assert.equal(env.v.replaced.length, 0, "Play now never called");
+  const s = await env.status();
+  assert.equal(s.job.phase, "placed");
+  assert.equal(s.job.token, undefined, "token only while live");
+}));
+
+test("Play now is not offered until B-2/B-16: a playnow with expect -> bad_request, the job stays Ready", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const { job, ready } = await env.ready();
+  const g = (await env.status()).gens;
+  const r = await env.send("place", { jobId: job.id, jobToken: job.token, choice: "playnow", stateToken: ready.stateToken, expect: { epoch: g.epoch, rev: ready.rev } });
+  assert.equal(r.err, "bad_request");
+  assert.equal((await env.status()).job.phase, "ready");
+  assert.equal(env.v.replaced.length, 0);
+}));
+
+test("44 (Play now path, enabled for the test): an identical snapshot restored by native edits, or a pending transition -> state_changed; a clean one replaces once", withEnv(async (env) => {
+  let pending = false;
+  env.volumio.transitionPending = () => pending;
+  env.start({ playNow: true });
+  await env.consent();
+  let { job, ready } = await env.ready();
+  const g = (await env.status()).gens;
+  // G1 with Play now enabled: no expect.rev -> bad_request on the still-Ready job
+  assert.equal((await env.send("place", { jobId: job.id, jobToken: job.token, choice: "playnow", stateToken: ready.stateToken })).err, "bad_request");
+  assert.equal((await env.status()).job.phase, "ready");
+  // native edit and undo: the same snapshot, but the revision moved
+  const saved = env.v.queue.slice();
+  env.v.queue.push({ uri: "music-library/x.flac", service: "mpd", title: "x", artist: "y" });
+  await env.status();
+  env.v.queue = saved;
+  let r = await env.send("place", { jobId: job.id, jobToken: job.token, choice: "playnow", stateToken: ready.stateToken, expect: { epoch: g.epoch, rev: ready.rev } });
+  assert.equal(r.err, "state_changed");
+  ready = (await env.status()).job.ready;
+  pending = true;
+  r = await env.send("place", { jobId: job.id, jobToken: job.token, choice: "playnow", stateToken: ready.stateToken, expect: { epoch: g.epoch, rev: ready.rev } });
+  assert.equal(r.err, "state_changed");
+  pending = false;
+  ready = (await env.status()).job.ready;
+  r = await env.send("place", { jobId: job.id, jobToken: job.token, choice: "playnow", stateToken: ready.stateToken, expect: { epoch: g.epoch, rev: ready.rev } });
+  assert.ok(r.ok, JSON.stringify(r.err));
+  assert.equal(env.v.replaced.length, 1);
+  assert.equal(env.v.replaced[0].index, 0);
+  assert.equal(env.v.replaced[0].list.length, 10);
+}));
+
+test("Ready token mismatch -> state_changed; the card refreshes with a new token and the decision is not consumed", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const { job, ready } = await env.ready();
+  env.v.queue.push({ uri: "tidal://song/1", service: "tidal", title: "Other", artist: "Else" });
+  const r = await env.send("place", { jobId: job.id, jobToken: job.token, choice: "append", stateToken: ready.stateToken });
+  assert.equal(r.err, "state_changed");
+  const s = await env.status();
+  assert.equal(s.job.phase, "ready");
+  assert.notEqual(s.job.ready.stateToken, ready.stateToken);
+  assert.equal(env.v.added.length, 0);
+  assert.ok((await env.send("place", { jobId: job.id, jobToken: job.token, choice: "append", stateToken: s.job.ready.stateToken })).ok);
+  assert.equal(env.v.added.length, 1);
+}));
+
+test("discard consumes the decision; a Ready job expires after 10 minutes", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  let { job, ready } = await env.ready();
+  assert.ok((await env.send("place", { jobId: job.id, jobToken: job.token, choice: "discard", stateToken: ready.stateToken })).ok);
+  assert.equal((await env.send("place", { jobId: job.id, jobToken: job.token, choice: "append", stateToken: ready.stateToken })).err, "already_placed");
+  ({ job, ready } = await env.ready());
+  await env.advance(10 * 60 * 1000);
+  assert.equal((await env.status()).job.phase, "expired");
+  assert.equal((await env.send("place", { jobId: job.id, jobToken: job.token, choice: "append", stateToken: ready.stateToken })).err, "job_not_found");
+  assert.equal(env.v.added.length, 0);
+}));
+
+test("a second build while one runs -> busy; a running job is cancelled with its token", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  let release;
+  env.stepScript.plan = () => new Promise((r) => { release = r; });
+  const b = await env.build();
+  assert.equal((await env.build()).err, "busy");
+  assert.ok((await env.send("cancel", { jobId: b.ok.job.id, jobToken: b.ok.job.token })).ok);
+  release({ status: 200, body: PLAN });
+  await flush();
+  assert.equal(env.v.searches.length, 0, "no search after cancel");
+  assert.equal((await env.status()).job.phase, "cancelled");
+}));
+
+// ── builder (§5, §20, §22.2) ──────────────────────────────────────────────────
+
+test("builder: plan request carries prompt and services only; pick carries ids-only candidates without URIs; bearer is the token file's aiToken", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  await env.ready();
+  const [plan, pick] = env.steps;
+  assert.deepEqual(Object.keys(plan.body).sort(), ["prompt", "services", "stage"]);
+  assert.equal(plan.body.stage, "plan");
+  assert.deepEqual(plan.body.services, ["mpd", "qobuz", "tidal"]);
+  assert.equal(plan.bearer, fs.readFileSync(env.tokenFile, "utf8").split(" ")[1]);
+  assert.equal(pick.body.stage, "pick");
+  assert.equal(pick.body.count, 10);
+  assert.ok(pick.body.candidates.length >= 10 && pick.body.candidates.length <= 200);
+  const text = JSON.stringify(pick.body);
+  assert.ok(!text.includes("music-library") && !text.includes("://"), "no URI, path or link leaves the device");
+  pick.body.candidates.forEach((c, i) => {
+    assert.equal(c.id, `c${i + 1}`);
+    for (const k of Object.keys(c)) assert.ok(["id", "t", "a", "al", "y", "d"].includes(k), k);
+  });
+  // searches come only from the plan's queries; picks never reach a search
+  assert.deepEqual([...env.v.searches].sort(), PLAN.queries.map((q) => q.q).sort());
+}));
+
+test("builder: allowlists — only songs with an allowlisted service + URI shape survive; '..' segments, webradio, foreign schemes dropped; album expansion from an allowlisted album URI", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const bad = [
+    { type: "song", service: "mpd", title: "a", artist: "b", uri: "music-library/../etc/passwd" },
+    { type: "song", service: "webradio", title: "r", artist: "r", uri: "http://opml.radiotime.com/x" },
+    { type: "song", service: "qobuz", title: "q", artist: "q", uri: "qobuz://song/12x" },
+    { type: "song", service: "tidal", title: "t", artist: "t", uri: "https://evil/tidal://song/1" },
+    { type: "song", service: "spop", title: "s", artist: "s", uri: "spotify:track:1" },
+  ];
+  const good = songs("jazz one", 3).navigation.lists[0].items;
+  env.v.results["jazz one"] = { navigation: { lists: [{ items: [...bad, ...good, { type: "folder", service: "qobuz", uri: "qobuz://album/abc123", title: "Alb" }] }] } };
+  env.v.results["browse:qobuz://album/abc123"] = { navigation: { lists: [{ items: songs("album track", 20, "qobuz").navigation.lists[0].items }] } };
+  await env.ready();
+  const cands = env.steps[1].body.candidates;
+  const titles = cands.map((c) => c.t);
+  for (const b of bad) assert.ok(!titles.includes(b.title), b.uri);
+  assert.ok(env.v.browses.includes("qobuz://album/abc123"));
+  assert.equal(titles.filter((t) => t.startsWith("album track")).length, 15, "album expansion keeps <= 15 songs");
+}));
+
+test("§20.4 1 + D1: the local copy is kept over Tidal for the same song key; queued songs are excluded (D2)", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  env.v.queue.push({ uri: "qobuz://song/77", service: "qobuz", title: "Blue in Green", artist: "Miles Davis" });
+  env.v.results["jazz one"] = {
+    navigation: {
+      lists: [{
+        items: [
+          { type: "song", service: "tidal", title: "So What (feat. John Coltrane, Cannonball Adderley & Bill Evans)", artist: "Miles Davis", uri: "tidal://song/1" },
+          { type: "song", service: "mpd", title: "So What", artist: "Miles Davis", uri: "music-library/NAS/kob/1.flac" },
+          { type: "song", service: "tidal", title: "Blue in Green - Remastered 2009", artist: "Miles Davis", uri: "tidal://song/2" },
+        ],
+      }],
+    },
+  };
+  await env.ready();
+  const cands = env.steps[1].body.candidates;
+  const sw = cands.filter((c) => c.a === "Miles Davis");
+  assert.equal(sw.length, 1, "one candidate for So What, none for the queued Blue in Green");
+  assert.equal(sw[0].t, "So What", "local kept");
+}));
+
+test("§20.4 15: the user queues the Tidal copy after the pick, before the commit -> state_changed, then the copy is dropped at D4", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const { job } = await env.ready();
+  const first = env.ai.job.items[0];
+  env.v.queue.push({ uri: "tidal://song/999", service: "tidal", title: `${first.title} (Remastered)`, artist: first.artist });
+  const old = (await env.status()).job.ready.stateToken;
+  assert.equal((await env.send("place", { jobId: job.id, jobToken: job.token, choice: "append", stateToken: old })).err, "state_changed");
+  const s = await env.status();
+  assert.equal((await env.send("place", { jobId: job.id, jobToken: job.token, choice: "append", stateToken: s.job.ready.stateToken })).ok?.job.added, 9);
+  assert.ok(!env.v.added[0].some((x) => x.uri === first.uri), "the duplicate was dropped");
+}));
+
+test("§20.1 song key: cases 1-7 and 16", () => {
+  assert.equal(songKey("Miles Davis", "So What"), songKey("Miles Davis", "So What (feat. John Coltrane, Cannonball Adderley & Bill Evans)"));
+  assert.equal(songKey("The Beatles", "Here Comes the Sun - Remastered 2009"), songKey("The Beatles", "Here Comes the Sun"));
+  assert.equal(songKey("OutKast", "Hey Ya!"), songKey("OutKast", "Hey Ya"));
+  assert.equal(songKey("Beyoncé", "Halo"), songKey("Beyonce", "Halo"));
+  assert.equal(songKey("The Beatles", "Help"), songKey("Beatles", "Help"));
+  assert.equal(songKey("Simon & Garfunkel", "America"), songKey("Simon and Garfunkel", "America"));
+  assert.match(songKey("Simon & Garfunkel", "America"), /^simon and garfunkel\|/, "not split on &");
+  assert.notEqual(songKey("Jeff Buckley", "Hallelujah"), songKey("Leonard Cohen", "Hallelujah"));
+  assert.equal(songKey("Oasis", "Wonderwall (Live at Knebworth)"), songKey("Oasis", "Wonderwall"));
+  assert.equal(songKey("Blur", "Song 2 (Radio Edit)"), songKey("Blur", "Song 2"));
+  assert.notEqual(songKey("X", "Part 1"), songKey("X", "Part 2"));
+  assert.notEqual(songKey("Moby", "Porcelain (Richard Grey Remix)"), songKey("Moby", "Porcelain"));
+  assert.equal(songKey("宇多田ヒカル", "東京"), songKey("宇多田ヒカル", "東京 (Remastered)"));
+  assert.match(songKey("宇多田ヒカル", "東京"), /東京$/, "letters preserved");
+});
+
+test("not_enough_matches: fewer than 5 valid picks -> job failed, nothing padded; seed marker mismatch -> seed_changed before any call", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  env.stepScript.pick = (body) => ({ status: 200, body: { picks: ["c1", "c2", "c999", "c1", "x"] } });
+  await env.build();
+  await flush();
+  let s = await env.status();
+  assert.equal(s.job.phase, "failed");
+  assert.equal(s.job.error, "not_enough_matches");
+  const steps = env.steps.length;
+  const r = await env.build({ seed: { marker: "0123456789ab" } });
+  assert.ok(r.ok);
+  s = await env.status();
+  assert.equal(s.job.error, "seed_changed");
+  assert.equal(env.steps.length, steps, "no model call");
+}));
+
+test("seed: the marker of the playing track from status sends {title, artist, album} with the plan", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const s = await env.status();
+  const r = await env.send("build", env.buildFields(s.gens, { seed: { marker: s.radio.current.marker } }));
+  assert.ok(r.ok);
+  await flush();
+  assert.deepEqual(env.steps[0].body.seed, { title: "Now Playing", artist: "Current Artist", album: "Current Album" });
+  assert.deepEqual(env.steps[1].body.seed, env.steps[0].body.seed);
+}));
+
+test("§22.2: withdrawal during gather -> no further search, no model call, no queue change", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  let withdrew = false;
+  env.v.onSearch = () => {
+    if (withdrew) return;
+    withdrew = true;
+    const g = env.ai.state.gens;
+    env.send("consent", { withdraw: true, expect: { epoch: g.epoch, consentGen: g.consentGen, radioGen: g.radioGen } });
+  };
+  await env.build();
+  await flush();
+  assert.ok(withdrew);
+  assert.ok(env.v.searches.length <= 3, `searches after withdrawal: ${env.v.searches.length}`); // the first concurrent batch was already out
+  assert.equal(env.steps.filter((x) => x.body.stage === "pick").length, 0, "no model call");
+  assert.equal(env.v.added.length, 0);
+  const s = await env.status();
+  assert.equal(s.consent, false);
+  assert.ok(["cancelled", "failed"].includes(s.job.phase));
+}));
+
+test("§22.2: withdrawal while awaiting the model -> the answer is discarded, nothing placed", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  let release;
+  env.stepScript.pick = () => new Promise((r) => { release = r; });
+  const b = await env.build();
+  await flush();
+  const g = (await env.status()).gens;
+  assert.ok((await env.send("consent", { withdraw: true, clear: true, expect: { epoch: g.epoch, consentGen: g.consentGen, radioGen: g.radioGen, historyGen: g.historyGen } })).ok);
+  release({ status: 200, body: { picks: ["c1", "c2", "c3", "c4", "c5", "c6"] } });
+  await flush();
+  const s = await env.status();
+  assert.equal(s.job.phase, "cancelled");
+  assert.equal(s.job.error, "consent_withdrawn");
+  assert.equal(s.gens.historyGen, g.historyGen + 1, "clear ran with the withdrawal");
+  assert.equal((await env.send("place", { jobId: b.ok.job.id, jobToken: b.ok.job.token, choice: "append", stateToken: "0000000000000000" })).err, "job_not_found");
+  assert.equal(env.v.added.length, 0);
+}));
+
+test("clearHistory cancels a running build (historyGen fence)", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  let release;
+  env.stepScript.plan = () => new Promise((r) => { release = r; });
+  await env.build();
+  const g = (await env.status()).gens;
+  assert.ok((await env.send("clearHistory", { expect: { epoch: g.epoch, historyGen: g.historyGen } })).ok);
+  release({ status: 200, body: PLAN });
+  await flush();
+  assert.equal(env.v.searches.length, 0);
+  assert.equal((await env.status()).job.error, "cleared");
+}));
+
+test("consent and identity are checked before each search and step: a token file removed mid-build ends the job (auth)", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  env.v.onSearch = () => { fs.rmSync(env.tokenFile, { force: true }); };
+  await env.build();
+  await flush();
+  assert.ok(env.v.searches.length <= 3);
+  assert.equal(env.steps.filter((x) => x.body.stage === "pick").length, 0);
+  env.writeToken();
+  const s = await env.status();
+  assert.equal(s.job.phase, "failed");
+  assert.equal(s.job.error, "auth");
+}));
+
+test("AI Worker refusals map to job errors and the status reason (§8.4, §10)", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const cases = [
+    [{ status: 402, body: { error: "payment_grace", code: "payment_grace" } }, "payment_grace", "payment_grace"],
+    [{ status: 429, body: { error: "ai_daily_cap", resetAt: 1 } }, "ai_daily_cap", "payment_grace"],
+    [{ status: 503, body: { error: "ai_disabled" } }, "unavailable", "unavailable"],
+    [{ status: 502, body: { error: "ai_unavailable" } }, "ai_unavailable", "unavailable"],
+    [{ status: 200, body: { nope: 1 } }, "ai_unavailable", "unavailable"],
+  ];
+  for (const [answer, error, reason] of cases) {
+    env.stepScript.plan = answer;
+    await env.build();
+    await flush();
+    const s = await env.status();
+    assert.equal(s.job.error, error, JSON.stringify(answer));
+    assert.equal(s.reason, reason);
+  }
+  delete env.stepScript.plan;
+  await env.ready();
+  assert.equal((await env.status()).reason, undefined, "a successful build clears the reason");
+}));
+
+test("logging: a sentinel in the prompt and in candidate fields never reaches a log line or a rejection", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const S = "SENTINELq7x";
+  env.v.results["jazz one"] = songs(`jazz one ${S}`);
+  const g = (await env.status()).gens;
+  await env.send("build", env.buildFields(g, { prompt: `play ${S} please` }));
+  await flush();
+  env.stepScript.plan = { status: 200, body: { queries: [] } };
+  await env.build();
+  await flush();
+  const r = await env.send("build", env.buildFields(g, { prompt: S }));
+  assert.ok(!JSON.stringify(r).includes(S));
+  assert.ok(!env.logs.join("\n").includes(S), env.logs.find((l) => l.includes(S)));
+}));
+
+test("state file: 0640, atomic (no temp left), holds identity + gens + consent only", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const st = JSON.parse(stateFile(env));
+  assert.deepEqual(Object.keys(st).sort(), ["consent", "gens", "identity", "v"]);
+  assert.deepEqual(st.identity, { deviceId: env.deviceId, owner: env.owner, pairEpoch: env.pairEpoch });
+  assert.deepEqual(st.consent, { version: 1, owner: env.owner, deviceId: env.deviceId });
+  assert.ok(!fs.readdirSync(env.dataDir).some((f) => f.includes(".tmp-")));
+  if (process.platform !== "win32") assert.equal(fs.statSync(env.statePath).mode & 0o777, 0o640);
+}));

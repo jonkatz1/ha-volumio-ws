@@ -33,11 +33,15 @@ var crypto = require('crypto');
 var net = require('net');
 var os = require('os');
 var TapHandler = require('./tap-command.js').TapHandler;
+var aiRadio = require('./ai-radio.js');
 
 var DEFAULT_PORT = 7777;
 // T70-T round 5: Volumio's POST /api/v1/pluginEndpoint {endpoint: TAP_ENDPOINT, data} reaches
 // tapEndpoint() (the cloud path through the tunnel-auth Worker); the LAN page posts to /api/tap.
 var TAP_ENDPOINT = 'litgui-tap';
+// T73 P1: POST /api/v1/pluginEndpoint {endpoint: AI_ENDPOINT, data} reaches aiEndpoint() (AI
+// playlists; only the device-host Worker can mint a request, ai-radio.js).
+var AI_ENDPOINT = 'litgui-ai';
 
 var PAIR_DIR = '/var/lib/litgui-pair';
 var STATUS_FILE = '/run/litgui-tunnel/status.json';
@@ -143,7 +147,46 @@ function ControllerLitGUI(context) {
     router: this._tapRouter(),
     log: function (m) { if (logger) logger.warn(m); }
   });
+  var self = this;
+  this.ai = new aiRadio.AiRadio({
+    volumio: this._aiVolumio(),
+    apiBase: function () { return readApiBase(self.apiBaseFile); },
+    log: function (m) { if (logger) logger.info(m); }
+  });
 }
+
+/**
+ * T73 P1: what AI playlists read and call in Volumio (in-process state machine reads; search and
+ * browse through Volumio's REST layer on 127.0.0.1:3000, fixed destination).
+ */
+ControllerLitGUI.prototype._aiVolumio = function () {
+  var self = this;
+  var r = function () { return self.commandRouter; };
+  return {
+    readState: function () {
+      var sm = r().stateMachine;
+      if (!sm || !sm.playQueue || !Array.isArray(sm.playQueue.arrayQueue)) throw new Error('state machine unavailable');
+      var queue = sm.playQueue.arrayQueue.map(function (q) {
+        q = q || {};
+        return { uri: q.uri, service: q.service, title: q.name !== undefined ? q.name : q.title, artist: q.artist, album: q.album };
+      });
+      var pos = sm.currentPosition;
+      var cur = queue[pos];
+      return { queue: queue, position: pos, status: sm.currentStatus, service: cur ? cur.service : undefined, volatile: !!sm.isVolatile };
+    },
+    addQueueItems: function (items) { return r().addQueueItems(items); },
+    replaceAndPlay: function (arg) { return r().replaceAndPlay(arg); },
+    search: function (q) { return aiRadio.localGet('/api/v1/search?query=' + encodeURIComponent(q)); },
+    browse: function (uri) {
+      return aiRadio.localGet(uri ? '/api/v1/browse?uri=' + encodeURIComponent(uri) : '/api/v1/browse');
+    }
+  };
+};
+
+/** T73 P1: Volumio's pluginEndpoint answers {success:true, data} or {success:false, error}. */
+ControllerLitGUI.prototype.aiEndpoint = function (data) {
+  return this.ai.handle(data);
+};
 
 /** T70-T round 5: the Volumio calls a tap may make (CoreCommandRouter). */
 ControllerLitGUI.prototype._tapRouter = function () {
@@ -258,6 +301,21 @@ ControllerLitGUI.prototype.onStart = function () {
   } catch (e) {
     self.logger.warn(
       '[LitGUI] addPluginRestEndpoint failed: ' + (e && e.message ? e.message : e)
+    );
+  }
+
+  // ── T73 P1: AI playlists on Volumio's pluginEndpoint ──
+  try {
+    self.ai.start();
+    self.commandRouter.addPluginRestEndpoint({
+      endpoint: AI_ENDPOINT,
+      type: 'user_interface',
+      name: 'litgui',
+      method: 'aiEndpoint'
+    });
+  } catch (e) {
+    self.logger.warn(
+      '[LitGUI] AI endpoint setup failed: ' + (e && e.message ? e.message : e)
     );
   }
 
@@ -514,6 +572,16 @@ ControllerLitGUI.prototype.onStop = function () {
 
   try {
     if (self.commandRouter.removePluginRestEndpoint) self.commandRouter.removePluginRestEndpoint({ endpoint: TAP_ENDPOINT });
+  } catch (e) {
+    // ignore
+  }
+  try {
+    if (self.commandRouter.removePluginRestEndpoint) self.commandRouter.removePluginRestEndpoint({ endpoint: AI_ENDPOINT });
+  } catch (e) {
+    // ignore
+  }
+  try {
+    self.ai.stop();
   } catch (e) {
     // ignore
   }

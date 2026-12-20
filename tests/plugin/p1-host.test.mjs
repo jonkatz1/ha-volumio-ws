@@ -555,7 +555,7 @@ test("tap: pluginEndpoint method resolves the answer; a bad tap rejects bad_comm
   volumioCalls.length = 0;
 });
 
-test("tap: onStart registers the litgui-tap pluginEndpoint; onStop removes it", async () => {
+test("tap + T73: onStart registers the litgui-tap and litgui-ai pluginEndpoints; onStop removes both", async () => {
   const added = [];
   const removed = [];
   const noop = () => {};
@@ -565,10 +565,20 @@ test("tap: onStart registers the litgui-tap pluginEndpoint; onStop removes it", 
     configManager: {},
   });
   c.port = await freePort();
+  // T73: the AI state and token paths point at fixtures (never the real /data or /run paths)
+  c.ai.dataDir = path.join(scratch, "fixture-ai-data");
+  c.ai.tokenFile = path.join(scratch, "fixture-ai-token");
   await c.onStart();
   await c.onStop();
-  assert.deepEqual(added, [{ endpoint: "litgui-tap", type: "user_interface", name: "litgui", method: "tapEndpoint" }]);
-  assert.deepEqual(removed, [{ endpoint: "litgui-tap" }]);
+  assert.deepEqual(added, [
+    { endpoint: "litgui-tap", type: "user_interface", name: "litgui", method: "tapEndpoint" },
+    { endpoint: "litgui-ai", type: "user_interface", name: "litgui", method: "aiEndpoint" },
+  ]);
+  assert.deepEqual(removed, [{ endpoint: "litgui-tap" }, { endpoint: "litgui-ai" }]);
+  assert.ok(fs.existsSync(path.join(scratch, "fixture-ai-data", "ai-history.json")), "AI state created in the fixture dir");
+  // T73: a LAN caller without a MAC is refused, and nothing answers but "not ready" without a token file
+  await assert.rejects(c.aiEndpoint({ op: "status" }), (e) => e === "ai_not_ready");
+  await assert.rejects(c.aiEndpoint("op=status"), (e) => e === "unauthorized");
 });
 
 test("tap (r6): a body over 4 KiB -> 413, nothing runs", async () => {
