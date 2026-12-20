@@ -82,6 +82,7 @@ const ERROR_COPY = {
   ai_rate: "Too many AI requests. Try again in a minute.",
   rate_limited: "Too many requests from this player. Try again in a minute.",
   queue_failed: "Couldn't add the tracks to the queue. Try again.",
+  seed_unavailable: "This source can't be used as a starting track.",
   auth: "AI stopped: this player is no longer linked to your account",
   ai_not_ready: COPY.unavailableHere,
   ai_uncertain: COPY.checking,
@@ -123,14 +124,13 @@ async function sha256hex(s) {
 }
 
 /**
- * P22: the seed marker a build carries, bound to the item the sheet DISPLAYED:
- * hex(sha256("litgui-ai-seed-v1" 0 salt 0 position 0 uri 0 source 0 title 0 artist 0 album))[0:12],
- * with the status salt. The plugin recomputes it from the item playing at Build; any difference (a
- * same-URI source change, retitled metadata) is seed_changed.
+ * P22/P25: the seed marker a build carries, over the status salt, position and the seed projection
+ * status gave (P24: the fields the sheet displays), in an unambiguous encoding:
+ * hex(sha256(UTF-8(JSON.stringify(["litgui-ai-seed-v2", salt, position, uri, service, title, artist, album]))))[0:12].
+ * The plugin recomputes it from the playing item's projection at Build; any difference is seed_changed.
  */
-export async function seedMarkerOf(salt, track) {
-  const parts = ["litgui-ai-seed-v1", salt, track.position, track.uri, track.service, track.title, track.artist, track.album];
-  return (await sha256hex(parts.map((p) => (p === undefined || p === null ? "" : String(p))).join("\u0000"))).slice(0, 12);
+export async function seedMarkerOf(salt, position, seed) {
+  return (await sha256hex(JSON.stringify(["litgui-ai-seed-v2", salt, position, seed.uri, seed.service, seed.title, seed.artist, seed.album]))).slice(0, 12);
 }
 
 /**
@@ -207,12 +207,13 @@ export class AiSession {
   }
 
   /**
-   * "Use current track" (P3, P9): bind the marker of the item playing to the track the sheet shows
-   * ({title, artist, position, uri} from the player state). The marker is accepted only when the
-   * plugin's current item is that exact item: same queue position, and the marker the plugin issued
-   * is hex(sha256(salt ‖ uri))[0:12] of the displayed URI (§3.2) — another item put in the same slot
-   * doesn't match. A confirmation the user unchecked, or whose track changed, while it was in flight
-   * is dropped.
+   * "Use current track" (P3, P9, P24): the player shows `track` ({title, position, uri}); a fresh
+   * status must report that exact item as current (same queue position, its URI in the seed
+   * projection, and the issued marker hex(sha256(salt ‖ uri))[0:12] of that URI: another item put in
+   * the same slot doesn't match). The seed is then status's projection {uri, service, title, artist,
+   * album}, which the sheet displays and hashes (P24: not the player's playback record, which can
+   * differ from the queue row). No projection (Webradio, streams): seed_unavailable. A confirmation
+   * the user unchecked, or whose track changed, while it was in flight is dropped.
    */
   async confirmSeed(track) {
     const seq = ++this.seedSeq;
@@ -222,16 +223,15 @@ export class AiSession {
     const f = await this._fresh();
     if (seq !== this.seedSeq) return; // unchecked, re-confirmed or the shown track changed meanwhile
     const cur = f.ok && f.data.radio && f.data.radio.current;
-    const ok = !!cur && cur.position === track.position && typeof cur.salt === "string" &&
-      (await markerOf(cur.salt, track.uri)) === cur.marker;
-    const marker = ok ? await seedMarkerOf(cur.salt, track) : null;
+    // P24: no seed projection -> this source can't seed a build (Webradio, streams)
+    if (cur && cur.position === track.position && cur.seed === undefined) return this._set({ seedPending: null, message: errorCopy("seed_unavailable") });
+    const ok = !!cur && cur.position === track.position && typeof cur.salt === "string" && !!cur.seed &&
+      cur.seed.uri === track.uri && (await markerOf(cur.salt, track.uri)) === cur.marker;
+    // P24: the seed is status's projection, displayed and hashed as given (not the playback record)
+    const marker = ok ? await seedMarkerOf(cur.salt, cur.position, cur.seed) : null;
     if (seq !== this.seedSeq) return;
     if (!ok) return this._set({ seedPending: null, message: errorCopy("seed_changed") });
-    this._set({
-      seedPending: null,
-      seed: { marker, title: track.title, artist: track.artist || "", album: track.album || "", service: track.service || "", position: track.position, uri: track.uri },
-      message: "",
-    });
+    this._set({ seedPending: null, seed: { ...cur.seed, marker, position: cur.position }, message: "" });
   }
 
   clearSeed() {

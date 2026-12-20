@@ -393,10 +393,53 @@ test("R4-P22: the confirmation binds source + displayed metadata — a same-URI 
   await s.refresh();
   assert.equal(s.message, errorCopy("seed_changed"), "metadata changed");
   env.v.queue = [cur];
-  await s.confirmSeed({ ...SHOWN(env), service: "upnp" }); // the sheet showed the same URI from another source
+  await s.confirmSeed(SHOWN(env));
+  assert.ok(s.seed);
+  env.v.queue = [{ ...cur, service: "upnp" }]; // the same URI now plays from another source
   await s.build({ prompt: "chill jazz", count: 10, useSeed: true });
   await env.ai.job.done;
   await s.refresh();
   assert.equal(s.message, errorCopy("seed_changed"), "source differs");
   assert.equal(env.steps.length, 0);
 }));
+
+// ── fix round 5 (T73-P1-R5: P24, P25) ────────────────────────────────────────
+
+test("R5-P24: the playback record differs from the queue row -> the sheet displays and hashes the plugin's projection, and the seeded build succeeds", withEnv(async (env) => {
+  env.start();
+  const s = await consented(env);
+  // what pushState shows (live title/artist), not what the queue row holds
+  await s.confirmSeed({ title: "Now Playing - Live Edit", artist: "Current Artist & Guest", uri: env.v.queue[0].uri, position: 0 });
+  assert.deepEqual(
+    { title: s.seed.title, artist: s.seed.artist, album: s.seed.album, service: s.seed.service },
+    { title: "Now Playing", artist: "Current Artist", album: "Current Album", service: "mpd" },
+  );
+  await s.build({ prompt: "chill jazz", count: 10, useSeed: true });
+  await env.ai.job.done;
+  await s.refresh();
+  assert.equal(s.view, "ready", s.message);
+  assert.deepEqual(env.steps[0].body.seed, { title: "Now Playing", artist: "Current Artist", album: "Current Album" });
+}));
+
+test("R5-P24: Webradio -> 'Use current track' is unavailable (no projection), no seed is taken", withEnv(async (env) => {
+  env.start();
+  env.v.queue = [{ uri: "http://stream.example/radio.mp3", service: "webradio", title: "Station FM", artist: "", album: "" }];
+  const s = await consented(env);
+  await s.refresh();
+  assert.ok(s.status.radio.current && s.status.radio.current.seed === undefined);
+  await s.confirmSeed({ title: "Live Song", artist: "Live Artist", uri: "http://stream.example/radio.mp3", position: 0 });
+  assert.equal(s.seed, null);
+  assert.equal(s.message, errorCopy("seed_unavailable"));
+}));
+
+test("R5-P25: the sheet's seed marker is the agreed v2 encoding, and NUL-join collisions don't collide", async () => {
+  const { seedMarkerOf } = await import("../../frontend/src/utils/ai-flow.js");
+  const { seedMarker } = await import("../plugin/ai-harness.mjs");
+  const a = { uri: "music-library/n.flac", service: "mpd", title: "a\u0000b", artist: "c", album: "" };
+  const b = { ...a, title: "a", artist: "b\u0000c" };
+  const salt = "0123456789abcdef0123456789abcdef";
+  assert.notEqual(await seedMarkerOf(salt, 3, a), await seedMarkerOf(salt, 3, b));
+  assert.equal(await seedMarkerOf(salt, 3, a), seedMarker(salt, 3, a));
+  const emoji = { uri: "music-library/é.flac", service: "mpd", title: "🎷 \"Night\" \\ Tune", artist: "Ünïcode", album: "" };
+  assert.equal(await seedMarkerOf(salt, 0, emoji), seedMarker(salt, 0, emoji));
+});

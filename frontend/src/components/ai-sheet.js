@@ -25,6 +25,7 @@ import {
   LENGTHS,
   PLAY_NOW_ENABLED,
   limitPromptInput,
+  errorCopy,
 } from "../utils/ai-flow.js";
 
 class LitguiAiSheet extends LitElement {
@@ -75,10 +76,9 @@ class LitguiAiSheet extends LitElement {
     const seed = this._session && (this._session.seed || this._session.seedPending);
     if (changed.has("track") && seed) {
       const t = this.track || {};
-      if (t.uri !== seed.uri || t.position !== seed.position || (t.service || "") !== (seed.service || "") ||
-        (t.title || "") !== (seed.title || "") || (t.artist || "") !== (seed.artist || "") || (t.album || "") !== (seed.album || "")) {
-        this._session.dropSeed();
-      }
+      // (URI and queue position: the playback record's title/artist can legitimately differ from the
+      // queue row's projection the seed carries, P24)
+      if (t.uri !== seed.uri || t.position !== seed.position) this._session.dropSeed();
     }
   }
 
@@ -181,6 +181,9 @@ class LitguiAiSheet extends LitElement {
   _renderForm(s, msg) {
     const t = this.track;
     const hasTrack = !!(t && t.title);
+    // P24: the plugin offers no seed projection for the playing item (Webradio, streams)
+    const cur = s.status && s.status.radio && s.status.radio.current;
+    const noSeed = !!(hasTrack && cur && cur.position === t.position && !cur.seed);
     return html`
       ${msg}
       <textarea
@@ -194,9 +197,10 @@ class LitguiAiSheet extends LitElement {
         }}
       ></textarea>
       <label class="seed">
-        <input type="checkbox" ?disabled=${!hasTrack || s.busy} .checked=${live(!!(s.seed || s.seedPending))} @change=${(e) => { if (e.target.checked) s.confirmSeed({ ...t }); else s.clearSeed(); }} />
+        <input type="checkbox" ?disabled=${!hasTrack || noSeed || s.busy} .checked=${live(!!(s.seed || s.seedPending))} @change=${(e) => { if (e.target.checked) s.confirmSeed({ ...t }); else s.clearSeed(); }} />
         Use current track as a starting point
       </label>
+      ${noSeed ? html`<p class="track">${errorCopy("seed_unavailable")}</p>` : ""}
       ${s.seed ? html`<p class="track">${s.seed.title}${s.seed.artist ? html` · ${s.seed.artist}` : ""}${s.seed.album ? html` · ${s.seed.album}` : ""}</p>` : ""}
       <div class="lengths" role="radiogroup" aria-label="Length">
         ${LENGTHS.map((n) => html`<button role="radio" aria-checked=${n === this._count} class=${n === this._count ? "on" : ""} @click=${() => { this._count = n; }}>${n}</button>`)}
