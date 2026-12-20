@@ -1166,3 +1166,144 @@ test("R2-P8: the prompt limit counts Unicode code points (200), like the Worker"
   if (j && j.token) await env.send("cancel", { jobId: j.id, jobToken: j.token });
   assert.equal((await env.send("build", env.buildFields(g2, { prompt: "é".repeat(201) }))).err, "bad_request", "201 code points refused");
 }));
+
+// ── fix round 3 (T73-P1-R3: P10-P13) ─────────────────────────────────────────
+// (barriers and awaited promises only: job.done, held commit chains, placement promises)
+
+function barrier() {
+  let open;
+  const promise = new Promise((r) => { open = r; });
+  return { promise, open };
+}
+
+async function readyJob(env) {
+  const g = (await env.status()).gens;
+  const b = await env.send("build", env.buildFields(g));
+  assert.ok(b.ok, JSON.stringify(b.err));
+  await env.ai.job.done; // the pipeline settled
+  const s = await env.status();
+  assert.equal(s.job.phase, "ready", JSON.stringify(s.job));
+  return { job: b.ok.job, ready: s.job.ready };
+}
+
+test("R3-P10: a queued placement that exits ai_uncertain kills its confirmation id — after recovery and journal loss the replayed id can't append", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const { job, ready } = await readyJob(env);
+  let release;
+  env.ai.commitChain = new Promise((r) => { release = r; }); // an earlier commit still in Volumio's hands
+  const place = env.req("place", { jobId: job.id, jobToken: job.token, choice: "append", stateToken: ready.stateToken });
+  const p = env.call(place);
+  env.ai._enterUncertain(); // another write's directory fsync failed meanwhile
+  release();
+  assert.equal((await p).err, "ai_uncertain");
+  const s = await env.status(); // the status read confirms the write (no fault): uncertain clears
+  assert.equal(s.uncertain, false);
+  assert.equal(s.job.phase, "ready");
+  assert.notEqual(s.job.ready.stateToken, ready.stateToken, "the card came back with a new id");
+  fs.rmSync(env.journalPath);
+  env.ai._loadJournal();
+  assert.equal((await env.call(place)).err, "state_changed", "the replayed old id is refused");
+  assert.equal(env.v.added.length, 0);
+}));
+
+test("R3-P10: the original Ready deadline is rechecked at dispatch — a placement that waited past it behind the commit chain doesn't append", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const { job, ready } = await readyJob(env);
+  let release;
+  env.ai.commitChain = new Promise((r) => { release = r; });
+  const p = env.send("place", { jobId: job.id, jobToken: job.token, choice: "append", stateToken: ready.stateToken });
+  env.t += 10 * 60 * 1000; // the Ready deadline passes while the placement waits
+  release();
+  assert.equal((await p).err, "job_not_found");
+  assert.equal((await env.status()).job.phase, "expired");
+  assert.equal(env.v.added.length, 0);
+}));
+
+for (const [name, drop] of [["first", 0], ["middle", 4]]) {
+  test(`R3-P11: a missing ${name} pick doesn't hide the others — each addition is counted against the pre-call queue`, withEnv(async (env) => {
+    env.start();
+    await env.consent();
+    const { job, ready } = await readyJob(env);
+    const called = barrier();
+    env.volumio.addQueueItems = (items) => { env.v.queue.push(...items.filter((_, i) => i !== drop)); called.open(); return Promise.resolve(); };
+    const p = env.send("place", { jobId: job.id, jobToken: job.token, choice: "append", stateToken: ready.stateToken });
+    const done = p.then((r) => r);
+    await called.promise; // the call ran; the placement's terminal timer is set
+    await env.advance(5000); // the terminal sample
+    const r = await done;
+    assert.equal(r.ok.job.added, 9, JSON.stringify(r));
+    assert.ok(env.logs.some((l) => /ai-build unresolved .* n=1$/.test(l)));
+  }));
+}
+
+test("R3-P11: an item already in the queue before the call (same service + URI) is not counted as this placement's addition", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  // the first pick's URI is already queued under other metadata (so the song key differs)
+  const first = songs("jazz one").navigation.lists[0].items[0];
+  env.v.queue.push({ uri: first.uri, service: first.service, title: "Different Title", artist: "Other" });
+  const { job, ready } = await readyJob(env);
+  const picks = env.ai.job.items.map((c) => c.uri);
+  assert.ok(picks.includes(first.uri));
+  const called = barrier();
+  env.volumio.addQueueItems = (items) => { env.v.queue.push(...items.filter((it) => it.uri !== first.uri)); called.open(); return Promise.resolve(); };
+  const p = env.send("place", { jobId: job.id, jobToken: job.token, choice: "append", stateToken: ready.stateToken });
+  const done = p.then((r) => r);
+  await called.promise;
+  await env.advance(5000);
+  assert.equal((await done).ok.job.added, picks.length - 1, "the pre-existing copy is not an addition");
+}));
+
+test("R3-P12: the placement wait is bounded by monotonic time — a backward wall-clock step doesn't stretch it", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const { job, ready } = await readyJob(env);
+  const called = barrier();
+  env.volumio.addQueueItems = (items) => { env.v.queue.push(...items.slice(0, 7)); called.open(); return Promise.resolve(); };
+  const p = env.send("place", { jobId: job.id, jobToken: job.token, choice: "append", stateToken: ready.stateToken });
+  const done = p.then((r) => r);
+  await called.promise;
+  env.t -= 3600 * 1000; // the wall clock steps back an hour during the wait
+  await env.advance(5000); // 5 monotonic seconds
+  assert.equal((await done).ok.job.added, 7);
+}));
+
+test("R3-P13: the queue gets the full metadata — a second build doesn't re-add a queued long-titled track", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const long = `${"Very Long Title ".repeat(7)}end`; // > 80 characters
+  const item = { type: "song", service: "mpd", title: long, artist: "Long Artist", album: "LP", uri: "music-library/long/1.flac" };
+  env.v.results["jazz one"] = { navigation: { lists: [{ items: [item, ...songs("jazz one").navigation.lists[0].items] }] } };
+  let { job, ready } = await readyJob(env);
+  assert.ok(env.ai.job.items.some((c) => c.uri === item.uri), "picked in the first build");
+  assert.ok((await env.send("place", { jobId: job.id, jobToken: job.token, choice: "append", stateToken: ready.stateToken })).ok);
+  const queued = env.v.queue.find((q) => q.uri === item.uri);
+  assert.equal(queued.title, long, "queued with the full title");
+  env.steps.length = 0;
+  ({ job, ready } = await readyJob(env));
+  assert.ok(!env.steps[1].body.candidates.some((c) => c.a === "Long Artist"), "excluded from the second build's candidates");
+}));
+
+test("R3-P17: a seed confirmed minutes before Build (and across many status reads) still resolves; a real change still fails", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const m = (await env.status()).radio.current.marker;
+  for (let i = 0; i < 40; i++) { // 40 status reads, 400 s: past the old 120 s salt life and the 32-entry table
+    await env.advance(10000);
+    await env.status();
+  }
+  const g = (await env.status()).gens;
+  const r = await env.send("build", env.buildFields(g, { seed: { marker: m } }));
+  assert.notEqual(r.ok.job.error, "seed_changed", JSON.stringify(r.ok.job));
+  await env.ai.job.done;
+  assert.deepEqual(env.steps[0].body.seed, { title: "Now Playing", artist: "Current Artist", album: "Current Album" });
+  // the item changes: the same old marker now fails
+  const j = (await env.status()).job;
+  if (j && j.token) await env.send("place", { jobId: j.id, jobToken: j.token, choice: "discard", stateToken: j.ready.stateToken });
+  env.v.queue = [{ uri: "music-library/other.flac", service: "mpd", title: "Other", artist: "Else" }];
+  const g2 = (await env.status()).gens;
+  const r2 = await env.send("build", env.buildFields(g2, { seed: { marker: m } }));
+  assert.equal(r2.ok.job.error, "seed_changed");
+}));

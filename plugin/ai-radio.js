@@ -64,7 +64,10 @@ var JOURNAL_MAX = 16384;
 var READY_TTL_MS = 10 * 60 * 1000;
 var CONFIRM_MS = 5000;
 var CONFIRM_POLL_MS = 250;
-var SALT_TTL_MS = 120000;
+// P17: a "current track" salt lives as long as a Ready (a seed confirmed minutes before Build must
+// not read as "the starting track changed"); while the same item plays, the same salt is reused, so
+// status polling doesn't churn the table.
+var SALT_TTL_MS = READY_TTL_MS;
 var SALT_MAX = 32;
 var MIN_PICKS = 5;
 var PER_QUERY_MAX = 25;
@@ -932,8 +935,10 @@ AiRadio.prototype._mutate = function (next) {
 
 /** A salt for the item playing now, bound to that item: queue position, URI and source (P3). */
 AiRadio.prototype._issueSalt = function (position, cur) {
-  var nowMs = this.now();
+  var nowMs = this.mono(); // salt ages are monotonic
   this.salts = this.salts.filter(function (s) { return nowMs - s.at < SALT_TTL_MS; });
+  var last = this.salts[this.salts.length - 1];
+  if (last && last.position === position && last.uri === cur.uri && last.service === cur.service) return last.salt;
   var salt = hex(16);
   this.salts.push({ salt: salt, at: nowMs, position: position, uri: cur.uri, service: cur.service });
   if (this.salts.length > SALT_MAX) this.salts.shift();
@@ -1041,7 +1046,8 @@ AiRadio.prototype._build = function (op, tok) {
     job.seed = this._seedFor(op.seedMarker);
     if (!job.seed) this._endJob(job, 'failed', 'seed_changed');
   }
-  if (job.phase === 'planning') this._runJob(job);
+  // job.done settles when the pipeline stopped (Ready, failed or cancelled); it never rejects
+  job.done = job.phase === 'planning' ? this._runJob(job) : Promise.resolve();
   return { job: this._publicJob(job), gens: copyGens(g) };
 };
 
@@ -1055,7 +1061,7 @@ AiRadio.prototype._seedFor = function (m) {
   try { s = this._readState(); } catch (e) { return null; }
   var cur = s.queue[s.position];
   if (!cur || typeof cur.uri !== 'string' || !cur.uri || s.volatile) return null;
-  var nowMs = this.now();
+  var nowMs = this.mono();
   var hit = this.salts.some(function (x) {
     return nowMs - x.at < SALT_TTL_MS && constEq(marker(x.salt, x.uri), m) &&
       x.position === s.position && x.uri === cur.uri && x.service === cur.service;
@@ -1153,8 +1159,9 @@ function validSong(it) {
   var title = clip(it.title, 80);
   var artist = clip(it.artist, 60);
   if (!title || !artist) return null;
-  // the model sees clipped text; dedup keys come from the full metadata (P6)
+  // the model sees clipped text; dedup keys and queue writes use the bounded full metadata (P6, P13)
   var c = { uri: it.uri, service: service, title: title, artist: artist, album: clip(it.album, 60) };
+  c.full = { title: keyText(it.title).trim(), artist: keyText(it.artist).trim(), album: keyText(it.album).trim() };
   if (typeof it.albumart === 'string' && it.albumart.length <= 2048) c.albumart = it.albumart;
   var y = typeof it.year === 'number' ? it.year : (typeof it.year === 'string' && /^[0-9]{4}/.test(it.year) ? Number(it.year.slice(0, 4)) : null);
   if (Number.isInteger(y) && y >= 1000 && y <= 2999) c.year = y;
@@ -1373,7 +1380,19 @@ AiRadio.prototype._place = function (op) {
       self._endJob(job, 'failed', 'cleared');
       fail('job_not_found');
     }
-    if (self.uncertain) { job.phase = 'ready'; fail('ai_uncertain'); }
+    // P10: the original Ready deadline is rechecked here, at dispatch (a placement can wait behind
+    // the commit chain past it)
+    if (self.now() - job.readyAt >= READY_TTL_MS) {
+      self._endJob(job, 'expired', 'expired');
+      fail('job_not_found');
+    }
+    if (self.uncertain) {
+      // P10: back to Ready, but never with the id this request carried: it is dead for good, so a
+      // replay of it can't place later (the card refreshes with a new id)
+      job.ready = { count: job.items.length, stateToken: hex(8), rev: job.ready.rev };
+      job.phase = 'ready';
+      fail('ai_uncertain');
+    }
     var s = self._readState();
     var hashNow = stateToken(s);
     var changed = hashNow !== job.readyHash;
@@ -1392,13 +1411,16 @@ AiRadio.prototype._place = function (op) {
     // D4 (queue part): drop picks whose key is queued now
     var qk = queueKeys(s);
     var items = job.items.filter(function (c) { return !qk.has(c.key); });
+    // P13: the queue gets the bounded full metadata (only the model saw clipped text), so later
+    // queue comparisons key the same way the candidates did
     var list = items.map(function (c) {
-      var it = { uri: c.uri, service: c.service, title: c.title, name: c.title, artist: c.artist, album: c.album };
+      var it = { uri: c.uri, service: c.service, title: c.full.title, name: c.full.title, artist: c.full.artist, album: c.full.album };
       if (c.albumart) it.albumart = c.albumart;
       if (c.duration !== undefined) it.duration = c.duration;
       return it;
     });
-    var from = op.choice === 'playnow' ? 0 : s.queue.length;
+    // P11: additions are counted against the queue as it was before the call (Play now replaces it)
+    var before = op.choice === 'playnow' ? [] : s.queue;
     self.rev++;
     var call;
     try {
@@ -1408,7 +1430,7 @@ AiRadio.prototype._place = function (op) {
     } catch (e) {
       call = Promise.reject(e); // P5: a synchronous throw is a rejection, never a stuck "placing"
     }
-    return self._confirmPlacement(list, from, call).then(function (r) {
+    return self._confirmPlacement(list, before, call).then(function (r) {
       self.lastSnapshot = null;
       if (r.confirmed === 0) {
         self._endJob(job, 'failed', 'queue_failed');
@@ -1428,36 +1450,55 @@ AiRadio.prototype._place = function (op) {
   return p;
 };
 
+function itemKey(q) {
+  return String(q && q.service) + '\u0000' + String(q && q.uri);
+}
+
+function multiset(items) {
+  var m = new Map();
+  items.forEach(function (q) { var k = itemKey(q); m.set(k, (m.get(k) || 0) + 1); });
+  return m;
+}
+
 /**
- * §5.4 + P5: after the Volumio call, confirm the items against the authoritative queue (in order,
- * from index `from`) for up to 5 s. Resolves {confirmed, rejected}; never rejects.
+ * §5.4 + P5/P11/P12: after the Volumio call, confirm the items against the authoritative queue for
+ * up to 5 s (monotonic). Each pick counts only as an addition the queue shows beyond the pre-call
+ * queue `before`, by service + URI with multiplicity, wherever it landed; a missing pick (first,
+ * middle or last) doesn't hide the others. A terminal timer takes one final sample. Resolves
+ * {confirmed, rejected}; never rejects.
  */
-AiRadio.prototype._confirmPlacement = function (list, from, call) {
+AiRadio.prototype._confirmPlacement = function (list, before, call) {
   var self = this;
-  var deadline = this.now() + CONFIRM_MS;
+  var deadline = this.mono() + CONFIRM_MS;
+  var base = multiset(before);
   var settled = false;
   var rejected = false;
   var done = false;
   return new Promise(function (resolve) {
     var count = function () {
-      var q;
-      try { q = self.volumio.readState().queue.slice(from); } catch (e) { return 0; }
-      var i = 0;
-      for (var k = 0; k < q.length && i < list.length; k++) if (q[k] && q[k].uri === list[i].uri) i++;
-      return i;
+      var now;
+      try { now = multiset(self.volumio.readState().queue); } catch (e) { return 0; }
+      var used = new Map();
+      var n = 0;
+      list.forEach(function (it) {
+        var k = itemKey(it);
+        var u = used.get(k) || 0;
+        if ((now.get(k) || 0) - (base.get(k) || 0) - u > 0) { n++; used.set(k, u + 1); }
+      });
+      return n;
+    };
+    var finish = function () {
+      if (done) return;
+      done = true;
+      resolve({ confirmed: count(), rejected: rejected });
     };
     var check = function () {
       if (done) return;
-      var n = count();
-      if ((settled && n === list.length) || self.now() >= deadline) {
-        done = true;
-        resolve({ confirmed: n, rejected: rejected });
-        return;
-      }
+      if ((settled && count() === list.length) || self.mono() >= deadline) return finish();
       if (settled) self.setTimer(check, CONFIRM_POLL_MS);
     };
     Promise.resolve(call).then(function () { settled = true; check(); }, function () { settled = true; rejected = true; check(); });
-    self.setTimer(function () { settled = true; check(); }, CONFIRM_MS); // a call that never settles
+    self.setTimer(finish, CONFIRM_MS); // terminal: one final sample whatever the clocks say
   });
 };
 

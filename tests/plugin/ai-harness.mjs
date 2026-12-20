@@ -173,7 +173,8 @@ function makeEnv(opts = {}) {
     new AiRadio({
       io: env.io,
       now: () => env.t,
-      setTimer: (fn, ms) => { const x = { at: env.t + ms, fn }; env.timers.push(x); return x; },
+      // timers run on the monotonic clock, as Node's do: a wall-clock step doesn't move them
+      setTimer: (fn, ms) => { const x = { at: env.mono + ms, fn }; env.timers.push(x); return x; },
       clearTimer: (x) => { const i = env.timers.indexOf(x); if (i !== -1) env.timers.splice(i, 1); },
       log: (m) => env.logs.push(m),
       tokenFile: env.tokenFile,
@@ -198,7 +199,7 @@ function makeEnv(opts = {}) {
     env.mono += ms;
     for (;;) {
       env.timers.sort((a, b) => a.at - b.at);
-      if (!env.timers.length || env.timers[0].at > env.t) break;
+      if (!env.timers.length || env.timers[0].at > env.mono) break;
       env.timers.shift().fn();
     }
     await flush();
@@ -268,7 +269,7 @@ const stateFile = (env) => fs.readFileSync(env.statePath, "utf8");
 const WORKER_STATUS = {
   unauthorized: 403, replay_horizon: 409, stale_gen: 409, state_changed: 409, already_placed: 409,
   consent_required: 409, job_not_found: 404, bad_request: 400, busy: 429, ai_not_ready: 503,
-  ai_uncertain: 503, not_enough_matches: 422,
+  ai_uncertain: 503, not_enough_matches: 422, queue_failed: 502, // (site S11: queue_failed passes through as 502)
 };
 
 /**

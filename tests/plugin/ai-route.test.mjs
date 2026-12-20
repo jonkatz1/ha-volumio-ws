@@ -1,7 +1,7 @@
 // T73 P1 R2-P7: gates G1-G3 through the REAL device-host Worker route POST /__litgui/ai
 // (litgui-site tunnel-auth-worker/worker.js) in front of the REAL plugin endpoint
 // (plugin/ai-radio.js). The Worker runs in-process from a pinned copy of the site checkout (git
-// archive of LITGUI_SITE_REF, default HEAD, from LITGUI_SITE_DIR, default the paired sibling
+// archive of LITGUI_SITE_REF, default the pinned site tip below, from LITGUI_SITE_DIR, default the paired sibling
 // checkout, e.g. C:\dev\litgui-site-t73p1 for C:\dev\ha-volumio-ws-t73p1), over an in-memory SQLite
 // built from that commit's schema.sql. Its upstream fetch to {device}/api/v1/pluginEndpoint is
 // answered the way Volumio does: {success:true, data} | {success:false, error}, from
@@ -19,13 +19,16 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { makeEnv, flush } from "./ai-harness.mjs";
+import { makeEnv } from "./ai-harness.mjs";
 import { AiSession, COPY } from "../../frontend/src/utils/ai-flow.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "..", "..");
 const SITE = process.env.LITGUI_SITE_DIR || path.join(path.dirname(repoRoot), path.basename(repoRoot).replace(/^ha-volumio-ws/, "litgui-site"));
-const REF = process.env.LITGUI_SITE_REF || "HEAD";
+// Pinned: the litgui-site tip this plugin round was built against (T73 P1 R3 brief: site d2332a1).
+// Override with LITGUI_SITE_REF to run against a newer site commit.
+const PINNED_SITE_REF = "d2332a1600bf38e2d7c87dda2b70a4cf473904a5";
+const REF = process.env.LITGUI_SITE_REF || PINNED_SITE_REF;
 const DEPS = process.env.LITGUI_SITE_DEPS || SITE;
 if (!fs.existsSync(path.join(SITE, "tunnel-auth-worker", "worker.js"))) throw new Error(`no litgui-site checkout at ${SITE} (set LITGUI_SITE_DIR)`);
 if (!fs.existsSync(path.join(DEPS, "node_modules", "jose"))) throw new Error(`no node_modules/jose under ${DEPS} (set LITGUI_SITE_DEPS)`);
@@ -188,7 +191,7 @@ function setup() {
   env.rready = async () => {
     const b = await env.rbuild((await env.rstatus()).gens);
     assert.equal(b.status, 200, JSON.stringify(b.body));
-    await flush();
+    await env.ai.job.done; // the build pipeline settled
     const s = await env.rstatus();
     assert.equal(s.job.phase, "ready", JSON.stringify(s.job));
     return { job: b.body.job, ready: s.job.ready };
@@ -279,7 +282,7 @@ test("G2/67 via the route: rename ok + directory fsync failed -> 503 ai_uncertai
   env.faults.fsyncDir = { n: 1e9, match: "data" };
   const r = await env.rbuild(g);
   assert.deepEqual([r.status, r.body.error], [503, "ai_uncertain"]);
-  await flush();
+  assert.equal(env.ai.job, null, "no job was created (nothing could run)");
   assert.equal(env.steps.length + env.v.searches.length, 0, "the build's effects skipped");
   let s = await env.rstatus();
   assert.equal(s.uncertain, true);
@@ -312,7 +315,7 @@ test("G3/70 via the route: post-rename fault on tab A's build; tab B's build rea
       clearTimer: (t) => { const i = timers.indexOf(t); if (i !== -1) timers.splice(i, 1); },
     });
     s.timers = timers;
-    s.pump = async () => { for (const t of timers.splice(0)) t.fn(); await flush(); };
+    s.pump = () => Promise.all(timers.splice(0).map((t) => t.fn())); // awaits the real refreshes
     return s;
   };
   const a = tab("A");
@@ -341,7 +344,8 @@ test("G3/70 via the route: post-rename fault on tab A's build; tab B's build rea
   assert.equal(env.steps.length, 0, "neither job started");
   await a.build({ prompt: "chill jazz", count: 10, useSeed: false });
   assert.equal(a.view, "progress");
+  await env.ai.job.done;
   await a.pump();
-  await a.pump();
+  assert.equal(a.view, "ready");
   assert.equal(env.steps.filter((x) => x.body.stage === "plan").length, 1, "exactly one job");
 }));
