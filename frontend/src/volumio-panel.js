@@ -91,6 +91,7 @@ class VolumioPanel extends LitElement {
       // Multi-device (issue #38)
       _devices: { type: Array, state: true },
       _activeDeviceId: { type: String, state: true },
+      _offlinePickerOpen: { type: Boolean, state: true },
       // Context menu state
       _ctxOpen: { type: Boolean, state: true },
       _ctxX: { type: Number, state: true },
@@ -521,6 +522,51 @@ class VolumioPanel extends LitElement {
           background: var(--divider-color, rgba(255, 255, 255, 0.08));
         }
 
+        /* ── Active device offline (HA) ───────────── */
+        .device-offline {
+          display: flex;
+          flex-direction: column;
+          align-items: center;
+          justify-content: center;
+          min-height: 100%;
+          box-sizing: border-box;
+          padding: 48px;
+          text-align: center;
+          gap: 16px;
+        }
+        .device-offline litgui-icon {
+          --mdc-icon-size: 48px;
+          color: var(--secondary-text-color);
+          opacity: 0.4;
+        }
+        .device-offline .message {
+          font-size: 16px;
+          color: var(--primary-text-color);
+        }
+        .device-offline .hint {
+          font-size: 13px;
+          color: var(--secondary-text-color);
+        }
+        .device-offline .browse-btn {
+          padding: 10px 24px;
+          border-radius: 20px;
+          border: none;
+          background: var(--primary-color, #03a9f4);
+          color: #fff;
+          font-size: 14px;
+          font-weight: 500;
+          cursor: pointer;
+          transition: opacity 0.2s;
+        }
+        .device-offline .browse-btn:hover {
+          opacity: 0.85;
+        }
+        .device-offline .offline-devices {
+          display: flex;
+          flex-direction: column;
+          gap: 8px;
+        }
+
         /* ── Equalizer animation ──────────────────── */
         @keyframes eq-bar1 { 0%,100%{height:3px} 50%{height:12px} }
         @keyframes eq-bar2 { 0%,100%{height:8px} 50%{height:4px} }
@@ -704,6 +750,7 @@ class VolumioPanel extends LitElement {
     // Multi-device (issue #38)
     this._devices = [];
     this._activeDeviceId = "";
+    this._offlinePickerOpen = false;
     // Context menu state
     this._ctxOpen = false;
     this._ctxX = 0;
@@ -1413,6 +1460,7 @@ class VolumioPanel extends LitElement {
 
     switch (this._activeView) {
       case "now-playing":
+        if (this._isActiveDeviceOffline(s)) return this._renderDeviceOffline();
         return html`
           <volumio-now-playing
             player-state="${s.state}"
@@ -1855,6 +1903,60 @@ class VolumioPanel extends LitElement {
   }
 
   // ── Multi-device (issue #38) ──────────────────────────────
+
+  /**
+   * HA: the active device is known but its entity is unavailable. Shown
+   * instead of now-playing's loading skeleton, which stays for the
+   * moment before the device list arrives.
+   */
+  _isActiveDeviceOffline(s) {
+    return this._mode === "ha" && s.state === "unavailable" && !!this._adapter.getActiveDevice();
+  }
+
+  _renderDeviceOffline() {
+    const name = this._adapter.getActiveDevice().name || "Your Volumio";
+    const others = this._devices.filter((d) => d.config_entry_id !== this._activeDeviceId);
+    return html`
+      <div class="device-offline" role="status">
+        <litgui-icon icon="mdi:speaker-multiple"></litgui-icon>
+        <div class="message">${name} is offline</div>
+        <div class="hint">Home Assistant can't reach it right now.</div>
+        ${others.length > 0 ? html`
+          <button class="browse-btn" @click=${this._onOfflineSwitchDevice}>Switch device</button>
+        ` : ""}
+        ${others.length > 0 && this._offlinePickerOpen ? html`
+          <div class="offline-devices" role="listbox">
+            ${others.map((d) => html`
+              <button
+                class="browse-btn"
+                role="option"
+                aria-selected="false"
+                @click=${() => {
+                  this._offlinePickerOpen = false;
+                  this._onDeviceChange({ detail: { config_entry_id: d.config_entry_id } });
+                }}
+              >${d.name || d.config_entry_id}</button>
+            `)}
+          </div>
+        ` : ""}
+      </div>
+    `;
+  }
+
+  _onOfflineSwitchDevice(e) {
+    // Desktop: open the top bar's device menu. The click must stop here,
+    // or the top bar's outside-click handler closes the menu at once.
+    const toggle = this.shadowRoot
+      ?.querySelector("volumio-top-bar")
+      ?.shadowRoot?.querySelector(".device-selector .icon-btn");
+    if (toggle) {
+      e.stopPropagation();
+      if (toggle.getAttribute("aria-expanded") !== "true") toggle.click();
+      return;
+    }
+    // The mobile top bar has no device menu: list the devices here.
+    this._offlinePickerOpen = !this._offlinePickerOpen;
+  }
 
   async _onDeviceChange(e) {
     const configEntryId = e?.detail?.config_entry_id;
