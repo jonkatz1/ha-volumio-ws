@@ -276,3 +276,84 @@ test("R2-P8: copy — the daily cap is per account with the reset time, rate_lim
   assert.equal(Array.from(clipPrompt("🎷".repeat(250))).length, 200);
   assert.equal(clipPrompt("chill\njazz\u0007 "), "chill jazz");
 });
+
+// ── fix round 3 (T73-P1-R3: P9, P14) ─────────────────────────────────────────
+
+/** A session whose status requests wait at a barrier until the test opens it. */
+function heldStatus(s) {
+  const real = s.request;
+  let open;
+  const gate = new Promise((r) => { open = r; });
+  let held = 0;
+  s.request = async (b) => {
+    if (b.op === "status") { held++; await gate; }
+    return real(b);
+  };
+  return { open, held: () => held };
+}
+
+test("R3-P9: another item put in the same queue slot while the confirmation is in flight -> no seed (the sheet shows A, the plugin plays B)", withEnv(async (env) => {
+  env.start();
+  const s = await consented(env);
+  const shownA = { title: "Now Playing", artist: "Current Artist", uri: env.v.queue[0].uri, position: 0 };
+  const h = heldStatus(s);
+  const confirming = s.confirmSeed(shownA);
+  env.v.queue = [{ uri: "music-library/B.flac", service: "mpd", title: "Track B", artist: "Other" }]; // A -> B at index 0
+  h.open();
+  await confirming;
+  assert.equal(s.seed, null, "B's marker is not paired with A's label");
+  assert.equal(s.message, errorCopy("seed_changed"));
+}));
+
+test("R3-P9: unchecking, or the shown track changing, while the confirmation is in flight drops it", withEnv(async (env) => {
+  env.start();
+  const s = await consented(env);
+  const shown = { title: "Now Playing", artist: "Current Artist", uri: env.v.queue[0].uri, position: 0 };
+  let h = heldStatus(s);
+  let confirming = s.confirmSeed(shown);
+  s.clearSeed(); // the user unchecks
+  h.open();
+  await confirming;
+  assert.equal(s.seed, null, "unchecked");
+  h = heldStatus(s);
+  confirming = s.confirmSeed(shown);
+  s.dropSeed(); // the sheet saw the shown track change
+  h.open();
+  await confirming;
+  assert.equal(s.seed, null, "track changed");
+  assert.equal(s.message, errorCopy("seed_changed"));
+  // and a clean confirmation of the item actually playing still works
+  await s.confirmSeed(shown);
+  assert.ok(s.seed && s.seed.uri === shown.uri);
+}));
+
+test("R3-P14: the prompt input keeps 200 Unicode code points (200 emoji fit; the 201st is cut), not 200 UTF-16 units", async () => {
+  const { limitPromptInput } = await import("../../frontend/src/utils/ai-flow.js");
+  const e200 = "🎷".repeat(200);
+  assert.equal(e200.length, 400);
+  assert.equal(limitPromptInput(e200), e200, "200 emoji can be typed");
+  assert.equal(limitPromptInput(e200 + "x"), e200);
+  assert.equal(Array.from(limitPromptInput("a".repeat(300))).length, 200);
+});
+
+test("R3-P16: queue_failed has its own copy", async () => {
+  assert.equal(errorCopy("queue_failed"), "Couldn't add the tracks to the queue. Try again.");
+  const s = new AiSession({ request: async (b) => (b.op === "status" ? { status: 200, body: { consent: true, uncertain: false, gens: {}, job: { id: "j", token: "t", phase: "ready", ready: { count: 10, stateToken: "0123456789abcdef", rev: 0 } } } } : { status: 502, body: { error: "queue_failed" } }) });
+  await s.open();
+  assert.equal(s.view, "ready");
+  await s.place("append");
+  assert.equal(s.message, "Couldn't add the tracks to the queue. Try again.");
+});
+
+test("R3-P18: a Ready card that expired says 'no longer available' instead of returning to the form silently", withEnv(async (env) => {
+  env.start();
+  const s = await consented(env);
+  await s.build({ prompt: "chill jazz", count: 10, useSeed: false });
+  await env.ai.job.done;
+  await s.refresh();
+  assert.equal(s.view, "ready");
+  await env.advance(10 * 60 * 1000);
+  await s.refresh();
+  assert.equal(s.view, "form");
+  assert.equal(s.message, COPY.gone);
+}));

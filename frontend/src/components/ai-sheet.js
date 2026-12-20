@@ -14,6 +14,7 @@
  */
 
 import { LitElement, html, css } from "lit";
+import { live } from "lit/directives/live.js";
 import "./litgui-icon.js";
 import {
   AiSession,
@@ -23,7 +24,7 @@ import {
   DISCLOSURE_MODEL,
   LENGTHS,
   PLAY_NOW_ENABLED,
-  PROMPT_MAX,
+  limitPromptInput,
 } from "../utils/ai-flow.js";
 
 class LitguiAiSheet extends LitElement {
@@ -69,8 +70,9 @@ class LitguiAiSheet extends LitElement {
         this._session.close();
       }
     }
-    // P3: a confirmed starting track that is no longer the one shown is dropped; the user confirms again
-    const seed = this._session && this._session.seed;
+    // P3/P9: a confirmed (or still confirming) starting track that is no longer the one shown is
+    // dropped; the user confirms again
+    const seed = this._session && (this._session.seed || this._session.seedPending);
     if (changed.has("track") && seed) {
       const t = this.track || {};
       if (t.uri !== seed.uri || t.position !== seed.position) this._session.dropSeed();
@@ -179,13 +181,17 @@ class LitguiAiSheet extends LitElement {
     return html`
       ${msg}
       <textarea
-        maxlength=${PROMPT_MAX}
         placeholder="chill jazz for a dinner party"
         .value=${this._prompt}
-        @input=${(e) => { this._prompt = e.target.value; }}
+        @input=${(e) => {
+          // P14: ≤ 200 code points, the Worker's count (a native maxlength counts UTF-16 units)
+          const v = limitPromptInput(e.target.value);
+          if (v !== e.target.value) e.target.value = v;
+          this._prompt = v;
+        }}
       ></textarea>
       <label class="seed">
-        <input type="checkbox" ?disabled=${!hasTrack || s.busy} .checked=${!!s.seed} @change=${(e) => { if (e.target.checked) s.confirmSeed({ ...t }); else s.clearSeed(); }} />
+        <input type="checkbox" ?disabled=${!hasTrack || s.busy} .checked=${live(!!(s.seed || s.seedPending))} @change=${(e) => { if (e.target.checked) s.confirmSeed({ ...t }); else s.clearSeed(); }} />
         Use current track as a starting point
       </label>
       ${s.seed ? html`<p class="track">${s.seed.title}${s.seed.artist ? html` · ${s.seed.artist}` : ""}</p>` : ""}

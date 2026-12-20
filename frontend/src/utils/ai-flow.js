@@ -81,6 +81,7 @@ const ERROR_COPY = {
   ai_global_cap: "AI playlists are temporarily unavailable.",
   ai_rate: "Too many AI requests. Try again in a minute.",
   rate_limited: "Too many requests from this player. Try again in a minute.",
+  queue_failed: "Couldn't add the tracks to the queue. Try again.",
   auth: "AI stopped: this player is no longer linked to your account",
   ai_not_ready: COPY.unavailableHere,
   ai_uncertain: COPY.checking,
@@ -110,6 +111,22 @@ export function errorCopy(code, nowMs = Date.now()) {
 }
 
 const LIVE = new Set(["planning", "searching", "choosing"]);
+
+/** §3.2 marker: hex(sha256(salt ‖ uri))[0:12], WebCrypto (a secure context: the cloud shell). */
+export async function markerOf(salt, uri) {
+  const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(salt + uri));
+  return Array.from(new Uint8Array(d), (b) => b.toString(16).padStart(2, "0")).join("").slice(0, 12);
+}
+
+/**
+ * The textarea's value kept to PROMPT_MAX Unicode code points as the user types (P14): a native
+ * maxlength counts UTF-16 units, so it would stop 200 emoji at 100 and still let 200 code points of
+ * plain text through differently from the Worker's count.
+ */
+export function limitPromptInput(value) {
+  const cps = Array.from(String(value));
+  return cps.length > PROMPT_MAX ? cps.slice(0, PROMPT_MAX).join("") : String(value);
+}
 
 /**
  * The prompt as the Worker accepts it: control characters (newlines from the textarea included)
@@ -168,32 +185,45 @@ export class AiSession {
     this.busy = false;
     this.pending = null; // {op, expect} while checking an uncertain op
     this.seed = null;
+    this.seedPending = null; // the track a confirmation in flight is for
+    this.seedSeq = 0; // bumped by every confirm / uncheck / track change: stale confirmations are dropped
     this.timer = null;
     this.closed = false;
   }
 
   /**
-   * "Use current track": bind the marker of the item playing to the track the sheet shows
+   * "Use current track" (P3, P9): bind the marker of the item playing to the track the sheet shows
    * ({title, artist, position, uri} from the player state). The marker is accepted only when the
-   * plugin's current item is at the shown queue position; otherwise the user is asked again.
+   * plugin's current item is that exact item: same queue position, and the marker the plugin issued
+   * is hex(sha256(salt ‖ uri))[0:12] of the displayed URI (§3.2) — another item put in the same slot
+   * doesn't match. A confirmation the user unchecked, or whose track changed, while it was in flight
+   * is dropped.
    */
   async confirmSeed(track) {
+    const seq = ++this.seedSeq;
     this.seed = null;
-    if (!track || !track.title) return this._set({ message: errorCopy("seed_changed") });
+    this.seedPending = track && track.title && typeof track.uri === "string" && track.uri ? { ...track } : null;
+    if (!this.seedPending) return this._set({ message: errorCopy("seed_changed") });
     const f = await this._fresh();
+    if (seq !== this.seedSeq) return; // unchecked, re-confirmed or the shown track changed meanwhile
     const cur = f.ok && f.data.radio && f.data.radio.current;
-    if (!cur || cur.position !== track.position) return this._set({ message: errorCopy("seed_changed") });
-    this._set({ seed: { marker: cur.marker, title: track.title, artist: track.artist || "", position: track.position, uri: track.uri }, message: "" });
+    const ok = !!cur && cur.position === track.position && typeof cur.salt === "string" &&
+      (await markerOf(cur.salt, track.uri)) === cur.marker;
+    if (seq !== this.seedSeq) return;
+    if (!ok) return this._set({ seedPending: null, message: errorCopy("seed_changed") });
+    this._set({ seedPending: null, seed: { marker: cur.marker, title: track.title, artist: track.artist || "", position: track.position, uri: track.uri }, message: "" });
   }
 
   clearSeed() {
-    this._set({ seed: null });
+    this.seedSeq++;
+    this._set({ seed: null, seedPending: null });
   }
 
-  /** The shown track changed under a confirmed seed: drop it and ask again (P3). */
+  /** The shown track changed under a confirmed or pending seed: drop it and ask again (P3, P9). */
   dropSeed() {
-    if (!this.seed) return;
-    this._set({ seed: null, message: errorCopy("seed_changed") });
+    if (!this.seed && !this.seedPending) return;
+    this.seedSeq++;
+    this._set({ seed: null, seedPending: null, message: errorCopy("seed_changed") });
   }
 
   _set(patch) {
@@ -241,7 +271,7 @@ export class AiSession {
     if (this.closed) return;
     this.timer = this.setTimer(() => {
       this.timer = null;
-      this.refresh();
+      return this.refresh(); // (returned so a test can await the real refresh)
     }, POLL_MS);
   }
 
@@ -289,6 +319,12 @@ export class AiSession {
       this.job = null;
       if (j.error === "seed_changed") this.seed = null;
       this._set({ view: "form", message: errorCopy(j.error) });
+      return;
+    }
+    if (mine && j.phase === "expired") {
+      // P18: the Ready card timed out: say so instead of going back to the form silently
+      this.job = null;
+      this._set({ view: "form", message: COPY.gone });
       return;
     }
     if (mine && j.phase === "placed") {
