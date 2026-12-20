@@ -14,7 +14,7 @@ import { LitElement, html, css } from "lit";
 import { unsafeHTML } from "lit/directives/unsafe-html.js";
 import { iconDark } from "../assets/branding/index.js";
 import { cloudState, cloudStateLabel, cloudDotClass, dashboardLink, pairAllowed, pairBlockedMessage, STALE_PAIR_MESSAGE } from "../utils/cloud-labels.js";
-import { PairDraft, pairServerName } from "../utils/pair-draft.js";
+import { PairDraft } from "../utils/pair-draft.js";
 
 class VolumioSettingsPanel extends LitElement {
   static get properties() {
@@ -502,10 +502,10 @@ class VolumioSettingsPanel extends LitElement {
                 class="btn"
                 ?disabled=${this.cloudPairPending || !pairAllowed(this.cloudStatus) || !(this._pairDraft.canSubmit() || this._pairDraft.needsConfirmation(this.cloudStatus))}
                 @click=${this._onPairClick}
-              >${this._pairDraft.needsConfirmation(this.cloudStatus) ? `Pair with ${pairServerName(this.cloudStatus.origin)}` : "Pair"}</button>
+              >${this._pairDraft.needsConfirmation(this.cloudStatus) ? this._pairConfirmLabel() : "Pair"}</button>
             </div>
             ${this._pairDraft.needsConfirmation(this.cloudStatus) ? html`
-              <div class="setting-desc">This code will be sent to ${pairServerName(this.cloudStatus.origin)}. Pair only if it came from that server's dashboard.</div>
+              <div class="setting-desc">This code will be sent to ${this._pairServerHost() || "the LitGUI server this device is set up for"}. Pair only if it came from that server's dashboard.</div>
             ` : pairBlockedMessage(this.cloudStatus) ? html`
               <div class="setting-desc pair-blocked">${pairBlockedMessage(this.cloudStatus)}</div>
             ` : ""}
@@ -617,6 +617,20 @@ class VolumioSettingsPanel extends LitElement {
     return html`
       <div class="setting-desc"><a class="cloud-link dashboard-link" href=${link.href} target="_blank" rel="noopener noreferrer">Open your LitGUI dashboard on ${link.host}</a></div>
     `;
+  }
+
+  // T59 P4: the server the pairing confirmation names is the host of the plugin's `apiBase` (root's
+  // api-base file), like the dashboard link, never the service-written `origin`; null without a
+  // valid apiBase (older plugin), and the text then names no host. The draft's own origin logic is
+  // unchanged: /api/pair still refuses unless the service's origin equals root's api-base.
+  _pairServerHost() {
+    const link = dashboardLink(this.cloudStatus && this.cloudStatus.apiBase);
+    return link ? link.host : null;
+  }
+
+  _pairConfirmLabel() {
+    const host = this._pairServerHost();
+    return host ? `Pair with ${host}` : "Confirm and pair";
   }
 
   // T70 round 3 (A): a draft belongs to the server whose origin was shown when it was typed. A new

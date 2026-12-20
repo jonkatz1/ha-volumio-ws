@@ -12,15 +12,6 @@
  *     takes the latest origin. Its text is kept; once a status names a server, the user must confirm
  *     the code for that named server (confirm()) before it can be submitted.
  */
-/** The server a confirmation button names: the origin's host (e.g. "litgui.com"). */
-export function pairServerName(origin) {
-  try {
-    return new URL(origin).host;
-  } catch {
-    return String(origin);
-  }
-}
-
 export class PairDraft {
   constructor() {
     this.code = "";
