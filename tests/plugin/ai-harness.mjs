@@ -227,8 +227,9 @@ function makeEnv(opts = {}) {
     return r.ok;
   };
   env.buildFields = (g, extra = {}) => ({ prompt: "chill jazz for a dinner party", count: 10, expect: { epoch: g.epoch, jobSeq: g.jobSeq, consentGen: g.consentGen, historyGen: g.historyGen }, ...extra });
-  // the seed marker a sheet that displayed `item` computes from status `s` (default: the item playing)
-  env.seedMarker = (s, item = env.v.queue[s.radio.current.position]) => seedMarker(s.radio.current.salt, s.radio.current.position, item);
+  // the seed marker a sheet computes from status `s` over the fields `seed` (default: status's own
+  // seed projection, P24)
+  env.seedMarker = (s, seed = s.radio.current.seed) => seedMarker(s.radio.current.salt, s.radio.current.position, seed);
   env.build = async (extra) => {
     const g = (await env.status()).gens;
     return env.send("build", env.buildFields(g, extra));
@@ -266,10 +267,10 @@ function withEnv(fn, opts) {
 
 const stateFile = (env) => fs.readFileSync(env.statePath, "utf8");
 
-/** P22 seed marker, written from the brief's definition (not the plugin's code). */
-export function seedMarker(salt, position, item) {
-  const parts = ["litgui-ai-seed-v1", salt, position, item.uri, item.service, item.title, item.artist, item.album];
-  return crypto.createHash("sha256").update(parts.map((p) => (p == null ? "" : String(p))).join("\u0000")).digest("hex").slice(0, 12);
+/** P25 seed marker (v2, JSON array preimage), written from the agreed definition (not the plugin's code). */
+export function seedMarker(salt, position, f) {
+  const preimage = JSON.stringify(["litgui-ai-seed-v2", salt, position, f.uri ?? "", f.service ?? "", f.title ?? "", f.artist ?? "", f.album ?? ""]);
+  return crypto.createHash("sha256").update(preimage, "utf8").digest("hex").slice(0, 12);
 }
 
 // The device-host Worker's /__litgui/ai status per plugin refusal (agreed wire, T73P1Site):

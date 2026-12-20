@@ -962,15 +962,42 @@ function marker(salt, uri) {
   return sha256hex(salt + uri).slice(0, 12);
 }
 
+// P24: sources with no stable per-track projection (live metadata changes under one queue row):
+// Webradio, and any network stream URI whatever service queued it.
+var NO_SEED_SERVICES = { webradio: true };
+var STREAM_URI = /^(?:https?|mms|mmsh|mmst|rtsp|rtmp|icy):\/\//i;
+// each field ≤ 256 UTF-16 units: the whole status stays well under the Worker's 16 KiB answer cap
+var SEED_FIELD_MAX = 256;
+
+function seedField(v) {
+  var t = typeof v === 'string' ? v : (v === undefined || v === null ? '' : String(v));
+  if (t.length <= SEED_FIELD_MAX) return t;
+  t = t.slice(0, SEED_FIELD_MAX);
+  var last = t.charCodeAt(t.length - 1);
+  return last >= 0xd800 && last <= 0xdbff ? t.slice(0, -1) : t; // never end on half a surrogate pair
+}
+
 /**
- * P22: the seed marker a build carries. The sheet computes it from the status salt and the item it
- * DISPLAYED: hex(sha256("litgui-ai-seed-v1" 0 salt 0 position 0 uri 0 service 0 title 0 artist 0
- * album))[0:12]. The plugin recomputes it from the item playing at Build, so a different source, URI,
- * position or title/artist/album (what the model would receive) gives seed_changed.
+ * P24: the one authoritative seed projection of a queue item: what status shows the sheet and what
+ * Build verifies. null when the item can't seed a build.
  */
-function seedMarker(salt, position, item) {
-  var parts = ['litgui-ai-seed-v1', salt, position, item.uri, item.service, item.title, item.artist, item.album];
-  return sha256hex(parts.map(function (p) { return p === undefined || p === null ? '' : String(p); }).join('\u0000')).slice(0, 12);
+function seedProjection(cur) {
+  if (NO_SEED_SERVICES[cur.service] || STREAM_URI.test(cur.uri)) return null;
+  if (cur.uri.length > SEED_FIELD_MAX) return null; // a URI is never clipped: the sheet compares it exactly
+  return {
+    uri: seedField(cur.uri), service: seedField(cur.service),
+    title: seedField(cur.title), artist: seedField(cur.artist), album: seedField(cur.album),
+  };
+}
+
+/**
+ * P22/P25: the seed marker a build carries, over the status salt and the projection the sheet
+ * displayed, in an unambiguous encoding:
+ * hex(sha256(UTF-8(JSON.stringify(["litgui-ai-seed-v2", salt, position, uri, service, title, artist, album]))))[0:12].
+ * The plugin recomputes it from the playing item's projection at Build; any difference is seed_changed.
+ */
+function seedMarker(salt, position, p) {
+  return sha256hex(JSON.stringify(['litgui-ai-seed-v2', salt, position, p.uri, p.service, p.title, p.artist, p.album])).slice(0, 12);
 }
 
 /** P21: replace the live Ready job's confirmation id if this request names it exactly. */
@@ -1027,6 +1054,10 @@ AiRadio.prototype._status = function () {
     if (cur && typeof cur.uri === 'string' && cur.uri && s.status !== undefined && !s.volatile) {
       var salt = this._issueSalt(s.position, cur);
       out.radio.current = { position: s.position, marker: marker(salt, cur.uri), salt: salt };
+      // P24: the seed fields Build will verify, from this same snapshot; the sheet displays and
+      // hashes exactly these. Absent: "Use current track" isn't offered for this item.
+      var p = seedProjection(cur);
+      if (p) out.radio.current.seed = p;
     }
   } catch (e) {}
   return out;
@@ -1094,10 +1125,12 @@ AiRadio.prototype._seedFor = function (m) {
   try { s = this._readState(); } catch (e) { return null; }
   var cur = s.queue[s.position];
   if (!cur || typeof cur.uri !== 'string' || !cur.uri || s.volatile) return null;
+  var p = seedProjection(cur);
+  if (!p) return null;
   var nowMs = this.mono();
   var hit = this.salts.some(function (x) {
     return nowMs - x.at < SALT_TTL_MS && x.position === s.position && x.uri === cur.uri && x.service === cur.service &&
-      constEq(seedMarker(x.salt, s.position, cur), m);
+      constEq(seedMarker(x.salt, s.position, p), m);
   });
   if (!hit) return null;
   return { title: clip(cur.title, 80), artist: clip(cur.artist, 60), album: clip(cur.album, 60) };

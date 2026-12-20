@@ -105,7 +105,10 @@ test("a valid MAC + status -> the minimal status (gens, consent, current marker)
   const cur = s.radio.current;
   assert.equal(cur.position, 0);
   assert.equal(cur.marker, crypto.createHash("sha256").update(cur.salt + env.v.queue[0].uri).digest("hex").slice(0, 12));
-  assert.ok(!JSON.stringify(s).includes(env.v.queue[0].uri), "no URI in status");
+  // P24: the URI appears only inside the seed projection
+  const { seed, ...rest } = cur;
+  assert.equal(seed.uri, env.v.queue[0].uri);
+  assert.ok(!JSON.stringify({ ...s, radio: { ...s.radio, current: rest } }).includes(env.v.queue[0].uri), "no URI outside the seed projection");
 }));
 
 // ── §22.1 freshness, keys, owner ─────────────────────────────────────────────
@@ -1392,4 +1395,54 @@ test("R4-P23: one monotonic Ready deadline — a backward wall-clock step doesn'
   const r = await env.send("place", { jobId: job.id, jobToken: job.token, choice: "append", stateToken: ready.stateToken });
   assert.equal(r.err, "job_not_found");
   assert.equal(env.v.added.length, 0);
+}));
+
+// ── fix round 5 (T73-P1-R5: P24, P25) ────────────────────────────────────────
+
+test("R5-P24: status carries the seed projection Build verifies (same snapshot); fields clipped to 256 units and still verifiable", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const long = "T".repeat(300);
+  env.v.queue = [{ uri: "music-library/a.flac", service: "mpd", title: long, artist: "Art", album: "Alb" }];
+  const s = await env.status();
+  assert.deepEqual(s.radio.current.seed, { uri: "music-library/a.flac", service: "mpd", title: "T".repeat(256), artist: "Art", album: "Alb" });
+  const r = await env.send("build", env.buildFields(s.gens, { seed: { marker: env.seedMarker(s) } }));
+  assert.notEqual(r.ok.job.error, "seed_changed", JSON.stringify(r.ok.job));
+  await env.ai.job.done;
+  assert.equal(env.steps[0].body.seed.title, "T".repeat(80), "the model still gets its own clip");
+}));
+
+test("R5-P24: Webradio, network streams and over-long URIs offer no seed, and Build refuses a marker for them", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const items = [
+    { uri: "http://stream.example/radio.mp3", service: "webradio", title: "Live Song", artist: "Station FM", album: "" },
+    { uri: "https://stream.example/jazz.aac", service: "mpd", title: "Jazz Stream", artist: "", album: "" },
+    { uri: "music-library/" + "x".repeat(300) + ".flac", service: "mpd", title: "Long", artist: "A", album: "B" },
+  ];
+  assert.ok((await env.status()).radio.current.seed, "control: a library track offers a seed");
+  for (const it of items) {
+    env.v.queue = [it];
+    const s = await env.status();
+    assert.ok(s.radio.current, "a current item is still reported");
+    assert.equal(s.radio.current.seed, undefined, it.uri);
+    const r = await env.send("build", env.buildFields(s.gens, { seed: { marker: env.seedMarker(s, it) } }));
+    assert.equal(r.ok.job.error, "seed_changed", it.uri);
+  }
+  assert.equal(env.steps.length, 0);
+}));
+
+test("R5-P25: the seed encoding is unambiguous — fields that collide under a NUL join don't verify each other", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const a = { uri: "music-library/n.flac", service: "mpd", title: "a\u0000b", artist: "c", album: "" };
+  const b = { ...a, title: "a", artist: "b\u0000c" };
+  env.v.queue = [a];
+  let s = await env.status();
+  assert.notEqual(env.seedMarker(s, a), env.seedMarker(s, b));
+  let r = await env.send("build", env.buildFields(s.gens, { seed: { marker: env.seedMarker(s, b) } }));
+  assert.equal(r.ok.job.error, "seed_changed", "tuple b doesn't verify the playing tuple a");
+  s = await env.status();
+  r = await env.send("build", env.buildFields(s.gens, { seed: { marker: env.seedMarker(s, a) } }));
+  assert.notEqual(r.ok.job.error, "seed_changed", "control: tuple a verifies");
 }));
