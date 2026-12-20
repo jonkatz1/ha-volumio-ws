@@ -35,6 +35,7 @@ import "./components/playlist-detail.js";
 import "./components/favorites-view.js";
 import "./components/history-view.js";
 import "./components/settings-panel.js";
+import "./components/ai-sheet.js";
 
 // Map Volumio service names to display labels
 const SERVICE_DISPLAY = {
@@ -107,6 +108,7 @@ class VolumioPanel extends LitElement {
       _tapFailures: { type: Number, state: true },
       // Queue panel state
       _queueConfirmClear: { type: Boolean, state: true },
+      _aiOpen: { type: Boolean, state: true },
       _queueSaveOpen: { type: Boolean, state: true },
       _queueSaveName: { type: String, state: true },
       _dragIndex: { type: Number, state: true },
@@ -259,6 +261,18 @@ class VolumioPanel extends LitElement {
           font-size: 12px;
           color: var(--secondary-text-color);
           flex: 1;
+        }
+
+        .queue-clear-btn.queue-ai-btn {
+          width: auto;
+          border-radius: 16px;
+          padding: 0 10px 0 8px;
+          gap: 4px;
+        }
+
+        .queue-ai-btn span {
+          font-size: 12px;
+          font-weight: 600;
         }
 
         .queue-clear-btn {
@@ -719,6 +733,7 @@ class VolumioPanel extends LitElement {
     this._tapFailures = 0;
     // Queue panel state
     this._queueConfirmClear = false;
+    this._aiOpen = false;
     this._queueSaveOpen = false;
     this._queueSaveName = "";
     this._dragIndex = -1;
@@ -1117,6 +1132,8 @@ class VolumioPanel extends LitElement {
         @volumio-context-close=${() => { this._ctxOpen = false; }}
       ></volumio-context-menu>
 
+      ${this._renderAiSheet()}
+
       <volumio-toast-notification
         ?open=${this._toastOpen}
         message="${this._toastMessage}"
@@ -1284,6 +1301,8 @@ class VolumioPanel extends LitElement {
           @volumio-context-close=${() => { this._ctxOpen = false; }}
         ></volumio-context-menu>
 
+        ${this._renderAiSheet()}
+
         <volumio-toast-notification
           ?open=${this._toastOpen}
           message="${this._toastMessage}"
@@ -1318,6 +1337,30 @@ class VolumioPanel extends LitElement {
     return html`<div class="right-zone pinned">${this._renderQueuePanel()}</div>`;
   }
 
+  /**
+   * T73 P1: the AI sheet. Cloud: the full sheet over /__litgui/ai. LAN / HA: the static card
+   * (AI is cloud-only in P1/P2), linking to the dashboard from root's api-base when known.
+   */
+  _renderAiSheet() {
+    const s = this._adapter.getState();
+    return html`
+      <litgui-ai-sheet
+        ?open=${this._aiOpen}
+        mode=${this._mode}
+        .adapter=${this._adapter}
+        .track=${{ title: s.title, artist: s.artist }}
+        api-base=${(this._cloudStatus && this._cloudStatus.apiBase) || ""}
+        @litgui-ai-close=${() => { this._aiOpen = false; }}
+      ></litgui-ai-sheet>
+    `;
+  }
+
+  _onAiOpen() {
+    this._showQueue = false;
+    this._aiOpen = true;
+    if (this._mode === "volumio" && !this._cloudStatus) this._fetchCloudStatus();
+  }
+
   _renderQueuePanel() {
     const s = this._adapter.getState();
     const currentPosition = s.queuePosition;
@@ -1329,6 +1372,9 @@ class VolumioPanel extends LitElement {
           <span class="queue-title">Queue</span>
           <span class="queue-count">${this._queue.length} track${this._queue.length !== 1 ? "s" : ""}</span>
           <div class="queue-actions">
+            <button class="queue-clear-btn queue-ai-btn" @click=${this._onAiOpen} title="AI playlists">
+              <litgui-icon icon="mdi:creation"></litgui-icon><span>AI</span>
+            </button>
             <button class="queue-clear-btn" @click=${this._onQueueSaveStart} title="Save as playlist">
               <litgui-icon icon="mdi:content-save-outline"></litgui-icon>
             </button>

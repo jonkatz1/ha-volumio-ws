@@ -1,0 +1,231 @@
+/**
+ * litgui-ai-sheet — T73 P1 AI playlists sheet (T73-DESIGN.md §12).
+ *
+ * Cloud shell: the full sheet over the device-host Worker's POST /__litgui/ai (CloudAdapter
+ * #aiRequest), driven by AiSession (utils/ai-flow.js): first use shows the disclosure (Continue /
+ * Not now; nothing runs before it is accepted); prompt (≤ 200), "Use current track as a starting
+ * point" (off by default), length 10 / 25 / 50, Build; progress; the Ready card with Add to queue
+ * (Play now only when B-2 + B-16 pass) and Discard; footer menu: Clear AI history, Stop using AI
+ * on this player, …and clear AI history.
+ * LAN and HA (P1/P2): the static card only ("available in the LitGUI cloud player"), linking to
+ * {apiBase}/dashboard when the API base is known. No AI call is made.
+ *
+ * Text is rendered through Lit bindings (escaped). Fires "litgui-ai-close".
+ */
+
+import { LitElement, html, css } from "lit";
+import "./litgui-icon.js";
+import {
+  AiSession,
+  COPY,
+  DEFAULT_LENGTH,
+  DISCLOSURE,
+  DISCLOSURE_MODEL,
+  LENGTHS,
+  PLAY_NOW_ENABLED,
+  PROMPT_MAX,
+} from "../utils/ai-flow.js";
+
+class LitguiAiSheet extends LitElement {
+  static get properties() {
+    return {
+      open: { type: Boolean, reflect: true },
+      mode: { type: String },
+      adapter: { attribute: false },
+      track: { attribute: false },
+      apiBase: { type: String, attribute: "api-base" },
+      _prompt: { state: true },
+      _count: { state: true },
+      _useSeed: { state: true },
+      _menu: { state: true },
+      _tick: { state: true },
+    };
+  }
+
+  constructor() {
+    super();
+    this.open = false;
+    this.mode = "volumio";
+    this.adapter = null;
+    this.track = null;
+    this.apiBase = "";
+    this._prompt = "";
+    this._count = DEFAULT_LENGTH;
+    this._useSeed = false;
+    this._menu = false;
+    this._tick = 0;
+    this._session = null;
+  }
+
+  updated(changed) {
+    if (changed.has("open") || changed.has("mode")) {
+      if (this.open && this.mode === "cloud" && this.adapter && typeof this.adapter.aiRequest === "function") {
+        if (!this._session) {
+          this._session = new AiSession({
+            request: (body) => this.adapter.aiRequest(body),
+            onChange: () => { this._tick++; },
+          });
+        }
+        this._session.open();
+      } else if (!this.open && this._session) {
+        this._session.close();
+      }
+    }
+  }
+
+  disconnectedCallback() {
+    super.disconnectedCallback();
+    if (this._session) this._session.close();
+  }
+
+  _close() {
+    this._menu = false;
+    this.dispatchEvent(new CustomEvent("litgui-ai-close", { bubbles: true, composed: true }));
+  }
+
+  render() {
+    if (!this.open) return html``;
+    return html`
+      <div class="scrim" @click=${this._close}></div>
+      <section class="sheet" role="dialog" aria-label="AI playlists">
+        <header>
+          <span class="title"><litgui-icon icon="mdi:creation"></litgui-icon> AI playlists</span>
+          ${this.mode === "cloud" && this._session && !["loading", "unavailable", "disclosure"].includes(this._session.view) ? html`
+            <button class="icon" title="More" @click=${() => { this._menu = !this._menu; }}>
+              <litgui-icon icon="mdi:dots-vertical"></litgui-icon>
+            </button>` : ""}
+          <button class="icon" title="Close" @click=${this._close}><litgui-icon icon="mdi:close"></litgui-icon></button>
+        </header>
+        ${this._menu ? this._renderMenu() : ""}
+        <div class="body">${this.mode === "cloud" ? this._renderCloud() : this._renderLocalCard()}</div>
+      </section>
+    `;
+  }
+
+  _renderLocalCard() {
+    const base = /^https:\/\/[A-Za-z0-9.-]+(:[0-9]{1,5})?$/.test(this.apiBase || "") ? this.apiBase : "";
+    return html`
+      <p class="card">${COPY.lanCard}</p>
+      ${base ? html`<a class="link" href="${base}/dashboard" target="_blank" rel="noopener noreferrer">Open your LitGUI dashboard</a>` : ""}
+    `;
+  }
+
+  _renderMenu() {
+    const s = this._session;
+    const act = (fn) => () => { this._menu = false; fn(); };
+    return html`
+      <div class="menu">
+        <button @click=${act(() => s.clearHistory())}>Clear AI history</button>
+        <button @click=${act(() => s.withdraw(false))}>Stop using AI on this player</button>
+        <button @click=${act(() => s.withdraw(true))}>…and clear AI history</button>
+      </div>
+    `;
+  }
+
+  _renderCloud() {
+    const s = this._session;
+    if (!s) return html``;
+    const msg = s.message ? html`<p class="msg">${s.message}</p>` : "";
+    switch (s.view) {
+      case "loading":
+        return html`<p class="msg">Loading…</p>`;
+      case "unavailable":
+        return msg;
+      case "checking":
+        return html`<p class="msg">${s.message}</p><div class="spinner"></div>`;
+      case "disclosure":
+        return html`
+          ${msg}
+          <div class="disclosure">
+            ${DISCLOSURE.map((p) => {
+              const parts = p.text.split("{model}");
+              return html`<p>${p.title ? html`<strong>${p.title}</strong> ` : ""}${parts[0]}${parts.length > 1 ? html`<a href="${DISCLOSURE_MODEL.url}" target="_blank" rel="noopener noreferrer">${DISCLOSURE_MODEL.name}</a>${parts[1]}` : ""}</p>`;
+            })}
+          </div>
+          <div class="actions">
+            <button class="primary" ?disabled=${s.busy} @click=${() => s.accept()}>Continue</button>
+            <button ?disabled=${s.busy} @click=${this._close}>Not now</button>
+          </div>`;
+      case "progress":
+        return html`
+          <p class="msg">${s.message}</p><div class="spinner"></div>
+          <div class="actions"><button @click=${() => s.cancel()}>Cancel</button></div>`;
+      case "ready": {
+        const r = s.status.job.ready;
+        return html`
+          ${msg}
+          <div class="ready">
+            <p class="count">${r.count} tracks ready</p>
+            <div class="actions">
+              <button class="primary" ?disabled=${s.busy} @click=${() => s.place("append")}>Add to queue</button>
+              ${PLAY_NOW_ENABLED ? html`<button ?disabled=${s.busy} @click=${() => s.place("playnow")}>Play now</button>` : ""}
+              <button ?disabled=${s.busy} @click=${() => s.place("discard")}>Discard</button>
+            </div>
+          </div>`;
+      }
+      default:
+        return this._renderForm(s, msg);
+    }
+  }
+
+  _renderForm(s, msg) {
+    const t = this.track;
+    const hasTrack = !!(t && t.title);
+    return html`
+      ${msg}
+      <textarea
+        maxlength=${PROMPT_MAX}
+        placeholder="chill jazz for a dinner party"
+        .value=${this._prompt}
+        @input=${(e) => { this._prompt = e.target.value; }}
+      ></textarea>
+      <label class="seed">
+        <input type="checkbox" ?disabled=${!hasTrack} .checked=${this._useSeed && hasTrack} @change=${(e) => { this._useSeed = e.target.checked; }} />
+        Use current track as a starting point
+      </label>
+      ${this._useSeed && hasTrack ? html`<p class="track">${t.title}${t.artist ? html` · ${t.artist}` : ""}</p>` : ""}
+      <div class="lengths" role="radiogroup" aria-label="Length">
+        ${LENGTHS.map((n) => html`<button role="radio" aria-checked=${n === this._count} class=${n === this._count ? "on" : ""} @click=${() => { this._count = n; }}>${n}</button>`)}
+      </div>
+      <div class="actions">
+        <button class="primary" ?disabled=${s.busy || !this._prompt.trim()} @click=${() => s.build({ prompt: this._prompt, count: this._count, useSeed: this._useSeed && hasTrack })}>Build</button>
+      </div>
+    `;
+  }
+
+  static get styles() {
+    return css`
+      :host { position: fixed; inset: 0; z-index: 60; pointer-events: none; }
+      :host([open]) { pointer-events: auto; }
+      .scrim { position: absolute; inset: 0; background: rgba(0, 0, 0, 0.5); }
+      .sheet {
+        position: absolute; right: 0; bottom: 0; left: 0; margin: 0 auto; max-width: 520px; max-height: 85vh;
+        overflow: auto; background: var(--card-background-color, #1c1c1e); color: var(--primary-text-color, #fff);
+        border-radius: 16px 16px 0 0; box-shadow: 0 -4px 24px rgba(0, 0, 0, 0.4);
+      }
+      header { display: flex; align-items: center; gap: 8px; padding: 12px 16px; border-bottom: 1px solid var(--divider-color, rgba(255, 255, 255, 0.08)); }
+      .title { flex: 1; font-weight: 600; display: flex; align-items: center; gap: 6px; }
+      .body { padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+      button { font: inherit; color: inherit; background: var(--secondary-background-color, rgba(255, 255, 255, 0.08)); border: 0; border-radius: 8px; padding: 8px 14px; cursor: pointer; }
+      button:disabled { opacity: 0.5; cursor: default; }
+      button.primary { background: var(--primary-color, #3d7eff); color: #fff; }
+      button.icon { background: none; padding: 4px; }
+      .menu { display: flex; flex-direction: column; padding: 8px 16px; gap: 4px; border-bottom: 1px solid var(--divider-color, rgba(255, 255, 255, 0.08)); }
+      .menu button { text-align: left; background: none; }
+      textarea { min-height: 72px; resize: vertical; font: inherit; color: inherit; background: var(--secondary-background-color, rgba(255, 255, 255, 0.06)); border: 1px solid var(--divider-color, rgba(255, 255, 255, 0.12)); border-radius: 8px; padding: 8px; }
+      .lengths { display: flex; gap: 8px; }
+      .lengths button.on { background: var(--primary-color, #3d7eff); color: #fff; }
+      .actions { display: flex; gap: 8px; flex-wrap: wrap; }
+      .msg { margin: 0; color: var(--secondary-text-color, #bbb); }
+      .track { margin: 0; font-size: 13px; color: var(--secondary-text-color, #bbb); }
+      .count { font-size: 18px; font-weight: 600; margin: 0 0 8px; }
+      .disclosure p { margin: 0 0 8px; font-size: 13px; line-height: 1.45; }
+      .disclosure a, .link { color: var(--primary-color, #3d7eff); }
+      .card { margin: 0; }
+      .spinner { width: 24px; height: 24px; border: 3px solid rgba(255, 255, 255, 0.2); border-top-color: var(--primary-color, #3d7eff); border-radius: 50%; animation: spin 0.9s linear infinite; }
+      @keyframes spin { to { transform: rotate(360deg); } }
+    `;
+  }
+}
+
+if (!customElements.get("litgui-ai-sheet")) customElements.define("litgui-ai-sheet", LitguiAiSheet);
