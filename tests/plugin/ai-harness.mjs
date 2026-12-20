@@ -102,6 +102,8 @@ function makeEnv(opts = {}) {
     statePath: path.join(dir, "data", "ai-history.json"),
     journalPath: path.join(dir, "data", "ai-nonces.log"),
     t: T0,
+    mono: 1e9, // monotonic ms (advance() moves it with t; a wall-clock step moves t only)
+    apiBase: "https://preview.litgui.test", // root's api-base as the plugin reads it
     workerSkew: 0, // Worker clock - device clock (s)
     timers: [],
     faults: {},
@@ -151,8 +153,8 @@ function makeEnv(opts = {}) {
     },
   };
   if (opts.transitionPending) env.volumio.transitionPending = opts.transitionPending;
-  env.postStep = (body, bearer) => {
-    env.steps.push({ body: JSON.parse(JSON.stringify(body)), bearer });
+  env.postStep = (body, bearer, origin) => {
+    env.steps.push({ body: JSON.parse(JSON.stringify(body)), bearer, origin });
     const s = env.stepScript[body.stage];
     if (s) return Promise.resolve(typeof s === "function" ? s(body) : s);
     if (body.stage === "plan") return Promise.resolve({ status: 200, body: PLAN });
@@ -162,7 +164,7 @@ function makeEnv(opts = {}) {
   env.writeToken = (o = {}) => {
     const iat = o.iat ?? Math.floor(env.t / 1000) + env.workerSkew;
     const exp = o.exp ?? iat + 1800;
-    const jwt = `${b64u('{"alg":"HS256","typ":"JWT"}')}.${b64u(JSON.stringify({ sub: o.deviceId ?? env.deviceId, iat, exp }))}.${b64u("sig")}`;
+    const jwt = `${b64u('{"alg":"HS256","typ":"JWT"}')}.${b64u(JSON.stringify({ iss: o.iss ?? env.apiBase, aud: "litgui-device-ai", sub: o.deviceId ?? env.deviceId, iat, exp }))}.${b64u("sig")}`;
     fs.writeFileSync(env.tokenFile, `${exp} ${jwt} ${o.key ?? env.key} ${o.keyNext ?? env.keyNext} ${o.owner ?? env.owner} ${o.pairEpoch ?? env.pairEpoch} ${iat}\n`);
     const m = (o.mtime ?? env.t) / 1000;
     fs.utimesSync(env.tokenFile, m, m);
@@ -180,6 +182,8 @@ function makeEnv(opts = {}) {
       volumioGid: GID,
       volumio: env.volumio,
       postStep: env.postStep,
+      apiBase: () => env.apiBase,
+      mono: () => env.mono,
       ...extra,
     });
   env.start = (extra) => {
@@ -191,6 +195,7 @@ function makeEnv(opts = {}) {
   };
   env.advance = async (ms) => {
     env.t += ms;
+    env.mono += ms;
     for (;;) {
       env.timers.sort((a, b) => a.at - b.at);
       if (!env.timers.length || env.timers[0].at > env.t) break;

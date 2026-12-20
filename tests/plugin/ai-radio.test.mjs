@@ -133,8 +133,8 @@ test("route keys: tomorrow's key accepted; the previous file's keys for 10 min o
   env.writeToken();
   assert.ok((await env.send("status", {}, { key: oldKey })).ok, "previous file's key inside 10 min");
   env.t += 601 * 1000;
-  env.writeToken();
-  assert.equal((await env.send("status", {}, { key: oldKey })).err, "unauthorized", "previous key after 10 min");
+  env.mono += 601 * 1000;
+  assert.equal((await env.send("status", {}, { key: oldKey })).err, "unauthorized", "previous key after 10 min (same file)");
   // a re-pair: the old pairing's keys never carry over
   const k2 = env.key;
   env.deviceId = uuid();
@@ -880,7 +880,9 @@ test("§22.2: withdrawal during gather -> no further search, no model call, no q
   await env.build();
   await flush();
   assert.ok(withdrew);
-  assert.ok(env.v.searches.length <= 3, `searches after withdrawal: ${env.v.searches.length}`); // the first concurrent batch was already out
+  // P4: the consent gate runs right before each dispatch, so searches 2-3 (queued with search 1)
+  // never go out
+  assert.equal(env.v.searches.length, 1, `searches after withdrawal: ${env.v.searches.length}`);
   assert.equal(env.steps.filter((x) => x.body.stage === "pick").length, 0, "no model call");
   assert.equal(env.v.added.length, 0);
   const s = await env.status();
@@ -927,7 +929,7 @@ test("consent and identity are checked before each search and step: a token file
   env.v.onSearch = () => { fs.rmSync(env.tokenFile, { force: true }); };
   await env.build();
   await flush();
-  assert.ok(env.v.searches.length <= 3);
+  assert.equal(env.v.searches.length, 1, "P4: no search after the token file went");
   assert.equal(env.steps.filter((x) => x.body.stage === "pick").length, 0);
   env.writeToken();
   const s = await env.status();
@@ -983,4 +985,184 @@ test("state file: 0640, atomic (no temp left), holds identity + gens + consent o
   assert.deepEqual(st.consent, { version: 1, owner: env.owner, deviceId: env.deviceId });
   assert.ok(!fs.readdirSync(env.dataDir).some((f) => f.includes(".tmp-")));
   if (process.platform !== "win32") assert.equal(fs.statSync(env.statePath).mode & 0o777, 0o640);
+}));
+
+// ── fix round 2 (T73-P1-R2: P1-P6, P8) ────────────────────────────────────────
+
+test("R2-P1: an obsolete Ready confirmation never works again — the queue snapshot restored, the journal lost, the old signed place replayed -> refused; the card and its expiry are untouched", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const { job, ready } = await env.ready();
+  const snapshot = env.v.queue.map((q) => ({ ...q }));
+  env.v.queue.push({ uri: "tidal://song/42", service: "tidal", title: "Other", artist: "Else" });
+  const first = env.req("place", { jobId: job.id, jobToken: job.token, choice: "append", stateToken: ready.stateToken });
+  assert.equal((await env.call(first)).err, "state_changed", "the queue changed: the card refreshes");
+  const card2 = (await env.status()).job.ready;
+  assert.notEqual(card2.stateToken, ready.stateToken, "a new confirmation id");
+  env.v.queue = snapshot; // the snapshot the first card was issued for
+  fs.rmSync(env.journalPath);
+  env.ai._loadJournal(); // the journal entry of the captured request is gone
+  assert.equal((await env.call(first)).err, "state_changed", "the replayed old confirmation is refused");
+  const again = await env.send("place", { jobId: job.id, jobToken: job.token, choice: "discard", stateToken: ready.stateToken });
+  assert.equal(again.err, "state_changed", "an obsolete id is refused for every choice");
+  const s = await env.status();
+  assert.equal(s.job.phase, "ready");
+  assert.equal(s.job.ready.stateToken, card2.stateToken, "the card was not refreshed by the obsolete id");
+  assert.equal(env.v.added.length, 0, "nothing appended");
+  // the expiry still counts from the first Ready (not extended by the refresh or the refusals)
+  await env.advance(10 * 60 * 1000);
+  assert.equal((await env.status()).job.phase, "expired");
+  assert.equal((await env.send("place", { jobId: job.id, jobToken: job.token, choice: "append", stateToken: card2.stateToken })).err, "job_not_found");
+}));
+
+test("R2-P1: the current confirmation id places once; the Ready stateToken is random, not the state hash", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const a = await env.ready();
+  const v = env.v;
+  const hash = crypto.createHash("sha256").update(JSON.stringify([v.queue.map((q) => q.uri), v.position, v.status, v.queue[v.position].service])).digest("hex").slice(0, 16);
+  assert.notEqual(a.ready.stateToken, hash, "the confirmation id is not the §3.2 state hash (a restored snapshot can't recreate it)");
+  assert.match(a.ready.stateToken, /^[0-9a-f]{16}$/);
+  assert.ok((await env.send("place", { jobId: a.job.id, jobToken: a.job.token, choice: "append", stateToken: a.ready.stateToken })).ok);
+  assert.equal(env.v.added.length, 1);
+}));
+
+test("R2-P2: install window — a new api-base with the old token file -> ai_not_ready, nothing sent; the step goes to the token's checked issuer", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  env.apiBase = "https://litgui.com"; // install.sh rewrote api-base; the wrapper hasn't refreshed the token yet
+  assert.equal((await env.send("status")).err, "ai_not_ready");
+  const g = env.ai.state.gens;
+  assert.equal((await env.send("build", env.buildFields(g))).err, "ai_not_ready");
+  await flush();
+  assert.equal(env.steps.length, 0, "nothing sent");
+  env.writeToken({ iss: "https://litgui.com" }); // the next token file from the new origin
+  await env.consent().catch(() => {}); // (consent is per pairing; the same pairing keeps it)
+  await env.ready();
+  assert.ok(env.steps.length >= 2);
+  for (const s of env.steps) assert.equal(s.origin, "https://litgui.com", "sent to the checked issuer");
+}));
+
+test("R2-P2: the api-base changes while a build waits for the model -> the job ends, no further call", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  let release;
+  env.stepScript.plan = () => new Promise((r) => { release = r; });
+  await env.build();
+  await flush();
+  env.apiBase = "https://other.example";
+  release({ status: 200, body: PLAN });
+  await flush();
+  assert.equal(env.v.searches.length, 0);
+  assert.equal(env.steps.filter((s) => s.body.stage === "pick").length, 0);
+  assert.equal(env.ai.job.phase, "failed");
+}));
+
+test("R2-P3: the seed marker is bound to the item it was issued for — same URI at another position, another source, or a volatile source -> seed_changed", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  let s = await env.status();
+  const m = s.radio.current.marker;
+  const cur = { ...env.v.queue[0] };
+  // the same track now plays at another queue position
+  env.v.queue = [{ uri: "music-library/x.flac", service: "mpd", title: "X", artist: "Y" }, cur];
+  env.v.position = 1;
+  let r = await env.send("build", env.buildFields(s.gens, { seed: { marker: m } }));
+  assert.equal(r.ok.job.error, "seed_changed", "other position");
+  // same URI and position but another source
+  env.v.queue = [{ ...cur, service: "upnp" }];
+  env.v.position = 0;
+  s = await env.status();
+  env.v.queue = [cur];
+  r = await env.send("build", env.buildFields(s.gens, { seed: { marker: s.radio.current.marker } }));
+  assert.equal(r.ok.job.error, "seed_changed", "other source");
+  // a volatile source (AirPlay, Spotify Connect): no marker is issued, an old one doesn't resolve
+  s = await env.status();
+  const old = s.radio.current.marker;
+  env.volumio.readState = ((orig) => () => ({ ...orig(), volatile: true }))(env.volumio.readState);
+  s = await env.status();
+  assert.equal(s.radio.current, undefined, "no marker while another source plays");
+  r = await env.send("build", env.buildFields(s.gens, { seed: { marker: old } }));
+  assert.equal(r.ok.job.error, "seed_changed", "volatile");
+  assert.equal(env.steps.length, 0, "no model call with a changed seed");
+}));
+
+test("R2-P5: addQueueItems throws synchronously -> queue_failed, the job ends failed (never stuck 'placing')", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const { job, ready } = await env.ready();
+  env.volumio.addQueueItems = () => { throw new Error("boom"); };
+  const p = env.send("place", { jobId: job.id, jobToken: job.token, choice: "append", stateToken: ready.stateToken });
+  await flush();
+  await env.advance(5000);
+  assert.equal((await p).err, "queue_failed");
+  const s = await env.status();
+  assert.equal(s.job.phase, "failed");
+  assert.equal(s.job.error, "queue_failed");
+  assert.equal((await env.send("place", { jobId: job.id, jobToken: job.token, choice: "append", stateToken: ready.stateToken })).err, "job_not_found");
+}));
+
+test("R2-P5: only additions the authoritative queue shows within 5 s are reported; the rest is logged unresolved", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const { job, ready } = await env.ready();
+  env.volumio.addQueueItems = (items) => { env.v.added.push(items); env.v.queue.push(...items.slice(0, 7)); return Promise.resolve(); };
+  const p = env.send("place", { jobId: job.id, jobToken: job.token, choice: "append", stateToken: ready.stateToken });
+  await flush();
+  await env.advance(5000);
+  const r = await p;
+  assert.equal(r.ok.job.added, 7, "7 confirmed, not 10 claimed");
+  assert.ok(env.logs.some((l) => /ai-build unresolved .* n=3/.test(l)), env.logs.join("\n"));
+}));
+
+test("R2-P5: a rejected call whose items still reach the queue -> placed with what the queue shows", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const { job, ready } = await env.ready();
+  env.volumio.addQueueItems = (items) => { env.v.queue.push(...items); return Promise.reject(new Error("late")); };
+  const r = await env.send("place", { jobId: job.id, jobToken: job.token, choice: "append", stateToken: ready.stateToken });
+  assert.equal(r.ok.job.added, 10);
+}));
+
+test("R2-P6: dedup keys come from the full metadata — titles equal in the first 80 characters stay distinct, and a long queued title only excludes its own song", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const long = "A".repeat(85);
+  env.v.queue.push({ uri: "music-library/q.flac", service: "mpd", title: `${long} queued`, artist: "Long Artist" });
+  env.v.results["jazz one"] = { navigation: { lists: [{ items: [
+    { type: "song", service: "mpd", title: `${long} part one`, artist: "Long Artist", uri: "music-library/l/1.flac" },
+    { type: "song", service: "mpd", title: `${long} part two`, artist: "Long Artist", uri: "music-library/l/2.flac" },
+  ] }] } };
+  await env.ready();
+  const rows = env.steps[1].body.candidates.filter((c) => c.a === "Long Artist");
+  assert.equal(rows.length, 2, "both songs are candidates (not merged by their clipped titles, not excluded by the queued one)");
+  for (const c of rows) assert.equal(Array.from(c.t).length, 80, "the model still gets the clipped title");
+}));
+
+test("R2-P8: previous-key grace runs on a monotonic deadline — a wall-clock step back doesn't extend it", withEnv(async (env) => {
+  env.start();
+  const oldKey = env.key;
+  env.key = env.keyNext;
+  env.keyNext = hexN(32);
+  env.t += 1000;
+  env.writeToken();
+  assert.ok((await env.send("status", {}, { key: oldKey })).ok, "inside the grace");
+  env.mono += 601 * 1000; // 10 monotonic minutes pass ...
+  env.t -= 3600 * 1000; // ... while the wall clock steps back an hour (the harness Worker's clock follows,
+  //                       so freshness still passes and only the grace decides)
+  assert.equal((await env.send("status", {}, { key: oldKey })).err, "unauthorized");
+  assert.ok((await env.send("status")).ok, "today's key still works");
+}));
+
+test("R2-P8: the prompt limit counts Unicode code points (200), like the Worker", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const g = (await env.status()).gens;
+  const emoji150 = "🎷".repeat(150); // 300 UTF-16 units, 150 code points
+  assert.ok((await env.send("build", env.buildFields(g, { prompt: emoji150 }))).ok, "150 code points accepted");
+  await flush();
+  const g2 = (await env.status()).gens;
+  const j = (await env.status()).job;
+  if (j && j.token) await env.send("cancel", { jobId: j.id, jobToken: j.token });
+  assert.equal((await env.send("build", env.buildFields(g2, { prompt: "é".repeat(201) }))).err, "bad_request", "201 code points refused");
 }));

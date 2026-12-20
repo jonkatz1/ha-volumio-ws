@@ -62,6 +62,8 @@ var UNCERTAIN_RETRY_MS = 10000;
 var COMPACT_EVERY_S = 600;
 var JOURNAL_MAX = 16384;
 var READY_TTL_MS = 10 * 60 * 1000;
+var CONFIRM_MS = 5000;
+var CONFIRM_POLL_MS = 250;
 var SALT_TTL_MS = 120000;
 var SALT_MAX = 32;
 var MIN_PICKS = 5;
@@ -81,6 +83,7 @@ var UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9
 var JOB_ID_RE = /^[0-9a-f]{32}:(0|[1-9][0-9]{0,15})$/;
 var B64URL_SEG = /^[A-Za-z0-9_-]+$/;
 var INT_RE = /^(0|[1-9][0-9]{0,15})$/;
+var ORIGIN_RE = /^https:\/\/[A-Za-z0-9.-]+(:[0-9]{1,5})?$/;
 
 // §5.2 step 2 / step 3: the URI allowlist per service, and album expansion.
 var SONG_URI = {
@@ -287,13 +290,16 @@ function parseToken(text) {
   if (f[1].length > 2048 || segs.length !== 3 || !segs.every(function (s) { return B64URL_SEG.test(s); })) return null;
   if (!HEX64.test(f[2]) || !HEX64.test(f[3]) || !UUID_RE.test(f[4])) return null;
   var sub = null;
+  var iss = null;
   try {
     var claims = JSON.parse(Buffer.from(segs[1], 'base64url').toString('utf8'));
     sub = claims && typeof claims.sub === 'string' && UUID_RE.test(claims.sub) ? claims.sub : null;
+    // the issuer (DEVICE_AUTH_ORIGIN, §4.1) is where AI requests go (P2): an https origin only
+    iss = claims && typeof claims.iss === 'string' && ORIGIN_RE.test(claims.iss) ? claims.iss : null;
   } catch (e) {
     sub = null;
   }
-  if (!sub) return null;
+  if (!sub || !iss) return null;
   return {
     raw: text,
     exp: Number(f[0]),
@@ -303,7 +309,8 @@ function parseToken(text) {
     owner: f[4],
     pairEpoch: Number(f[5]),
     iat: Number(f[6]),
-    sub: sub
+    sub: sub,
+    iss: iss
   };
 }
 
@@ -362,7 +369,8 @@ function parseOp(data) {
       return k([]) ? { op: op } : null;
     case 'build': {
       if (!k(['prompt', 'count', 'expect'], ['seed'])) return null;
-      if (typeof data.prompt !== 'string' || data.prompt.length > 200) return null;
+      // ≤ 200 Unicode code points, the Worker's count (P8)
+      if (typeof data.prompt !== 'string' || Array.from(data.prompt).length > 200) return null;
       var prompt = clip(data.prompt, 200);
       if (!prompt) return null;
       if ([10, 25, 50].indexOf(data.count) === -1) return null;
@@ -414,8 +422,8 @@ function parseOp(data) {
  * @param {object} opts
  *   volumio   {readState(), addQueueItems(items), replaceAndPlay(arg), search(q), browse(uri),
  *              transitionPending?()}  (index.js wires Volumio; tests inject a fake)
- *   postStep  (body, bearer) -> Promise<{status, body}>  the AI Worker call (default: HTTPS to
- *             apiBase()/api/ai/step)
+ *   postStep  (body, bearer, origin) -> Promise<{status, body}>  the AI Worker call to the token's
+ *             issuer, already checked equal to apiBase() (default: HTTPS to {origin}/api/ai/step)
  *   apiBase   () -> https origin or null (root's /etc/litgui-tunnel/api-base)
  *   io, now, setTimer, clearTimer, log, tokenFile, dataDir, tunnelUid, volumioGid, playNow
  */
@@ -423,6 +431,8 @@ function AiRadio(opts) {
   opts = opts || {};
   this.io = opts.io || realIo;
   this.now = opts.now || Date.now;
+  // monotonic ms: deadlines that a wall-clock step must not stretch (P8)
+  this.mono = opts.mono || function () { return Number(process.hrtime.bigint() / 1000000n); };
   this.setTimer = opts.setTimer || function (fn, ms) { var t = setTimeout(fn, ms); if (t.unref) t.unref(); return t; };
   this.clearTimer = opts.clearTimer || clearTimeout;
   this.log = opts.log || function () {};
@@ -442,11 +452,11 @@ function AiRadio(opts) {
   this.uncertain = false;
   this.tok = null;
   this.skew = 0;
-  this.prevKeys = null; // {keys, until (local s), identity}
+  this.prevKeys = null; // {keys, until (monotonic ms), identity}
   this.job = null;
   this.rev = 0;
   this.lastSnapshot = null;
-  this.salts = []; // [{salt, at}]
+  this.salts = []; // [{salt, at, position, uri, service}] issued in status (radio.current)
   this.reason = null; // sticky availability reason from the AI Worker (§10)
   this.commitChain = Promise.resolve();
   this.journal = { horizon: 0, nonces: new Set(), maxTs: 0, lastCompact: 0, ok: false };
@@ -514,12 +524,19 @@ AiRadio.prototype._readTokenFile = function () {
 
 /**
  * The current token file, or null (keys dropped at once). A refreshed file keeps the previous
- * file's keys for 10 minutes only when its pairing {sub, aiOwner, aiPairEpoch} is the same.
- * skew = mtime - aiIat, recorded when a new aiIat is first seen (§22.1, rev 10).
+ * file's keys for 10 minutes (monotonic) only when its pairing {sub, aiOwner, aiPairEpoch} is the
+ * same. skew = mtime - aiIat, recorded when a new aiIat is first seen (§22.1, rev 10).
+ * P2: the aiToken's issuer must equal the active configured API origin (root's api-base); during
+ * an install window (new api-base, old token file) the file is not usable: ai_not_ready.
  */
 AiRadio.prototype._token = function () {
   var t = this._readTokenFile();
   var nowS = this._nowS();
+  var mono = this.mono();
+  if (t) {
+    var base = this.apiBase();
+    if (!base || t.iss !== base) t = null;
+  }
   if (t) {
     var skew = this.tok && this.tok.iat === t.iat ? this.skew : t.mtime - t.iat;
     if (t.exp <= nowS - skew) t = null; // expired
@@ -533,12 +550,12 @@ AiRadio.prototype._token = function () {
   var old = this.tok;
   if (old && old.raw !== t.raw) {
     if (old.sub === t.sub && old.owner === t.owner && old.pairEpoch === t.pairEpoch) {
-      this.prevKeys = { keys: [old.key, old.keyNext], until: nowS + PREV_KEY_GRACE_S, sub: t.sub, owner: t.owner, pairEpoch: t.pairEpoch };
+      this.prevKeys = { keys: [old.key, old.keyNext], until: mono + PREV_KEY_GRACE_S * 1000, sub: t.sub, owner: t.owner, pairEpoch: t.pairEpoch };
     } else {
       this.prevKeys = null;
     }
   }
-  if (this.prevKeys && (this.prevKeys.until < nowS || this.prevKeys.sub !== t.sub || this.prevKeys.owner !== t.owner || this.prevKeys.pairEpoch !== t.pairEpoch)) {
+  if (this.prevKeys && (this.prevKeys.until < mono || this.prevKeys.sub !== t.sub || this.prevKeys.owner !== t.owner || this.prevKeys.pairEpoch !== t.pairEpoch)) {
     this.prevKeys = null;
   }
   this.tok = t;
@@ -838,7 +855,7 @@ AiRadio.prototype._admit = function (data) {
   if (Math.abs(this._nowS() - this.skew - a.ts) > FRESH_S) fail('unauthorized');
   var fields = macFields(data);
   var keys = [tok.key, tok.keyNext];
-  if (this.prevKeys && this.prevKeys.until >= this._nowS()) keys = keys.concat(this.prevKeys.keys);
+  if (this.prevKeys && this.prevKeys.until >= this.mono()) keys = keys.concat(this.prevKeys.keys);
   var okMac = false;
   for (var i = 0; i < keys.length; i++) {
     // every candidate is compared, in constant time, whatever matched before
@@ -913,11 +930,12 @@ AiRadio.prototype._mutate = function (next) {
 
 // ── status ────────────────────────────────────────────────────────────────────
 
-AiRadio.prototype._issueSalt = function () {
+/** A salt for the item playing now, bound to that item: queue position, URI and source (P3). */
+AiRadio.prototype._issueSalt = function (position, cur) {
   var nowMs = this.now();
   this.salts = this.salts.filter(function (s) { return nowMs - s.at < SALT_TTL_MS; });
   var salt = hex(16);
-  this.salts.push({ salt: salt, at: nowMs });
+  this.salts.push({ salt: salt, at: nowMs, position: position, uri: cur.uri, service: cur.service });
   if (this.salts.length > SALT_MAX) this.salts.shift();
   return salt;
 };
@@ -968,8 +986,9 @@ AiRadio.prototype._status = function () {
   try {
     var s = this._readState();
     var cur = s.queue[s.position];
-    if (cur && typeof cur.uri === 'string' && cur.uri && s.status !== undefined) {
-      var salt = this._issueSalt();
+    // only a queue item can seed a build: no marker while another source plays (volatile)
+    if (cur && typeof cur.uri === 'string' && cur.uri && s.status !== undefined && !s.volatile) {
+      var salt = this._issueSalt(s.position, cur);
       out.radio.current = { position: s.position, marker: marker(salt, cur.uri), salt: salt };
     }
   } catch (e) {}
@@ -1026,13 +1045,21 @@ AiRadio.prototype._build = function (op, tok) {
   return { job: this._publicJob(job), gens: copyGens(g) };
 };
 
+/**
+ * §5.1 + P3: the seed is the item the marker was issued for, and it must still be the item playing:
+ * same queue position, URI and source, from the queue (not a volatile source). Otherwise null
+ * (seed_changed: the sheet asks the user to confirm the track again; nothing is substituted).
+ */
 AiRadio.prototype._seedFor = function (m) {
   var s;
   try { s = this._readState(); } catch (e) { return null; }
   var cur = s.queue[s.position];
-  if (!cur || typeof cur.uri !== 'string' || !cur.uri) return null;
+  if (!cur || typeof cur.uri !== 'string' || !cur.uri || s.volatile) return null;
   var nowMs = this.now();
-  var hit = this.salts.some(function (x) { return nowMs - x.at < SALT_TTL_MS && constEq(marker(x.salt, cur.uri), m); });
+  var hit = this.salts.some(function (x) {
+    return nowMs - x.at < SALT_TTL_MS && constEq(marker(x.salt, x.uri), m) &&
+      x.position === s.position && x.uri === cur.uri && x.service === cur.service;
+  });
   if (!hit) return null;
   return { title: clip(cur.title, 80), artist: clip(cur.artist, 60), album: clip(cur.album, 60) };
 };
@@ -1052,12 +1079,17 @@ AiRadio.prototype._gate = function (job) {
   return tok;
 };
 
-/** One AI Worker call. Maps refusals to job errors (§8.4, §10). */
+/**
+ * One AI Worker call. The gate runs inside the callback, immediately before the dispatch (P4), and
+ * the request goes to the token's own checked issuer (P2). Maps refusals to job errors (§8.4, §10).
+ */
 AiRadio.prototype._step = function (job, body) {
   var self = this;
-  var tok = this._gate(job);
   return Promise.resolve()
-    .then(function () { return self.postStep(body, tok.token); })
+    .then(function () {
+      var tok = self._gate(job);
+      return self.postStep(body, tok.token, tok.iss);
+    })
     .then(function (r) {
       self._gate(job);
       var b = r && plainObject(r.body) ? r.body : {};
@@ -1085,9 +1117,11 @@ AiRadio.prototype._step = function (job, body) {
 
 AiRadio.prototype._services = function (job) {
   var self = this;
-  this._gate(job);
   return Promise.resolve()
-    .then(function () { return self.volumio.browse(''); })
+    .then(function () {
+      self._gate(job);
+      return self.volumio.browse('');
+    })
     .then(function (res) {
       var out = ['mpd'];
       var lists = res && res.navigation && Array.isArray(res.navigation.lists) ? res.navigation.lists : [];
@@ -1102,8 +1136,13 @@ AiRadio.prototype._services = function (job) {
       if (seen.qobuz) out.push('qobuz');
       if (seen.tidal) out.push('tidal');
       return out;
-    }, function () { return ['mpd']; });
+    }, function (e) { if (e instanceof JobStop) throw e; return ['mpd']; });
 };
+
+/** The full (control-stripped, length-bounded) metadata a song key is computed from (P6). */
+function keyText(s) {
+  return typeof s === 'string' ? stripControls(s).slice(0, 1024) : '';
+}
 
 /** §5.2 step 2: a validated candidate or null. */
 function validSong(it) {
@@ -1114,12 +1153,13 @@ function validSong(it) {
   var title = clip(it.title, 80);
   var artist = clip(it.artist, 60);
   if (!title || !artist) return null;
+  // the model sees clipped text; dedup keys come from the full metadata (P6)
   var c = { uri: it.uri, service: service, title: title, artist: artist, album: clip(it.album, 60) };
   if (typeof it.albumart === 'string' && it.albumart.length <= 2048) c.albumart = it.albumart;
   var y = typeof it.year === 'number' ? it.year : (typeof it.year === 'string' && /^[0-9]{4}/.test(it.year) ? Number(it.year.slice(0, 4)) : null);
   if (Number.isInteger(y) && y >= 1000 && y <= 2999) c.year = y;
   if (typeof it.duration === 'number' && it.duration > 0 && it.duration < 86400) c.duration = Math.round(it.duration);
-  c.key = songKey(c.artist, c.title);
+  c.key = songKey(keyText(it.artist), keyText(it.title));
   return c;
 }
 
@@ -1132,9 +1172,11 @@ function resultItems(res) {
 
 AiRadio.prototype._gatherQuery = function (job, q) {
   var self = this;
-  this._gate(job);
   return Promise.resolve()
-    .then(function () { return self.volumio.search(q); })
+    .then(function () {
+      self._gate(job); // right before this search, not when it was queued (P4)
+      return self.volumio.search(q);
+    })
     .then(function (res) {
       self._gate(job);
       var items = resultItems(res);
@@ -1146,9 +1188,11 @@ AiRadio.prototype._gatherQuery = function (job, q) {
         if (!album && it && typeof it.uri === 'string' && it.type !== 'song' && ALBUM_URI.some(function (re) { return re.test(it.uri); })) album = it.uri;
       });
       if (!album) return songs;
-      self._gate(job);
       return Promise.resolve()
-        .then(function () { return self.volumio.browse(album); })
+        .then(function () {
+          self._gate(job);
+          return self.volumio.browse(album);
+        })
         .then(function (b) {
           self._gate(job);
           var n = 0;
@@ -1182,7 +1226,7 @@ function dedupe(cands, queuedKeys) {
 function queueKeys(s) {
   var set = new Set();
   s.queue.forEach(function (q) {
-    if (q && typeof q.title === 'string' && typeof q.artist === 'string') set.add(songKey(q.artist, q.title));
+    if (q && typeof q.title === 'string' && typeof q.artist === 'string') set.add(songKey(keyText(q.artist), keyText(q.title)));
   });
   return set;
 }
@@ -1266,7 +1310,10 @@ AiRadio.prototype._runJob = function (job) {
       items = items.filter(function (c) { return !qk.has(c.key); });
       if (items.length < MIN_PICKS) throw new JobStop('not_enough_matches');
       job.items = items;
-      job.ready = { count: items.length, stateToken: stateToken(s), rev: self.rev };
+      // P1: the Ready's stateToken is a fresh random confirmation id; the state it was issued for
+      // is kept beside it (readyHash) and compared at placement.
+      job.ready = { count: items.length, stateToken: hex(8), rev: self.rev };
+      job.readyHash = stateToken(s);
       job.readyAt = self.now();
       job.phase = 'ready';
       self.reason = null;
@@ -1300,6 +1347,9 @@ AiRadio.prototype._place = function (op) {
   if (LIVE[job.phase]) fail('busy');
   if (job.phase !== 'ready') fail('job_not_found');
   if (op.choice === 'playnow' && !this.playNow) fail('bad_request'); // not offered until B-2 + B-16
+  // P1: only the current confirmation id is valid. An obsolete one (replaced by a refresh, or a
+  // replay of an older card) is refused without refreshing the card or its expiry.
+  if (!constEq(job.ready.stateToken, op.stateToken)) fail('state_changed');
   // §22.3: single use, before anything else.
   job.phase = 'placing';
   if (op.choice === 'discard') {
@@ -1325,16 +1375,17 @@ AiRadio.prototype._place = function (op) {
     }
     if (self.uncertain) { job.phase = 'ready'; fail('ai_uncertain'); }
     var s = self._readState();
-    var tokNow = stateToken(s);
-    var changed = tokNow !== op.stateToken || tokNow !== job.ready.stateToken;
+    var hashNow = stateToken(s);
+    var changed = hashNow !== job.readyHash;
     if (op.choice === 'playnow') {
       var pending = typeof self.volumio.transitionPending === 'function' ? self.volumio.transitionPending() !== false : true;
       if (op.expect.epoch !== g.epoch || op.expect.rev !== job.ready.rev || self.rev !== job.ready.rev || pending) changed = true;
     }
     if (changed) {
-      // the decision is not consumed: the card refreshes with a new token (§9.5)
-      job.ready = { count: job.items.length, stateToken: tokNow, rev: self.rev };
-      job.readyAt = self.now();
+      // the decision is not consumed: the card refreshes with a NEW confirmation id (§9.5, P1);
+      // the old id is dead for good, and the expiry still counts from the first Ready
+      job.ready = { count: job.items.length, stateToken: hex(8), rev: self.rev };
+      job.readyHash = hashNow;
       job.phase = 'ready';
       fail('state_changed');
     }
@@ -1347,25 +1398,67 @@ AiRadio.prototype._place = function (op) {
       if (c.duration !== undefined) it.duration = c.duration;
       return it;
     });
+    var from = op.choice === 'playnow' ? 0 : s.queue.length;
     self.rev++;
-    var call = op.choice === 'playnow'
-      ? self.volumio.replaceAndPlay({ item: list[0], list: list, index: 0 })
-      : self.volumio.addQueueItems(list);
-    return Promise.resolve(call).then(function () {
+    var call;
+    try {
+      call = op.choice === 'playnow'
+        ? self.volumio.replaceAndPlay({ item: list[0], list: list, index: 0 })
+        : self.volumio.addQueueItems(list);
+    } catch (e) {
+      call = Promise.reject(e); // P5: a synchronous throw is a rejection, never a stuck "placing"
+    }
+    return self._confirmPlacement(list, from, call).then(function (r) {
       self.lastSnapshot = null;
-      job.added = list.length;
+      if (r.confirmed === 0) {
+        self._endJob(job, 'failed', 'queue_failed');
+        self.log('[LitGUI] ai-build unresolved job=' + job.id + ' n=' + list.length + (r.rejected ? ' (call refused)' : ''));
+        fail('queue_failed');
+      }
+      if (r.confirmed < list.length) self.log('[LitGUI] ai-build unresolved job=' + job.id + ' n=' + (list.length - r.confirmed));
+      job.added = r.confirmed; // only what the authoritative queue shows (§5.4)
       self._endJob(job, 'placed');
-      self.log('[LitGUI] ai-build placed job=' + job.id + ' n=' + list.length + ' choice=' + op.choice);
+      self.log('[LitGUI] ai-build placed job=' + job.id + ' n=' + r.confirmed + ' choice=' + op.choice);
       return { job: self._publicJob(job) };
-    }, function () {
-      self._endJob(job, 'failed', 'queue_failed');
-      fail('queue_failed');
     });
   };
   // §9.5: one promise chain per device for every AI commit.
   var p = this.commitChain.then(run);
   this.commitChain = p.catch(function () {});
   return p;
+};
+
+/**
+ * §5.4 + P5: after the Volumio call, confirm the items against the authoritative queue (in order,
+ * from index `from`) for up to 5 s. Resolves {confirmed, rejected}; never rejects.
+ */
+AiRadio.prototype._confirmPlacement = function (list, from, call) {
+  var self = this;
+  var deadline = this.now() + CONFIRM_MS;
+  var settled = false;
+  var rejected = false;
+  var done = false;
+  return new Promise(function (resolve) {
+    var count = function () {
+      var q;
+      try { q = self.volumio.readState().queue.slice(from); } catch (e) { return 0; }
+      var i = 0;
+      for (var k = 0; k < q.length && i < list.length; k++) if (q[k] && q[k].uri === list[i].uri) i++;
+      return i;
+    };
+    var check = function () {
+      if (done) return;
+      var n = count();
+      if ((settled && n === list.length) || self.now() >= deadline) {
+        done = true;
+        resolve({ confirmed: n, rejected: rejected });
+        return;
+      }
+      if (settled) self.setTimer(check, CONFIRM_POLL_MS);
+    };
+    Promise.resolve(call).then(function () { settled = true; check(); }, function () { settled = true; rejected = true; check(); });
+    self.setTimer(function () { settled = true; check(); }, CONFIRM_MS); // a call that never settles
+  });
 };
 
 AiRadio.prototype._cancel = function (op) {
@@ -1428,12 +1521,15 @@ function readBounded(res, max, cb) {
   res.on('error', function (e) { if (!done) { done = true; cb(e); } });
 }
 
-/** POST {apiBase}/api/ai/step, bearer aiToken; no redirects; 64 KiB answer cap; 60 s. */
+/**
+ * POST {origin}/api/ai/step, bearer aiToken; no redirects; 64 KiB answer cap; 60 s. `origin` is the
+ * token's issuer, already checked against the configured api-base (P2); re-checked here.
+ */
 function defaultPostStep(ai) {
-  return function (body, bearer) {
+  return function (body, bearer, origin) {
     return new Promise(function (resolve, reject) {
       var base = ai.apiBase();
-      if (!base || !/^https:\/\//.test(base)) return reject(new Error('no api base'));
+      if (!base || origin !== base || !ORIGIN_RE.test(origin)) return reject(new Error('origin not bound'));
       var payload = JSON.stringify(body);
       var req = https.request(base + '/api/ai/step', {
         method: 'POST',
