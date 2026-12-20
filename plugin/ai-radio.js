@@ -902,7 +902,13 @@ AiRadio.prototype._dispatch = function (op, tok) {
     this._retryUncertain();
     return this._status();
   }
-  if (this.uncertain) fail('ai_uncertain');
+  if (this.uncertain) {
+    // P21: a placement refused here kills the confirmation id it carried (when it names the live
+    // Ready job with its token and its current id), so a replay can't place after recovery; a wrong
+    // job token consumes nothing
+    if (op.op === 'place') this._killReadyId(op);
+    fail('ai_uncertain');
+  }
   switch (op.op) {
     case 'build': return this._build(op, tok);
     case 'place': return this._place(op);
@@ -933,12 +939,19 @@ AiRadio.prototype._mutate = function (next) {
 
 // ── status ────────────────────────────────────────────────────────────────────
 
-/** A salt for the item playing now, bound to that item: queue position, URI and source (P3). */
+/**
+ * A salt for the item playing now, bound to that item: queue position, URI and source (P3).
+ * P17/P20: while the same item plays the salt is reused, and every status that hands it out renews
+ * its lifetime (monotonic), so a seed confirmed from a status read always gets a full one.
+ */
 AiRadio.prototype._issueSalt = function (position, cur) {
-  var nowMs = this.mono(); // salt ages are monotonic
+  var nowMs = this.mono();
   this.salts = this.salts.filter(function (s) { return nowMs - s.at < SALT_TTL_MS; });
   var last = this.salts[this.salts.length - 1];
-  if (last && last.position === position && last.uri === cur.uri && last.service === cur.service) return last.salt;
+  if (last && last.position === position && last.uri === cur.uri && last.service === cur.service) {
+    last.at = nowMs;
+    return last.salt;
+  }
   var salt = hex(16);
   this.salts.push({ salt: salt, at: nowMs, position: position, uri: cur.uri, service: cur.service });
   if (this.salts.length > SALT_MAX) this.salts.shift();
@@ -948,6 +961,25 @@ AiRadio.prototype._issueSalt = function (position, cur) {
 function marker(salt, uri) {
   return sha256hex(salt + uri).slice(0, 12);
 }
+
+/**
+ * P22: the seed marker a build carries. The sheet computes it from the status salt and the item it
+ * DISPLAYED: hex(sha256("litgui-ai-seed-v1" 0 salt 0 position 0 uri 0 service 0 title 0 artist 0
+ * album))[0:12]. The plugin recomputes it from the item playing at Build, so a different source, URI,
+ * position or title/artist/album (what the model would receive) gives seed_changed.
+ */
+function seedMarker(salt, position, item) {
+  var parts = ['litgui-ai-seed-v1', salt, position, item.uri, item.service, item.title, item.artist, item.album];
+  return sha256hex(parts.map(function (p) { return p === undefined || p === null ? '' : String(p); }).join('\u0000')).slice(0, 12);
+}
+
+/** P21: replace the live Ready job's confirmation id if this request names it exactly. */
+AiRadio.prototype._killReadyId = function (op) {
+  var job = this._jobFor(op.jobId, op.jobToken);
+  if (job && job.phase === 'ready' && job.ready && constEq(job.ready.stateToken, op.stateToken)) {
+    job.ready = { count: job.ready.count, stateToken: hex(8), rev: job.ready.rev };
+  }
+};
 
 AiRadio.prototype._readState = function () {
   var s = this.volumio.readState();
@@ -1011,7 +1043,8 @@ AiRadio.prototype._endJob = function (job, phase, error) {
 
 AiRadio.prototype._expireReady = function () {
   var j = this.job;
-  if (j && j.phase === 'ready' && this.now() - j.readyAt >= READY_TTL_MS) this._endJob(j, 'expired', 'expired');
+  // P23: one monotonic deadline for the timer and every check (a wall-clock step can't extend it)
+  if (j && j.phase === 'ready' && this.mono() >= j.readyDeadline) this._endJob(j, 'expired', 'expired');
 };
 
 AiRadio.prototype._build = function (op, tok) {
@@ -1063,8 +1096,8 @@ AiRadio.prototype._seedFor = function (m) {
   if (!cur || typeof cur.uri !== 'string' || !cur.uri || s.volatile) return null;
   var nowMs = this.mono();
   var hit = this.salts.some(function (x) {
-    return nowMs - x.at < SALT_TTL_MS && constEq(marker(x.salt, x.uri), m) &&
-      x.position === s.position && x.uri === cur.uri && x.service === cur.service;
+    return nowMs - x.at < SALT_TTL_MS && x.position === s.position && x.uri === cur.uri && x.service === cur.service &&
+      constEq(seedMarker(x.salt, s.position, cur), m);
   });
   if (!hit) return null;
   return { title: clip(cur.title, 80), artist: clip(cur.artist, 60), album: clip(cur.album, 60) };
@@ -1321,7 +1354,7 @@ AiRadio.prototype._runJob = function (job) {
       // is kept beside it (readyHash) and compared at placement.
       job.ready = { count: items.length, stateToken: hex(8), rev: self.rev };
       job.readyHash = stateToken(s);
-      job.readyAt = self.now();
+      job.readyDeadline = self.mono() + READY_TTL_MS;
       job.phase = 'ready';
       self.reason = null;
       self.timers.ready = self.setTimer(function () { self.timers.ready = null; self._expireReady(); }, READY_TTL_MS);
@@ -1382,7 +1415,7 @@ AiRadio.prototype._place = function (op) {
     }
     // P10: the original Ready deadline is rechecked here, at dispatch (a placement can wait behind
     // the commit chain past it)
-    if (self.now() - job.readyAt >= READY_TTL_MS) {
+    if (self.mono() >= job.readyDeadline) {
       self._endJob(job, 'expired', 'expired');
       fail('job_not_found');
     }

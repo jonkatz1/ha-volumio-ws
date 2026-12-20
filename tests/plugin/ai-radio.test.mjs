@@ -860,7 +860,7 @@ test("seed: the marker of the playing track from status sends {title, artist, al
   env.start();
   await env.consent();
   const s = await env.status();
-  const r = await env.send("build", env.buildFields(s.gens, { seed: { marker: s.radio.current.marker } }));
+  const r = await env.send("build", env.buildFields(s.gens, { seed: { marker: env.seedMarker(s) } }));
   assert.ok(r.ok);
   await flush();
   assert.deepEqual(env.steps[0].body.seed, { title: "Now Playing", artist: "Current Artist", album: "Current Album" });
@@ -1062,7 +1062,7 @@ test("R2-P3: the seed marker is bound to the item it was issued for — same URI
   env.start();
   await env.consent();
   let s = await env.status();
-  const m = s.radio.current.marker;
+  const m = env.seedMarker(s);
   const cur = { ...env.v.queue[0] };
   // the same track now plays at another queue position
   env.v.queue = [{ uri: "music-library/x.flac", service: "mpd", title: "X", artist: "Y" }, cur];
@@ -1073,12 +1073,13 @@ test("R2-P3: the seed marker is bound to the item it was issued for — same URI
   env.v.queue = [{ ...cur, service: "upnp" }];
   env.v.position = 0;
   s = await env.status();
+  const shownUpnp = env.seedMarker(s);
   env.v.queue = [cur];
-  r = await env.send("build", env.buildFields(s.gens, { seed: { marker: s.radio.current.marker } }));
+  r = await env.send("build", env.buildFields(s.gens, { seed: { marker: shownUpnp } }));
   assert.equal(r.ok.job.error, "seed_changed", "other source");
   // a volatile source (AirPlay, Spotify Connect): no marker is issued, an old one doesn't resolve
   s = await env.status();
-  const old = s.radio.current.marker;
+  const old = env.seedMarker(s);
   env.volumio.readState = ((orig) => () => ({ ...orig(), volatile: true }))(env.volumio.readState);
   s = await env.status();
   assert.equal(s.radio.current, undefined, "no marker while another source plays");
@@ -1214,7 +1215,7 @@ test("R3-P10: the original Ready deadline is rechecked at dispatch — a placeme
   let release;
   env.ai.commitChain = new Promise((r) => { release = r; });
   const p = env.send("place", { jobId: job.id, jobToken: job.token, choice: "append", stateToken: ready.stateToken });
-  env.t += 10 * 60 * 1000; // the Ready deadline passes while the placement waits
+  env.mono += 10 * 60 * 1000; // the (monotonic, P23) Ready deadline passes while the placement waits; its timer hasn't run
   release();
   assert.equal((await p).err, "job_not_found");
   assert.equal((await env.status()).job.phase, "expired");
@@ -1289,7 +1290,7 @@ test("R3-P13: the queue gets the full metadata — a second build doesn't re-add
 test("R3-P17: a seed confirmed minutes before Build (and across many status reads) still resolves; a real change still fails", withEnv(async (env) => {
   env.start();
   await env.consent();
-  const m = (await env.status()).radio.current.marker;
+  const m = env.seedMarker(await env.status());
   for (let i = 0; i < 40; i++) { // 40 status reads, 400 s: past the old 120 s salt life and the 32-entry table
     await env.advance(10000);
     await env.status();
@@ -1306,4 +1307,89 @@ test("R3-P17: a seed confirmed minutes before Build (and across many status read
   const g2 = (await env.status()).gens;
   const r2 = await env.send("build", env.buildFields(g2, { seed: { marker: m } }));
   assert.equal(r2.ok.job.error, "seed_changed");
+}));
+
+// ── fix round 4 (T73-P1-R4: P20-P23) ─────────────────────────────────────────
+
+test("R4-P20: a seed confirmed late in a reused salt's life gets a full lifetime (confirm at 9:59, build 2 s later)", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  await env.status(); // the salt for this item is issued
+  await env.advance(599000);
+  const s = await env.status(); // the user ticks "Use current track" (same item: the salt is reused)
+  await env.advance(2000);
+  const r = await env.send("build", env.buildFields((await env.status()).gens, { seed: { marker: env.seedMarker(s) } }));
+  assert.notEqual(r.ok.job.error, "seed_changed", JSON.stringify(r.ok.job));
+  await env.ai.job.done;
+  assert.deepEqual(env.steps[0].body.seed, { title: "Now Playing", artist: "Current Artist", album: "Current Album" });
+}));
+
+test("R4-P21: the early uncertainty guard kills the Ready id a placement carried (real post-rename fsync fault); a wrong job token consumes nothing", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const { job, ready } = await readyJob(env);
+  const uncertainBuild = async () => { // another tab's build: its commit renames, then the directory fsync fails
+    env.faults.fsyncDir = { n: 1, match: "data" };
+    assert.equal((await env.send("build", env.buildFields((await env.status()).gens))).err, "ai_uncertain");
+  };
+  await uncertainBuild();
+  const wrong = await env.send("place", { jobId: job.id, jobToken: "f".repeat(32), choice: "append", stateToken: ready.stateToken });
+  assert.equal(wrong.err, "ai_uncertain");
+  let s = await env.status(); // recovers
+  assert.equal(s.uncertain, false);
+  assert.equal(s.job.ready.stateToken, ready.stateToken, "a wrong job token consumed nothing");
+  await uncertainBuild();
+  const place = env.req("place", { jobId: job.id, jobToken: job.token, choice: "append", stateToken: ready.stateToken });
+  assert.equal((await env.call(place)).err, "ai_uncertain");
+  s = await env.status();
+  assert.equal(s.uncertain, false);
+  assert.equal(s.job.phase, "ready");
+  assert.notEqual(s.job.ready.stateToken, ready.stateToken, "the carried id is dead");
+  fs.rmSync(env.journalPath);
+  env.ai._loadJournal();
+  assert.equal((await env.call(place)).err, "state_changed", "the replay can't place");
+  assert.equal(env.v.added.length, 0);
+}));
+
+test("R4-P22: the seed binds source and the displayed title/artist/album — a same-URI source change or retitled metadata -> seed_changed", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const cur = { ...env.v.queue[0] };
+  let s = await env.status();
+  // the sheet displayed other metadata than the device holds for that URI
+  let r = await env.send("build", env.buildFields(s.gens, { seed: { marker: env.seedMarker(s, { ...cur, title: "Now Playing (Live)" }) } }));
+  assert.equal(r.ok.job.error, "seed_changed", "displayed metadata differs");
+  // confirmed, then the same URI/position/source is retitled before Build
+  s = await env.status();
+  let m = env.seedMarker(s);
+  env.v.queue = [{ ...cur, album: "Current Album (Remastered)" }];
+  r = await env.send("build", env.buildFields((await env.status()).gens, { seed: { marker: m } }));
+  assert.equal(r.ok.job.error, "seed_changed", "metadata changed");
+  // confirmed, then the same URI plays from another source
+  env.v.queue = [cur];
+  s = await env.status();
+  m = env.seedMarker(s);
+  env.v.queue = [{ ...cur, service: "upnp" }];
+  r = await env.send("build", env.buildFields((await env.status()).gens, { seed: { marker: m } }));
+  assert.equal(r.ok.job.error, "seed_changed", "source changed");
+  assert.equal(env.steps.length, 0, "no model call with any of them");
+  // control: the item exactly as displayed resolves, and the model gets those fields
+  env.v.queue = [cur];
+  s = await env.status();
+  r = await env.send("build", env.buildFields(s.gens, { seed: { marker: env.seedMarker(s, { ...cur }) } }));
+  assert.notEqual(r.ok.job.error, "seed_changed");
+  await env.ai.job.done;
+  assert.deepEqual(env.steps[0].body.seed, { title: cur.title, artist: cur.artist, album: cur.album });
+}));
+
+test("R4-P23: one monotonic Ready deadline — a backward wall-clock step doesn't extend the card", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const { job, ready } = await readyJob(env);
+  env.t -= 3600 * 1000; // the wall clock steps back an hour
+  await env.advance(10 * 60 * 1000); // ten monotonic minutes
+  assert.equal((await env.status()).job.phase, "expired");
+  const r = await env.send("place", { jobId: job.id, jobToken: job.token, choice: "append", stateToken: ready.stateToken });
+  assert.equal(r.err, "job_not_found");
+  assert.equal(env.v.added.length, 0);
 }));

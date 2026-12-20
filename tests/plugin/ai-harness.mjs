@@ -227,6 +227,8 @@ function makeEnv(opts = {}) {
     return r.ok;
   };
   env.buildFields = (g, extra = {}) => ({ prompt: "chill jazz for a dinner party", count: 10, expect: { epoch: g.epoch, jobSeq: g.jobSeq, consentGen: g.consentGen, historyGen: g.historyGen }, ...extra });
+  // the seed marker a sheet that displayed `item` computes from status `s` (default: the item playing)
+  env.seedMarker = (s, item = env.v.queue[s.radio.current.position]) => seedMarker(s.radio.current.salt, s.radio.current.position, item);
   env.build = async (extra) => {
     const g = (await env.status()).gens;
     return env.send("build", env.buildFields(g, extra));
@@ -263,6 +265,12 @@ function withEnv(fn, opts) {
 }
 
 const stateFile = (env) => fs.readFileSync(env.statePath, "utf8");
+
+/** P22 seed marker, written from the brief's definition (not the plugin's code). */
+export function seedMarker(salt, position, item) {
+  const parts = ["litgui-ai-seed-v1", salt, position, item.uri, item.service, item.title, item.artist, item.album];
+  return crypto.createHash("sha256").update(parts.map((p) => (p == null ? "" : String(p))).join("\u0000")).digest("hex").slice(0, 12);
+}
 
 // The device-host Worker's /__litgui/ai status per plugin refusal (agreed wire, T73P1Site):
 // every body {error: code}; stale_gen adds gens.
