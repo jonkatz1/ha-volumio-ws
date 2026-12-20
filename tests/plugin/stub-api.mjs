@@ -36,7 +36,7 @@
 //       device is bound with a key and its MAC matches, else code_invalid.
 //       -> 200 {deviceId, name, hostname: "<id>.litgui.test" | null}
 //   token     {deviceId,challenge,signature}
-//     -> 200 {tunnelToken,name,connEpoch} | 401 uniform
+//     -> 200 {tunnelToken,name,connEpoch, + the T73 AI fields (/__ctl/ai)} | 401 uniform
 //     C3: bound, no tunnel -> a provisioning attempt only when the device's
 //       rate limit allows; 503 {"error":"Tunnel not provisioned","bound":true}
 //       + Retry-After (s until the next eligible attempt)
@@ -94,6 +94,15 @@
 //                                              claim batch does
 //   /__ctl/forget-staged, /__ctl/revoke {deviceId}, /__ctl/set {deviceId, epoch?, name?, token?},
 //   /__ctl/throttle {ms}, /__ctl/state
+//   /__ctl/ai      {mode?, fields?}          T73 §4.1: the token 200's AI fields. mode "on"
+//                                              (default) mints aiToken (HS256, K_ai), aiTokenExp,
+//                                              aiRouteKey / aiRouteKeyNext (today / tomorrow,
+//                                              UTC), aiOwner (the code's owner), aiPairEpoch
+//                                              (bind time, unix s), aiIat; "off" = a mint failure
+//                                              (200 without the AI fields, fail-soft); fields =
+//                                              overrides merged into the minted ones (null drops
+//                                              a field). Every token answer carries
+//                                              Cache-Control: no-store.
 // Every device-API request is appended to <dir>/requests.jsonl, plus events
 // {ep:"commit"} (a claim bound a device) and {ep:"client-gone"} (the client
 // hung up before the reply).
@@ -118,6 +127,35 @@ const normCode = (s) => {
 };
 // Dedicated replay-MAC secret with a domain-separation label.
 const SECRET = crypto.randomBytes(32);
+// T73 §4.1: the environment's JWT_SECRET for the AI fields.
+const JWT_SECRET = crypto.randomBytes(32);
+let aiMode = "on";
+let aiOverrides = {};
+const hmac = (key, msg) => crypto.createHmac("sha256", key).update(msg).digest();
+const utcDay = (ms) => new Date(ms).toISOString().slice(0, 10);
+// aiRouteKey(D) = HMAC-SHA256(JWT_SECRET, "litgui-ai-route-v1" 0 DEVICE_AUTH_ORIGIN 0 deviceId 0 D)
+const aiRouteKey = (deviceId, day) => hmac(JWT_SECRET, `litgui-ai-route-v1\0${authOrigin}\0${deviceId}\0${day}`).toString("hex");
+function aiFields(deviceId, dev) {
+  if (aiMode === "off") return {};
+  const iat = Math.floor(Date.now() / 1000);
+  const kai = hmac(JWT_SECRET, `litgui-device-ai-v1\0${authOrigin}`);
+  const seg = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
+  const unsigned = `${seg({ alg: "HS256", typ: "JWT" })}.${seg({ iss: authOrigin, aud: "litgui-device-ai", sub: deviceId, iat, exp: iat + 1800 })}`;
+  const out = {
+    aiToken: `${unsigned}.${hmac(kai, unsigned).toString("base64url")}`,
+    aiTokenExp: iat + 1800,
+    aiRouteKey: aiRouteKey(deviceId, utcDay(Date.now())),
+    aiRouteKeyNext: aiRouteKey(deviceId, utcDay(Date.now() + 86400000)),
+    aiOwner: dev.owner,
+    aiPairEpoch: dev.pairEpoch,
+    aiIat: iat,
+  };
+  for (const [k, v] of Object.entries(aiOverrides)) {
+    if (v === null) delete out[k];
+    else out[k] = v;
+  }
+  return out;
+}
 const codeMac = (code) => crypto.createHmac("sha256", SECRET).update("litgui-claim-replay-v1\0" + code).digest("hex");
 
 const staged = new Map(); // deviceId -> pubkey b64url
@@ -307,7 +345,7 @@ function real(endpoint, body, entry) {
             : [503, { error: "Tunnel not provisioned" }];
         }
       }
-      return [200, { tunnelToken: dev.token, name: dev.name, connEpoch: dev.epoch }];
+      return [200, { tunnelToken: dev.token, name: dev.name, connEpoch: dev.epoch, ...aiFields(body.deviceId, dev) }];
     }
   }
   return [404, { error: "not found" }];
@@ -361,7 +399,10 @@ function claimCommit(h, entry) {
     c.claimedBy = h.id;
     staged.delete(h.id);
     const provisioned = !(entry && entry.provision === false);
-    bound.set(h.id, { pub: h.pub, token: provisioned ? `tok-${h.id}` : null, name: c.name, epoch: 0, codeMac: codeMac(h.code) });
+    bound.set(h.id, {
+      pub: h.pub, token: provisioned ? `tok-${h.id}` : null, name: c.name, epoch: 0, codeMac: codeMac(h.code),
+      owner: c.owner, pairEpoch: Math.floor(Date.now() / 1000),
+    });
     logEvent({ ep: "commit", deviceId: h.id, iid: c.iid });
     return [200, claimBody(h.id)];
   }
@@ -466,7 +507,7 @@ const server = http.createServer((req, res) => {
         if (tombstones.has(n)) return send(res, 409, { error: "tombstoned" });
         tombstones.add(n);
         codes.set(n, {
-          iid: ++issuance, name: body.name ?? "Test Device", claimed: false, claimedBy: null,
+          iid: ++issuance, name: body.name ?? "Test Device", claimed: false, claimedBy: null, owner: crypto.randomUUID(),
           expiresAt: body.ttlMs ? Date.now() + body.ttlMs : 0, unverified: !!body.unverified,
         });
       } else if (op === "verify") {
@@ -483,6 +524,10 @@ const server = http.createServer((req, res) => {
       } else if (op === "owner") {
         const c = codes.get(normCode(body.code));
         if (c) c.ownerBlocked = body.canAdd === false;
+      }
+      else if (op === "ai") {
+        if ("mode" in body) aiMode = body.mode === "off" ? "off" : "on";
+        aiOverrides = body.fields && typeof body.fields === "object" ? body.fields : {};
       }
       else if (op === "forget-staged") staged.clear();
       else if (op === "revoke") bound.delete(body.deviceId);
@@ -522,7 +567,8 @@ const server = http.createServer((req, res) => {
     });
     const [status, out, headers, opts] = admission(m[1], body, badJson) ?? (await respond(m[1], body));
     fs.appendFileSync(logFile, JSON.stringify({ t: Date.now(), ep: m[1], status, req: body }) + "\n");
-    send(res, status, out, headers, opts);
+    // T73 §4.1: every token.js response is no-store
+    send(res, status, out, m[1] === "token" ? { "Cache-Control": "no-store", ...(headers || {}) } : headers, opts);
   });
 });
 

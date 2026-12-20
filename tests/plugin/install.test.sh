@@ -58,10 +58,13 @@ run_install() {  # run_install <function>...
     API_BASE_FILE="$CONF_DIR/api-base"
     PAIR_DIR="$R/var/lib/litgui-pair"
     PLUGIN_DIR="$R/plugin"
+    UNIT_FILE="$R/etc/systemd/system/litgui-tunnel.service"
+    AI_TMPFILES="$R/etc/tmpfiles.d/litgui-ai.conf"
     chown() { echo "chown $*" >> "$R/ops.log"; }
     chmod() { echo "chmod $*" >> "$R/ops.log"; command chmod "$@"; }
     useradd() { echo "useradd $*" >> "$R/ops.log"; }
     systemctl() { echo "systemctl $*" >> "$R/ops.log"; }
+    systemd-tmpfiles() { echo "systemd-tmpfiles $*" >> "$R/ops.log"; [ ! -e "$R/tmpfiles.fail" ]; }
     for f in "$@"; do "$f"; done
   ) > "$R/out.log" 2>&1
 }
@@ -74,6 +77,7 @@ run_install() {  # run_install <function>...
 WRAPPER_SRC="$(dirname "$INSTALL")/litgui-tunnel-wrapper.sh"
 run_main() {  # run_main <script> <cwd> [hook]
   mkdir -p "$R/usr/local/sbin" "$R/etc/systemd/system"
+  [ -e "$R/no-tmpfiles-dir" ] || mkdir -p "$R/etc/tmpfiles.d"
   (
     cd "$2" &&
       R="$R" INSTALL="$INSTALL" HOOK="${3:-:}" bash -c '
@@ -87,10 +91,12 @@ run_main() {  # run_main <script> <cwd> [hook]
         PAIR_DIR="$R/var/lib/litgui-pair"
         WRAPPER_DST="$R/usr/local/sbin/litgui-tunnel-wrapper"
         UNIT_FILE="$R/etc/systemd/system/litgui-tunnel.service"
+        AI_TMPFILES="$R/etc/tmpfiles.d/litgui-ai.conf"
         PLUGIN_DIR="$R/plugin"
         chown() { echo "chown $*" >> "$R/ops.log"; }
         chmod() { echo "chmod $*" >> "$R/ops.log"; command chmod "$@"; }
         systemctl() { echo "systemctl $*" >> "$R/ops.log"; }
+        systemd-tmpfiles() { echo "systemd-tmpfiles $*" >> "$R/ops.log"; [ ! -e "$R/tmpfiles.fail" ]; }
         setup_user() { echo "setup_user" >> "$R/ops.log"; eval "$HOOK"; }
         main
       ' "$1"
@@ -333,6 +339,43 @@ case_posix_sh_syntax() {
 }
 
 # ======================================================================
+# ---- T73 P1: the AI runtime dir (design §4.2) ----
+unit_file() { cat "$R/etc/systemd/system/litgui-tunnel.service" 2>/dev/null; }
+
+case_t73_ai_tmpfiles_and_unit() {
+  make_stage
+  run_main "$R/stage/install.sh" "$R/stage"
+  check "exit 0" test $? = 0
+  check "completed" completed
+  check "tmpfiles rule: d /run/litgui-ai 2750 litgui-tunnel volumio -" test "$(cat "$R/etc/tmpfiles.d/litgui-ai.conf")" = "d /run/litgui-ai 2750 litgui-tunnel volumio -"
+  check "systemd-tmpfiles --create run on that rule" grep -qxF "systemd-tmpfiles --create $R/etc/tmpfiles.d/litgui-ai.conf" "$R/ops.log"
+  check "no temp rule file left" test -z "$(ls -A "$R/etc/tmpfiles.d" | grep -v '^litgui-ai.conf$')"
+  check "ReadWritePaths gains an optional -/run/litgui-ai" eval 'unit_file | grep -qxF "ReadWritePaths=/var/lib/litgui-tunnel /var/lib/litgui-pair -/run/litgui-ai"'
+  check "ExecStopPost removes the AI token, failure ignored" eval 'unit_file | grep -qxF "ExecStopPost=-/bin/rm -f /run/litgui-ai/token"'
+  check "AI dir set up before the unit is (re)started" eval '[ "$(grep -n "systemd-tmpfiles" "$R/ops.log" | head -n1 | cut -d: -f1)" -lt "$(grep -n "systemctl restart" "$R/ops.log" | head -n1 | cut -d: -f1)" ]'
+}
+
+case_t73_ai_tmpfiles_failure_never_aborts() {
+  make_stage
+  touch "$R/tmpfiles.fail"
+  run_main "$R/stage/install.sh" "$R/stage"
+  check "systemd-tmpfiles fails -> exit 0" test $? = 0
+  check "  completed (plugininstallend)" completed
+  check "  message printed" grep -qxF "AI runtime dir setup failed; AI disabled" "$R/out.log"
+  check "  unit still installed and started" eval 'unit_file | grep -q "^ExecStart=" && grep -q "systemctl restart litgui-tunnel.service" "$R/ops.log"'
+}
+
+case_t73_ai_tmpfiles_dir_missing_never_aborts() {
+  make_stage
+  touch "$R/no-tmpfiles-dir"
+  run_main "$R/stage/install.sh" "$R/stage"
+  check "rule cannot be written -> exit 0" test $? = 0
+  check "  completed (plugininstallend)" completed
+  check "  message printed" grep -qxF "AI runtime dir setup failed; AI disabled" "$R/out.log"
+  check "  systemd-tmpfiles not run" eval '! grep -q "systemd-tmpfiles" "$R/ops.log"'
+  check "  unit still installed" eval 'unit_file | grep -q "^ExecStart="'
+}
+
 ALL_CASES=(
   fresh_install
   key_symlink_attack
@@ -351,6 +394,9 @@ ALL_CASES=(
   staged_wrapper_symlink_refused
   manual_plugin_dir_run_keeps_override
   posix_sh_syntax
+  t73_ai_tmpfiles_and_unit
+  t73_ai_tmpfiles_failure_never_aborts
+  t73_ai_tmpfiles_dir_missing_never_aborts
 )
 
 CASES=("$@")

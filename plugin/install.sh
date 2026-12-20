@@ -13,6 +13,7 @@
 #   3. writes the root-owned API base file (override or prod default)
 #   4. places the root-owned tunnel wrapper (pinned cloudflared)
 #   5. creates the pairing drop dir + hardened systemd unit
+#      (T73: plus the optional AI runtime dir, tmpfiles; never fatal)
 #
 # T72 privilege rule: the state dir (/var/lib/litgui-tunnel) and the
 # pairing dir are writable by unprivileged users once created. On every
@@ -54,6 +55,7 @@ DEFAULT_API_BASE="https://litgui.com"
 PAIR_DIR="/var/lib/litgui-pair"
 WRAPPER_DST="/usr/local/sbin/litgui-tunnel-wrapper"
 UNIT_FILE="/etc/systemd/system/litgui-tunnel.service"
+AI_TMPFILES="/etc/tmpfiles.d/litgui-ai.conf"
 PLUGIN_DIR=""
 
 die() {
@@ -202,12 +204,32 @@ setup_pair_dir() {
   ensure_dir "$PAIR_DIR" 2770 "volumio:$TUNNEL_USER"
 }
 
+# -- 4c. AI runtime dir (T73 P1, design §4.2) ----------------------
+# /run/litgui-ai holds the service's AI token file for the plugin:
+# owner litgui-tunnel (writes), group volumio (reads), setgid so the file
+# inherits the group, nobody else (2750). tmpfs: recreated at every boot
+# by systemd-tmpfiles from this root-owned rule. Optional to the tunnel:
+# a failure only disables AI and never aborts the install (the unit's
+# ReadWritePaths entry is "-" prefixed, so a missing dir is ignored).
+setup_ai_runtime() {
+  if (umask 022 && printf 'd /run/litgui-ai 2750 %s volumio -\n' "$TUNNEL_USER" > "$AI_TMPFILES.tmp.$$" &&
+      mv -f "$AI_TMPFILES.tmp.$$" "$AI_TMPFILES") 2>/dev/null; then
+    systemd-tmpfiles --create "$AI_TMPFILES" || echo "AI runtime dir setup failed; AI disabled"
+  else
+    rm -f "$AI_TMPFILES.tmp.$$" 2>/dev/null || true
+    echo "AI runtime dir setup failed; AI disabled"
+  fi
+}
+
 # -- 5. Hardened systemd unit (systemd 252) -----------------------
 # Runs the wrapper as litgui-tunnel, never root. Restart=on-failure
 # honors the wrapper's exit semantics: nonzero -> retry (transient/
 # network); exit 0 on SIGTERM -> stopped. A server revoke no longer
 # exits (T72 D-1): the wrapper kills the tunnel, confirms the 401 and
 # returns to idle, waiting for a new pairing code.
+# T73: the AI runtime dir is writable but optional ("-": ignored when
+# missing), and the AI token never outlives the service (ExecStopPost;
+# "-": a failed rm never marks the unit failed).
 setup_unit() {
   cat > "$UNIT_FILE" << 'UNIT'
 [Unit]
@@ -226,7 +248,8 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
-ReadWritePaths=/var/lib/litgui-tunnel /var/lib/litgui-pair
+ReadWritePaths=/var/lib/litgui-tunnel /var/lib/litgui-pair -/run/litgui-ai
+ExecStopPost=-/bin/rm -f /run/litgui-ai/token
 RuntimeDirectory=litgui-tunnel
 RuntimeDirectoryMode=0755
 RuntimeDirectoryPreserve=yes
@@ -256,6 +279,7 @@ main() {
   setup_api_base
   setup_wrapper
   setup_pair_dir
+  setup_ai_runtime
   setup_unit
   # -- 6. Completion marker -----------------------------------------
   echo "plugininstallend"

@@ -20,6 +20,11 @@
 # the device beyond the plan's limit) stops the tunnel and KEEPS
 # identity; the wrapper polls at the server's Retry-After (clamped
 # 60-3600 s) and resumes on the next 200. It is never a revoke.
+# T73 P1 (§4.2): a token 200's AI fields are written, validated, to
+# /run/litgui-ai/token (0640 litgui-tunnel:volumio, for the LitGUI
+# plugin) and cleared on every path that ends their validity. Optional
+# to the tunnel: any failure disables AI for the run and never touches
+# TOKEN_RESULT, cloudflared or the status file.
 #
 # Structure (T72): every phase is a function and main() runs them.
 # main() only runs when this file is EXECUTED; sourcing it (the
@@ -61,6 +66,12 @@ LEGACY_API_BASE_FILE="$STATE_DIR/api-base"
 # deviceId mapping from registration until a TERMINAL claim result.
 CLAIM_FILE="$STATE_DIR/claim"
 BOOT_ID_FILE="/proc/sys/kernel/random/boot_id"
+# T73 P1 (§4.2): the AI runtime dir (tmpfiles: 2750 litgui-tunnel:volumio,
+# setgid so the file inherits group volumio) and the token file the
+# plugin reads: "<exp> <aiToken> <aiRouteKey> <aiRouteKeyNext> <aiOwner>
+# <aiPairEpoch> <aiIat>".
+AI_DIR="/run/litgui-ai"
+AI_TOKEN_FILE="$AI_DIR/token"
 # T72 R-a: recheck every 14 min so "remote sessions end within 15
 # minutes" holds including HTTP + stop time; an inconclusive recheck
 # retries after RECHECK_RETRY instead of a full interval.
@@ -107,6 +118,10 @@ CF_PID=""
 CONN_EPOCH=""
 NEW_EPOCH=""
 TOKEN_RESULT=""
+# T73: 1 once an AI token write failed this run (AI off until restart);
+# the failure is logged once.
+AI_DISABLED=""
+AI_LOGGED=""
 # 1 when a token 503 carries a top-level "bound": true (authenticated:
 # key bound, tunnel not provisioned yet -- contract C3).
 TOKEN_BOUND=""
@@ -455,6 +470,68 @@ durable_rm() {
   fsync_path "$(dirname "$1")"
 }
 
+# -- T73 P1: AI token file (§4.2) -----------------------------------------
+# Every command runs inside an if (set -e never fires here) and both
+# functions always return 0: the tunnel, TOKEN_RESULT and status.json are
+# never affected by the AI path.
+ai_disable() {
+  AI_DISABLED=1
+  if [ -z "$AI_LOGGED" ]; then
+    AI_LOGGED=1
+    log "$1 -- AI playlists disabled until the service restarts (tunnel unaffected)"
+  fi
+  return 0
+}
+
+ai_clear() {
+  if [ -e "$AI_TOKEN_FILE" ] || [ -L "$AI_TOKEN_FILE" ]; then
+    if ! rm -f -- "$AI_TOKEN_FILE" 2>/dev/null; then
+      ai_disable ai-dir-unusable
+    fi
+  fi
+  return 0
+}
+
+# After json_parse of a token 200 (the AI keys requested): write the
+# validated fields, else clear. aiToken: three base64url segments <= 2048
+# bytes; aiTokenExp in (now, now+3600]; route keys 64 hex; aiOwner a
+# UUID; aiPairEpoch / aiIat integers. mktemp in the dir (exclusive, same
+# filesystem) -> chmod 0640 -> write -> mv -fT onto token.
+ai_write() {
+  local tok exp key keyn owner pe iat tmp
+  if [ -n "$AI_DISABLED" ]; then ai_clear; return 0; fi
+  tok="$(json_str_raw aiToken)"
+  key="$(json_str_raw aiRouteKey)"
+  keyn="$(json_str_raw aiRouteKeyNext)"
+  owner="$(json_str_raw aiOwner)"
+  exp=""; pe=""; iat=""
+  if [ "${JT[aiTokenExp]:-}" = number ]; then exp="${JR[aiTokenExp]}"; fi
+  if [ "${JT[aiPairEpoch]:-}" = number ]; then pe="${JR[aiPairEpoch]}"; fi
+  if [ "${JT[aiIat]:-}" = number ]; then iat="${JR[aiIat]}"; fi
+  wall_now
+  if ! [[ "$tok" =~ ^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$ ]] || [ "${#tok}" -gt 2048 ] ||
+     ! [[ "$exp" =~ ^[1-9][0-9]{0,11}$ ]] || [ "$exp" -le "$WALL" ] || [ "$exp" -gt $(( WALL + 3600 )) ] ||
+     ! [[ "$key" =~ ^[0-9a-f]{64}$ ]] || ! [[ "$keyn" =~ ^[0-9a-f]{64}$ ]] ||
+     ! [[ "$owner" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] ||
+     ! [[ "$pe" =~ ^(0|[1-9][0-9]{0,15})$ ]] || ! [[ "$iat" =~ ^(0|[1-9][0-9]{0,15})$ ]]; then
+    ai_clear
+    return 0
+  fi
+  if tmp="$(mktemp "$AI_DIR/.token.XXXXXX" 2>/dev/null)"; then
+    if chmod 0640 -- "$tmp" 2>/dev/null &&
+       printf '%s %s %s %s %s %s %s\n' "$exp" "$tok" "$key" "$keyn" "$owner" "$pe" "$iat" 2>/dev/null > "$tmp" &&
+       mv -fT -- "$tmp" "$AI_TOKEN_FILE" 2>/dev/null; then
+      return 0
+    fi
+    rm -f -- "$tmp" 2>/dev/null || true
+    ai_disable ai-token-write-failed
+  else
+    ai_disable ai-dir-unusable
+  fi
+  ai_clear
+  return 0
+}
+
 # Wall-clock seconds into WALL; boot id into BOOT ("" if unknown).
 wall_now() { WALL="$(date +%s)"; }
 boot_id() { BOOT=""; read -r BOOT < "$BOOT_ID_FILE" 2>/dev/null || BOOT=""; }
@@ -698,6 +775,7 @@ load_api_base() {
 # leaves "unclaimed" (which re-registers anyway). Local state only:
 # never called on an ambiguous server signal.
 clear_identity() {
+  ai_clear
   # (a directory planted at one of these names must not abort the reset)
   rm -f -- "$CLAIMED_FLAG" "$FETCHED_FLAG" "$CLAIM_FILE" "$DEVICE_ID_FILE" "$STORE_FILE" 2>/dev/null ||
     log "WARNING: could not remove every identity file"
@@ -743,6 +821,7 @@ check_origin() {
   local prev=""
   if [ -f "$ORIGIN_FILE" ]; then read -r prev < "$ORIGIN_FILE" || prev=""; fi
   if [ "$prev" != "$API_BASE" ]; then
+    ai_clear
     origin_decide "$prev"
     if ! write_file_durable "$ORIGIN_FILE" "$API_BASE"; then
       log "ERROR: could not persist the API origin"
@@ -1158,6 +1237,8 @@ take_code() {
 
 claim_gate() {
   local backoff=5 code="" code_at=0
+  # T73 §4.2: no AI token while unpaired (idle)
+  ai_clear
   # A claim record left by an earlier run is resumed BEFORE any
   # pairable status is published.
   if claim_load; then
@@ -1301,15 +1382,20 @@ handle_token_response() {
   case "$HTTP_CODE" in
     200)
       local tok
-      if ! json_parse "$HTTP_BODY" tunnelToken name connEpoch; then
+      if ! json_parse "$HTTP_BODY" tunnelToken name connEpoch \
+          aiToken aiTokenExp aiRouteKey aiRouteKeyNext aiOwner aiPairEpoch aiIat; then
         TOKEN_RESULT=malformed
+        ai_clear
         return 0
       fi
       tok="$(json_str_raw tunnelToken)"
       if ! [[ "$tok" =~ ^[A-Za-z0-9+/=_.-]+$ ]] || [ "${#tok}" -gt 8192 ]; then
         TOKEN_RESULT=malformed
+        ai_clear
         return 0
       fi
+      # T73: the AI fields (fail-soft: never changes TOKEN_RESULT)
+      ai_write
       TUNNEL_TOKEN="$tok"
       DEVICE_NAME="$(json_str_raw name)"
       if [ "${JT[connEpoch]:-}" = number ] && [[ "${JR[connEpoch]}" =~ ^(0|[1-9][0-9]{0,17})$ ]]; then
@@ -1319,6 +1405,7 @@ handle_token_response() {
       ;;
     401)
       if [ -f "$FETCHED_FLAG" ]; then TOKEN_RESULT=revoked; else TOKEN_RESULT=unauth; fi
+      ai_clear
       ;;
     503)
       TOKEN_RESULT=retry
@@ -1331,6 +1418,7 @@ handle_token_response() {
       ;;
     402)
       TOKEN_RESULT=other
+      ai_clear
       if json_parse "$HTTP_BODY" lapsed code && [ "${JT[lapsed]:-}" = true ] && [ "${JT[code]:-}" = string ]; then
         TOKEN_RESULT=lapsed
         if json_str_is code subscription_required; then LAPSED_CODE=subscription_required
@@ -1739,6 +1827,8 @@ main() {
   status_write starting "service starting"
   # Response / signing temp dirs left by a run killed mid-request.
   rm -rf -- "$RUN_DIR"/.http.* "$RUN_DIR"/.sig.* 2>/dev/null || true
+  # T73 §4.2: the AI token never outlives this process (before the first fetch).
+  trap 'ai_clear || true' EXIT
   ensure_cloudflared
   load_api_base
   check_origin
