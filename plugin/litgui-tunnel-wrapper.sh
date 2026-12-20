@@ -122,6 +122,8 @@ TOKEN_RESULT=""
 # the failure is logged once.
 AI_DISABLED=""
 AI_LOGGED=""
+# T73 P8: 1 once an aiTokenExp outside (now, now+3600] by this device's clock was logged.
+AI_CLOCK_LOGGED=""
 # 1 when a token 503 carries a top-level "bound": true (authenticated:
 # key bound, tunnel not provisioned yet -- contract C3).
 TOKEN_BOUND=""
@@ -509,8 +511,18 @@ ai_write() {
   if [ "${JT[aiPairEpoch]:-}" = number ]; then pe="${JR[aiPairEpoch]}"; fi
   if [ "${JT[aiIat]:-}" = number ]; then iat="${JR[aiIat]}"; fi
   wall_now
+  if [[ "$exp" =~ ^[1-9][0-9]{0,11}$ ]] && { [ "$exp" -le "$WALL" ] || [ "$exp" -gt $(( WALL + 3600 )) ]; }; then
+    # a well-formed expiry this device's clock can't place: say so once (the usual cause is a
+    # wrong system clock), then clear like any invalid field
+    if [ -z "$AI_CLOCK_LOGGED" ]; then
+      AI_CLOCK_LOGGED=1
+      log "ai-token-clock: aiTokenExp is outside (now, now+3600] by this device's clock -- AI token not written (check the system time)"
+    fi
+    ai_clear
+    return 0
+  fi
   if ! [[ "$tok" =~ ^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$ ]] || [ "${#tok}" -gt 2048 ] ||
-     ! [[ "$exp" =~ ^[1-9][0-9]{0,11}$ ]] || [ "$exp" -le "$WALL" ] || [ "$exp" -gt $(( WALL + 3600 )) ] ||
+     ! [[ "$exp" =~ ^[1-9][0-9]{0,11}$ ]] ||
      ! [[ "$key" =~ ^[0-9a-f]{64}$ ]] || ! [[ "$keyn" =~ ^[0-9a-f]{64}$ ]] ||
      ! [[ "$owner" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] ||
      ! [[ "$pe" =~ ^(0|[1-9][0-9]{0,15})$ ]] || ! [[ "$iat" =~ ^(0|[1-9][0-9]{0,15})$ ]]; then

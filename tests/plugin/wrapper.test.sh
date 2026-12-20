@@ -2524,6 +2524,18 @@ case_t73_ai_mint_failure_and_invalid_fields_clear() {
   check "no AI failure logged for invalid fields (not a write failure)" eval '! log_has "AI playlists disabled"'
 }
 
+case_t73_ai_exp_clock_window_logged_once() {
+  ctl ai '{"mode":"on","fields":{"aiTokenExp":9999999999}}' > /dev/null
+  pair_running || { bad "setup pair"; return; }
+  check "token loop runs, several rechecks" wait_for 40 reqs_at_least token 4 200
+  check "no token file (expiry outside the device clock's window)" ai_file_absent
+  check "logged exactly once across the rechecks" eval '[ "$(grep -c "ai-token-clock" "$T/wrapper.log")" = 1 ]'
+  check "not an AI write failure (AI stays enabled for the run)" eval '! log_has "AI playlists disabled"'
+  ctl ai '{"mode":"on"}' > /dev/null
+  check "a good expiry is written again" wait_for 40 ai_file_valid
+  check "tunnel unaffected" tunnel_ok
+}
+
 t73_unusable_dir() {  # <description> <prepare>
   eval "$2"
   pair_running || { bad "$1: tunnel did not start"; return; }
@@ -2731,6 +2743,7 @@ ALL_CASES=(
   t73_ai_exit_trap_before_first_fetch
   t73_ai_clear_paths
   t73_ai_origin_change_clears
+  t73_ai_exp_clock_window_logged_once
 )
 
 CASES=("$@")
