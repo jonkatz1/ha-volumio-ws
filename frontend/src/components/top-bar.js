@@ -713,7 +713,7 @@ class VolumioTopBar extends LitElement {
 
   _selectDevice(configEntryId) {
     this._deviceMenuOpen = false;
-    if (configEntryId === this.activeDeviceId) return;
+    // Sent for the active device too: picking it is an explicit choice.
     this.dispatchEvent(new CustomEvent("volumio-device-change", {
       detail: { config_entry_id: configEntryId },
       bubbles: true,

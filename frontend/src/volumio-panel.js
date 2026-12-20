@@ -1961,10 +1961,20 @@ class VolumioPanel extends LitElement {
   async _onDeviceChange(e) {
     const configEntryId = e?.detail?.config_entry_id;
     if (!configEntryId) return;
-    if (configEntryId === this._activeDeviceId) return;
-    // Adapter handles unsubscribe/resubscribe and fires onDevicesChange,
+    // Forwarded even for the active device: the adapter records it as the
+    // user's pick (kept while offline, saved) without resubscribing.
+    // Otherwise it handles unsubscribe/resubscribe and fires onDevicesChange,
     // which our listener picks up to call _onActiveDeviceSwitched().
     await this._adapter.setDevice(configEntryId);
+  }
+
+  /**
+   * Service caller bound to a device (default: the active one now). A
+   * multi-step command uses one for every step, so a device switch
+   * mid-command (HA live fallback) cannot send its later steps elsewhere.
+   */
+  _deviceCaller(deviceId = this._adapter.getActiveDeviceId()) {
+    return (service, data = {}) => this._adapter.call(service, data, deviceId);
   }
 
   /**
@@ -2908,9 +2918,10 @@ class VolumioPanel extends LitElement {
       }
       return;
     }
+    const call = this._deviceCaller();
     try {
       for (const t of tracks) {
-        await this._callService("queue_add", {
+        await call("queue_add", {
           uri: t.uri,
           title: t.title || "",
           service: t.service || this._browseContext?.service || "",
@@ -2943,6 +2954,7 @@ class VolumioPanel extends LitElement {
     this._queueConfirmClear = false;
     const s = this._adapter.getState();
     const wasPlaying = s.state === "playing" || s.state === "paused";
+    const call = this._deviceCaller();
 
     try {
       if (wasPlaying && s.uri) {
@@ -2954,10 +2966,10 @@ class VolumioPanel extends LitElement {
           album: s.album,
           service: s.source,
         };
-        await this._callService("queue_clear", {});
-        await this._callService("replace_and_play", currentTrack);
+        await call("queue_clear", {});
+        await call("replace_and_play", currentTrack);
       } else {
-        await this._callService("queue_clear", {});
+        await call("queue_clear", {});
       }
       this._refreshQueue();
       this._showToast("Queue cleared");
@@ -2987,8 +2999,11 @@ class VolumioPanel extends LitElement {
   /** Fetch queue via service call and force Lit re-render with new reference. */
   async _refreshQueue() {
     if (!this._adapter.ready) return;
+    const deviceId = this._adapter.getActiveDeviceId();
     try {
-      const result = await this._adapter.call("queue_get");
+      const result = await this._adapter.call("queue_get", {}, deviceId);
+      // Switched devices meanwhile: this queue belongs to the previous one.
+      if (this._adapter.getActiveDeviceId() !== deviceId) return;
       if (result?.response?.queue) {
         this._queue = result.response.queue.filter(Boolean);
       }
@@ -3002,11 +3017,12 @@ class VolumioPanel extends LitElement {
   async _onQueueRemove(e, index) {
     e.stopPropagation();
     const removed = this._queue[index];
+    const deviceId = this._adapter.getActiveDeviceId();
     try {
-      await this._callService("queue_remove", { index });
+      await this._adapter.call("queue_remove", { index }, deviceId);
       this._refreshQueue();
       this._showToast("Removed from queue", "undo_queue_remove");
-      this._toastUndoData = { item: removed, index };
+      this._toastUndoData = { item: removed, index, deviceId };
     } catch (err) {
       console.error("[volumio-panel] Queue remove failed:", err);
     }
@@ -3196,6 +3212,8 @@ class VolumioPanel extends LitElement {
     const { action, playlist } = e.detail;
     const item = this._ctxTarget;
     if (!item) return;
+    const deviceId = this._adapter.getActiveDeviceId();
+    const call = this._deviceCaller(deviceId);
 
     try {
       switch (action) {
@@ -3232,7 +3250,7 @@ class VolumioPanel extends LitElement {
           const currentPos = this._adapter.getState().queuePosition ?? -1;
           const startIdx = this._queue.length; // first new track lands here
           for (const t of tracks) {
-            await this._callService("queue_add", {
+            await call("queue_add", {
               uri: t.uri,
               title: t.title || "",
               service: t.service || this._browseContext?.service || "",
@@ -3249,7 +3267,7 @@ class VolumioPanel extends LitElement {
             // appends; earlier moves don't change indices >= startIdx + i).
             const from = startIdx + i;
             if (from > target) {
-              await this._callService("queue_move", { from_index: from, to_index: target });
+              await call("queue_move", { from_index: from, to_index: target });
             }
             target += 1;
           }
@@ -3284,8 +3302,8 @@ class VolumioPanel extends LitElement {
           if (playlist === "__new__") {
             const name = prompt("New playlist name:");
             if (name) {
-              await this._callService("playlist_create", { name });
-              await this._callService("playlist_add_track", {
+              await call("playlist_create", { name });
+              await call("playlist_add_track", {
                 name,
                 uri: item.uri,
                 service: item.service || "",
@@ -3390,10 +3408,10 @@ class VolumioPanel extends LitElement {
 
         case "remove":
           if (item.context === "queue" && item.index != null) {
-            await this._callService("queue_remove", { index: item.index });
+            await call("queue_remove", { index: item.index });
             this._refreshQueue();
             this._showToast("Removed from queue", "undo_queue_remove");
-            this._toastUndoData = { item, index: item.index };
+            this._toastUndoData = { item, index: item.index, deviceId };
           }
           break;
 
@@ -3445,8 +3463,14 @@ class VolumioPanel extends LitElement {
 
   async _onToastUndo(e) {
     const { action } = e.detail;
-    if (action === "undo_queue_remove" && this._toastUndoData) {
-      const { item, index } = this._toastUndoData;
+    // Undo goes to the device the item was removed from, and only while its
+    // queue is the one shown (insertIndex below reads it).
+    if (
+      action === "undo_queue_remove" &&
+      this._toastUndoData?.deviceId === this._adapter.getActiveDeviceId()
+    ) {
+      const { item, index, deviceId } = this._toastUndoData;
+      const call = this._deviceCaller(deviceId);
       try {
         // Capture the queue length BEFORE queue_add — this is where the
         // newly added item will land server-side. Reading this._queue.length
@@ -3454,7 +3478,7 @@ class VolumioPanel extends LitElement {
         // service call, which can read N+1 instead of N and cause the move
         // to fail or move the wrong item. (T39 / A6)
         const insertIndex = this._queue.length;
-        await this._callService("queue_add", {
+        await call("queue_add", {
           uri: item.uri,
           title: item.title || item.name || "",
           service: item.service || "",
@@ -3464,7 +3488,7 @@ class VolumioPanel extends LitElement {
         });
         // Move it back to its original position if it isn't already there.
         if (index < insertIndex) {
-          await this._callService("queue_move", { from_index: insertIndex, to_index: index });
+          await call("queue_move", { from_index: insertIndex, to_index: index });
         }
         this._refreshQueue();
       } catch (err) {

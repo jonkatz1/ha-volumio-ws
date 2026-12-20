@@ -174,6 +174,9 @@ export class HAAdapter {
     this._initInFlight = null;
     // Device the user picked via setDevice this session; never auto-switched away from.
     this._explicitDeviceId = null;
+    // Bumped on every queue (un)subscribe: pushes, subscription handles and
+    // queue_get responses from a superseded subscription are dropped.
+    this._queueGen = 0;
   }
 
   // ── Lifecycle ──────────────────────────────────────────────
@@ -311,7 +314,7 @@ export class HAAdapter {
     this._explicitDeviceId = device.config_entry_id;
     writeSelectedDevice(device.config_entry_id);
 
-    if (device === this._activeDevice) return;
+    if (device.config_entry_id === this._configEntryId) return;
     await this._switchDevice(device);
   }
 
@@ -338,10 +341,12 @@ export class HAAdapter {
    * Call a volumio_ws service. Handles domain and config_entry_id automatically.
    * @param {string} name - Service name without domain prefix (e.g. "queue_add")
    * @param {object} data - Service data without config_entry_id
+   * @param {string} [configEntryId] - Target device; defaults to the active
+   *   one. Multi-step commands pass the device they started on.
    * @returns {Promise<object>} Service response
    */
-  async call(name, data = {}) {
-    if (!this._hass || !this._configEntryId) {
+  async call(name, data = {}, configEntryId = this._configEntryId) {
+    if (!this._hass || !configEntryId) {
       throw new Error(`Adapter not ready: call(${name})`);
     }
     return await this._hass.connection.sendMessagePromise({
@@ -349,8 +354,8 @@ export class HAAdapter {
       domain: "volumio_ws",
       service: name,
       service_data: {
-        config_entry_id: this._configEntryId,
         ...data,
+        config_entry_id: configEntryId,
       },
       return_response: true,
     });
@@ -684,19 +689,15 @@ export class HAAdapter {
     );
     const active = this._chooseDevice(current || saved);
 
-    const previousQueueDeviceId = this._configEntryId;
-    this._applyDevice(active || null);
-
-    // Re-subscribe queue if the active device changed (or this is the
-    // first time we have one).
-    if (this._configEntryId !== previousQueueDeviceId) {
-      this._unsubscribeQueue();
-      if (this._configEntryId) {
-        await this._subscribeQueue();
-      }
+    // A different device (or the first one): same path as a live switch,
+    // so listeners hear about it before the new queue arrives.
+    if ((active?.config_entry_id ?? null) !== this._configEntryId) {
+      await this._switchDevice(active);
+      return;
     }
 
-    // Notify listeners. State first (entity may now resolve), then devices.
+    // Same device: pick up its refreshed record, then notify.
+    this._applyDevice(active);
     const next = this._normalize();
     this._lastState = next;
     this._fireState(next);
@@ -705,19 +706,20 @@ export class HAAdapter {
 
   async _subscribeQueue() {
     if (this._queueUnsub || !this._hass || !this._configEntryId) return;
+    const gen = ++this._queueGen;
+    const live = () => gen === this._queueGen;
     const cei = this._configEntryId;
     try {
       const unsub = await this._hass.connection.subscribeMessage(
         (msg) => {
-          if (msg.queue) {
+          if (live() && msg.queue) {
             this._notifyQueue([...msg.queue]);
           }
         },
         { type: "volumio_ws/subscribe_queue", config_entry_id: cei }
       );
-      // Switched devices while subscribing: drop the stale subscription
-      // (the switch started its own).
-      if (this._configEntryId !== cei) {
+      // Superseded while subscribing (device switch, disconnect): drop it.
+      if (!live()) {
         if (typeof unsub === "function") unsub();
         return;
       }
@@ -725,13 +727,13 @@ export class HAAdapter {
     } catch (err) {
       console.warn("[ha-adapter] Queue subscription failed:", err);
     }
-    if (this._configEntryId !== cei) return;
+    if (!live()) return;
 
     // Belt-and-suspenders: also fetch queue via service call so the
     // panel has data immediately even if the push hasn't fired yet.
     try {
-      const result = await this.call("queue_get");
-      if (result?.response?.queue) {
+      const result = await this.call("queue_get", {}, cei);
+      if (live() && result?.response?.queue) {
         this._notifyQueue([...result.response.queue]);
       }
     } catch {
@@ -740,6 +742,7 @@ export class HAAdapter {
   }
 
   _unsubscribeQueue() {
+    this._queueGen++;
     if (this._queueUnsub) {
       if (typeof this._queueUnsub === "function") {
         this._queueUnsub();

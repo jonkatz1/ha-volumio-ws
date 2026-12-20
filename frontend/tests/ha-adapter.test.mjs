@@ -3,55 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { HAAdapter } from "../src/adapters/ha-adapter.js";
-
-const KEY = "volumio-selected-device";
-
-// localStorage shim that records every write.
-const storage = {
-  map: new Map(),
-  writes: [],
-  reset(saved) {
-    this.map = new Map(saved ? [[KEY, saved]] : []);
-    this.writes = [];
-  },
-  getItem(k) {
-    return this.map.has(k) ? this.map.get(k) : null;
-  },
-  setItem(k, v) {
-    this.writes.push(["set", k, v]);
-    this.map.set(k, String(v));
-  },
-  removeItem(k) {
-    this.writes.push(["remove", k]);
-    this.map.delete(k);
-  },
-};
-Object.defineProperty(globalThis, "localStorage", {
-  value: storage,
-  configurable: true,
-  writable: true,
-});
-
-const A = { config_entry_id: "a", name: "Office", entity_id: "media_player.office", volumio_url: "http://a:3000" };
-const B = { config_entry_id: "b", name: "Living Room", entity_id: "media_player.living_room", volumio_url: "http://b:3000" };
-const C = { config_entry_id: "c", name: "Kitchen", entity_id: "media_player.kitchen", volumio_url: "http://c:3000" };
-const ENTITY = { a: A.entity_id, b: B.entity_id, c: C.entity_id };
-
-// { a: "unavailable", b: "playing" } → hass.states; a missing key = entity not in hass.states.
-// Each media_player comes with its quality sensors (normalizeState reads them).
-function states(map) {
-  const out = {};
-  for (const [id, state] of Object.entries(map)) {
-    out[ENTITY[id]] = { state, attributes: { media_title: `${id} track` } };
-    const base = ENTITY[id].replace("media_player.", "");
-    for (const suffix of ["track_type", "sample_rate", "bit_depth", "channels"]) {
-      out[`sensor.${base}_${suffix}`] = { state: "unknown", attributes: {} };
-    }
-  }
-  return out;
-}
-
-const flush = () => new Promise((r) => setImmediate(r));
+import { KEY, storage, A, B, C, states, flush, slowHass, settle } from "./helpers/fake-hass.mjs";
 
 async function load({ devices, saved, initial }) {
   storage.reset(saved);
@@ -235,4 +187,95 @@ test("refreshDevices applies the same rules after entries are added or removed",
   assert.deepEqual(s.log.subscribes, ["b", "c"]);
   assert.equal(storage.getItem(KEY), "a");
   assert.deepEqual(storage.writes, []);
+});
+
+// ── Overlapping queue responses (delayed subscriptions / queue_get) ──
+
+test("queue: a late push or queue_get reply from the previous device never reaches listeners", async () => {
+  storage.reset();
+  const h = slowHass([A, B, C]);
+  const adapter = new HAAdapter();
+  let queue = null;
+  adapter.onQueueChange((q) => { queue = q; });
+  await settle(adapter, h, { a: "playing", b: "playing", c: "playing" }, ["a1"]);
+  assert.deepEqual(queue, ["a1"]);
+
+  // A → B: B subscribes, its queue_get is still in flight when the user moves on to C.
+  adapter.setDevice("b");
+  await flush();
+  const subB = h.subs.at(-1);
+  subB.release();
+  await flush();
+  const getB = h.pending("queue_get").at(-1);
+  assert.equal(getB.cei, "b");
+
+  adapter.setDevice("c");
+  await flush();
+  h.subs.at(-1).release();
+  await flush();
+  h.pending("queue_get").at(-1).reply({ queue: ["c1"] });
+  await flush();
+  assert.deepEqual(queue, ["c1"]);
+
+  getB.reply({ queue: ["b-late"] }); // B's reply lands after C's
+  subB.push(["b-push"]); // and a push B sent before its unsubscribe took effect
+  h.subs[0].push(["a-push"]);
+  await flush();
+  assert.deepEqual(queue, ["c1"]);
+});
+
+test("queue: B→C→B with subscriptions resolving out of order keeps exactly one live subscription", async () => {
+  storage.reset();
+  const h = slowHass([A, B, C]);
+  const adapter = new HAAdapter();
+  await settle(adapter, h, { a: "playing", b: "playing", c: "playing" });
+
+  adapter.setDevice("b");
+  adapter.setDevice("c");
+  adapter.setDevice("b");
+  await flush();
+  const [, b1, c, b2] = h.subs;
+  assert.deepEqual([b1.cei, c.cei, b2.cei], ["b", "c", "b"]);
+
+  b2.release();
+  await flush();
+  b1.release();
+  c.release();
+  await flush();
+
+  const live = () => h.subs.filter((s) => s.released && !s.unsubscribed);
+  assert.deepEqual(live(), [b2]);
+  adapter.disconnect();
+  assert.deepEqual(live(), []);
+});
+
+test("refresh-driven switch notifies listeners before the new device's first queue arrives", async () => {
+  storage.reset();
+  const h = slowHass([A, B]);
+  const adapter = new HAAdapter();
+  // Mirrors the panel: a device switch clears the shown queue.
+  let queue = null;
+  let activeId = "";
+  adapter.onDevicesChange((p) => {
+    if (activeId && p.activeId !== activeId) queue = [];
+    activeId = p.activeId || "";
+  });
+  adapter.onQueueChange((q) => { queue = q; });
+  await settle(adapter, h, { a: "playing", b: "playing" }, ["a1"]);
+  assert.deepEqual(queue, ["a1"]);
+
+  // A's entry is removed; refresh lands on B.
+  h.devices = [B];
+  const refreshed = adapter.refreshDevices();
+  await flush();
+  const subB = h.subs.at(-1);
+  assert.equal(subB.cei, "b");
+  subB.release();
+  await flush();
+  subB.push(["b1"]); // HA sends the current queue right after subscribing
+  h.pending("queue_get").at(-1).reply({ queue: ["b1"] });
+  await refreshed;
+  await flush();
+  assert.equal(activeId, "b");
+  assert.deepEqual(queue, ["b1"]);
 });

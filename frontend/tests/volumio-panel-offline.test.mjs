@@ -5,24 +5,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import "../src/volumio-panel.js";
+import { A, B, bare } from "./helpers/fake-hass.mjs";
 
 const Panel = customElements.get("volumio-panel");
 
-const A = { config_entry_id: "a", name: "Office", entity_id: "media_player.office" };
-const B = { config_entry_id: "b", name: "Living Room", entity_id: "media_player.living_room" };
-
-// Bare instance (no constructor, no Lit lifecycle): own data properties
-// shadow the reactive accessors.
-function panel(fields) {
-  const p = Object.create(Panel.prototype);
-  for (const [k, v] of Object.entries(fields)) {
-    Object.defineProperty(p, k, { value: v, writable: true, configurable: true });
-  }
-  return p;
-}
-
 function haPanel({ devices, active, state, shadowRoot = null }) {
-  return panel({
+  return bare(Panel, {
     shadowRoot,
     _mode: "ha",
     _activeView: "now-playing",
