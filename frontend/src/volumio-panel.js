@@ -1348,7 +1348,7 @@ class VolumioPanel extends LitElement {
         ?open=${this._aiOpen}
         mode=${this._mode}
         .adapter=${this._adapter}
-        .track=${{ title: s.title, artist: s.artist, uri: s.uri, position: s.queuePosition }}
+        .track=${{ title: s.title, artist: s.artist, album: s.album, service: s.source, uri: s.uri, position: s.queuePosition }}
         api-base=${(this._cloudStatus && this._cloudStatus.apiBase) || ""}
         @litgui-ai-close=${() => { this._aiOpen = false; }}
       ></litgui-ai-sheet>

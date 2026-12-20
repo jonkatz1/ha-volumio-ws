@@ -114,8 +114,23 @@ const LIVE = new Set(["planning", "searching", "choosing"]);
 
 /** §3.2 marker: hex(sha256(salt ‖ uri))[0:12], WebCrypto (a secure context: the cloud shell). */
 export async function markerOf(salt, uri) {
-  const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(salt + uri));
-  return Array.from(new Uint8Array(d), (b) => b.toString(16).padStart(2, "0")).join("").slice(0, 12);
+  return (await sha256hex(salt + uri)).slice(0, 12);
+}
+
+async function sha256hex(s) {
+  const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
+  return Array.from(new Uint8Array(d), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/**
+ * P22: the seed marker a build carries, bound to the item the sheet DISPLAYED:
+ * hex(sha256("litgui-ai-seed-v1" 0 salt 0 position 0 uri 0 source 0 title 0 artist 0 album))[0:12],
+ * with the status salt. The plugin recomputes it from the item playing at Build; any difference (a
+ * same-URI source change, retitled metadata) is seed_changed.
+ */
+export async function seedMarkerOf(salt, track) {
+  const parts = ["litgui-ai-seed-v1", salt, track.position, track.uri, track.service, track.title, track.artist, track.album];
+  return (await sha256hex(parts.map((p) => (p === undefined || p === null ? "" : String(p))).join("\u0000"))).slice(0, 12);
 }
 
 /**
@@ -209,9 +224,14 @@ export class AiSession {
     const cur = f.ok && f.data.radio && f.data.radio.current;
     const ok = !!cur && cur.position === track.position && typeof cur.salt === "string" &&
       (await markerOf(cur.salt, track.uri)) === cur.marker;
+    const marker = ok ? await seedMarkerOf(cur.salt, track) : null;
     if (seq !== this.seedSeq) return;
     if (!ok) return this._set({ seedPending: null, message: errorCopy("seed_changed") });
-    this._set({ seedPending: null, seed: { marker: cur.marker, title: track.title, artist: track.artist || "", position: track.position, uri: track.uri }, message: "" });
+    this._set({
+      seedPending: null,
+      seed: { marker, title: track.title, artist: track.artist || "", album: track.album || "", service: track.service || "", position: track.position, uri: track.uri },
+      message: "",
+    });
   }
 
   clearSeed() {
@@ -396,7 +416,8 @@ export class AiSession {
 
   /** Build {prompt, count, useSeed}. */
   async build({ prompt, count, useSeed }) {
-    if (this.busy) return;
+    // P19: never while a starting-track confirmation is in flight (it would silently build without it)
+    if (this.busy || this.seedPending) return;
     this._set({ busy: true, message: "" });
     try {
       const f = await this._fresh();
@@ -404,7 +425,7 @@ export class AiSession {
       const s = f.data;
       // (an uncertain device still gets the request: it answers ai_uncertain itself, G3)
       if (useSeed && !this.seed) return this._set({ message: errorCopy("seed_changed") });
-      const seedMarker = useSeed ? this.seed.marker : null; // the confirmed marker, unchanged (P3)
+      const seedMarker = useSeed ? this.seed.marker : null; // the confirmed seed marker, unchanged (P3, P22)
       const fields = buildFields({ prompt, count, seedMarker }, s.gens);
       const r = await this._send({ op: "build", ...fields });
       if (r.ok) {

@@ -214,7 +214,7 @@ test("uncertainApplied: decided from gens; a build is never 'applied'", () => {
 test("R2-P3: the confirmed starting track's marker is sent unchanged; a changed track -> seed_changed, the seed is dropped and must be confirmed again", withEnv(async (env) => {
   env.start();
   const s = await consented(env);
-  const shown = { title: "Now Playing", artist: "Current Artist", uri: env.v.queue[0].uri, position: 0 };
+  const shown = { title: "Now Playing", artist: "Current Artist", album: "Current Album", service: "mpd", uri: env.v.queue[0].uri, position: 0 };
   await s.confirmSeed(shown);
   assert.ok(s.seed, "seed confirmed for the shown track");
   const marker = s.seed.marker;
@@ -295,7 +295,7 @@ function heldStatus(s) {
 test("R3-P9: another item put in the same queue slot while the confirmation is in flight -> no seed (the sheet shows A, the plugin plays B)", withEnv(async (env) => {
   env.start();
   const s = await consented(env);
-  const shownA = { title: "Now Playing", artist: "Current Artist", uri: env.v.queue[0].uri, position: 0 };
+  const shownA = { title: "Now Playing", artist: "Current Artist", album: "Current Album", service: "mpd", uri: env.v.queue[0].uri, position: 0 };
   const h = heldStatus(s);
   const confirming = s.confirmSeed(shownA);
   env.v.queue = [{ uri: "music-library/B.flac", service: "mpd", title: "Track B", artist: "Other" }]; // A -> B at index 0
@@ -308,7 +308,7 @@ test("R3-P9: another item put in the same queue slot while the confirmation is i
 test("R3-P9: unchecking, or the shown track changing, while the confirmation is in flight drops it", withEnv(async (env) => {
   env.start();
   const s = await consented(env);
-  const shown = { title: "Now Playing", artist: "Current Artist", uri: env.v.queue[0].uri, position: 0 };
+  const shown = { title: "Now Playing", artist: "Current Artist", album: "Current Album", service: "mpd", uri: env.v.queue[0].uri, position: 0 };
   let h = heldStatus(s);
   let confirming = s.confirmSeed(shown);
   s.clearSeed(); // the user unchecks
@@ -356,4 +356,47 @@ test("R3-P18: a Ready card that expired says 'no longer available' instead of re
   await s.refresh();
   assert.equal(s.view, "form");
   assert.equal(s.message, COPY.gone);
+}));
+
+// ── fix round 4 (T73-P1-R4: P19, P22) ────────────────────────────────────────
+
+const SHOWN = (env) => ({ title: "Now Playing", artist: "Current Artist", album: "Current Album", service: "mpd", uri: env.v.queue[0].uri, position: 0 });
+
+test("R4-P19: Build while the starting-track confirmation is in flight does nothing (it never sends useSeed:false); after it resolves the build carries the seed", withEnv(async (env) => {
+  env.start();
+  const s = await consented(env);
+  const sent = [];
+  const real = s.request;
+  s.request = (b) => { sent.push(b.op); return real(b); };
+  const h = heldStatus(s);
+  const confirming = s.confirmSeed(SHOWN(env));
+  await s.build({ prompt: "chill jazz", count: 10, useSeed: !!s.seed }); // what the sheet's Build would send now
+  assert.ok(!sent.includes("build"), "no build request while confirming");
+  assert.equal(s.view, "form");
+  h.open();
+  await confirming;
+  assert.ok(s.seed);
+  await s.build({ prompt: "chill jazz", count: 10, useSeed: !!s.seed });
+  await env.ai.job.done;
+  assert.deepEqual(env.steps[0].body.seed, { title: "Now Playing", artist: "Current Artist", album: "Current Album" });
+}));
+
+test("R4-P22: the confirmation binds source + displayed metadata — a same-URI source change or retitled item before Build -> seed_changed, no model call", withEnv(async (env) => {
+  env.start();
+  const s = await consented(env);
+  const cur = { ...env.v.queue[0] };
+  await s.confirmSeed(SHOWN(env));
+  assert.ok(s.seed);
+  env.v.queue = [{ ...cur, title: "Now Playing (Remastered)" }]; // same URI, position, source
+  await s.build({ prompt: "chill jazz", count: 10, useSeed: true });
+  await env.ai.job.done;
+  await s.refresh();
+  assert.equal(s.message, errorCopy("seed_changed"), "metadata changed");
+  env.v.queue = [cur];
+  await s.confirmSeed({ ...SHOWN(env), service: "upnp" }); // the sheet showed the same URI from another source
+  await s.build({ prompt: "chill jazz", count: 10, useSeed: true });
+  await env.ai.job.done;
+  await s.refresh();
+  assert.equal(s.message, errorCopy("seed_changed"), "source differs");
+  assert.equal(env.steps.length, 0);
 }));

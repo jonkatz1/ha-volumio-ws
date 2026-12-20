@@ -75,7 +75,10 @@ class LitguiAiSheet extends LitElement {
     const seed = this._session && (this._session.seed || this._session.seedPending);
     if (changed.has("track") && seed) {
       const t = this.track || {};
-      if (t.uri !== seed.uri || t.position !== seed.position) this._session.dropSeed();
+      if (t.uri !== seed.uri || t.position !== seed.position || (t.service || "") !== (seed.service || "") ||
+        (t.title || "") !== (seed.title || "") || (t.artist || "") !== (seed.artist || "") || (t.album || "") !== (seed.album || "")) {
+        this._session.dropSeed();
+      }
     }
   }
 
@@ -194,12 +197,12 @@ class LitguiAiSheet extends LitElement {
         <input type="checkbox" ?disabled=${!hasTrack || s.busy} .checked=${live(!!(s.seed || s.seedPending))} @change=${(e) => { if (e.target.checked) s.confirmSeed({ ...t }); else s.clearSeed(); }} />
         Use current track as a starting point
       </label>
-      ${s.seed ? html`<p class="track">${s.seed.title}${s.seed.artist ? html` · ${s.seed.artist}` : ""}</p>` : ""}
+      ${s.seed ? html`<p class="track">${s.seed.title}${s.seed.artist ? html` · ${s.seed.artist}` : ""}${s.seed.album ? html` · ${s.seed.album}` : ""}</p>` : ""}
       <div class="lengths" role="radiogroup" aria-label="Length">
         ${LENGTHS.map((n) => html`<button role="radio" aria-checked=${n === this._count} class=${n === this._count ? "on" : ""} @click=${() => { this._count = n; }}>${n}</button>`)}
       </div>
       <div class="actions">
-        <button class="primary" ?disabled=${s.busy || !this._prompt.trim()} @click=${() => s.build({ prompt: this._prompt, count: this._count, useSeed: !!s.seed })}>Build</button>
+        <button class="primary" ?disabled=${s.busy || !!s.seedPending || !this._prompt.trim()} @click=${() => s.build({ prompt: this._prompt, count: this._count, useSeed: !!s.seed })}>Build</button>
       </div>
     `;
   }
