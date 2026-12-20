@@ -185,6 +185,38 @@ test("'unknown' counts as available", async () => {
   assert.equal(s.adapter.getActiveDeviceId(), "b");
 });
 
+test("missing quality sensors (e.g. disabled) read as null instead of throwing", async () => {
+  storage.reset();
+  const adapter = new HAAdapter();
+  adapter.connect({
+    hass: {
+      // Only the media_player and one of its four quality sensors.
+      states: {
+        [A.entity_id]: { state: "playing", attributes: { media_title: "a track" } },
+        "sensor.office_sample_rate": { state: "44.1 kHz", attributes: {} },
+      },
+      connection: {
+        async sendMessagePromise(msg) {
+          if (msg.type === "volumio_ws/list_devices") return { devices: [A] };
+          return { response: { queue: [] } };
+        },
+        async subscribeMessage() {
+          return () => {};
+        },
+      },
+      callService: async () => {},
+    },
+    panel: {},
+  });
+  await flush();
+  const s = adapter.getState();
+  assert.equal(s.state, "playing");
+  assert.equal(s.samplerate, "44.1 kHz");
+  assert.equal(s.trackType, null);
+  assert.equal(s.bitdepth, null);
+  assert.equal(s.channels, null);
+});
+
 test("refreshDevices applies the same rules after entries are added or removed", async () => {
   const s = await load({ devices: [A, B], saved: "a", initial: { a: "unavailable", b: "playing" } });
   assert.equal(s.adapter.getActiveDeviceId(), "b");

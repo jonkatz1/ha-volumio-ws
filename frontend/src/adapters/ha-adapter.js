@@ -88,10 +88,11 @@ function normalizeState(entity, sensorBase, hass) {
     };
     for (const [key, suffix] of Object.entries(SENSOR_MAP)) {
       const sensorId = `sensor.${sensorBase}_${suffix}`;
-      const sensor = hass.states?.[sensorId];
+      // Missing sensor (e.g. disabled entity) = no value.
+      const value = hass.states?.[sensorId]?.state;
       sensors[key] =
-        sensor?.state !== "unknown" && sensor?.state !== "unavailable"
-          ? sensor.state
+        value != null && value !== "unknown" && value !== "unavailable"
+          ? value
           : null;
     }
   }
