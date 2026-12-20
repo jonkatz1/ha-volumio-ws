@@ -25,9 +25,10 @@ import { AiSession, COPY } from "../../frontend/src/utils/ai-flow.js";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "..", "..");
 const SITE = process.env.LITGUI_SITE_DIR || path.join(path.dirname(repoRoot), path.basename(repoRoot).replace(/^ha-volumio-ws/, "litgui-site"));
-// Pinned: the litgui-site tip this plugin round was built against (T73 P1 R3 brief: site d2332a1).
+// Pinned: the litgui-site tip this plugin round was built against (T73 P1 R5: site 5adf902, with the
+// radio.current.seed allowlist the P26 seeded-build test needs).
 // Override with LITGUI_SITE_REF to run against a newer site commit.
-const PINNED_SITE_REF = "d2332a1600bf38e2d7c87dda2b70a4cf473904a5";
+const PINNED_SITE_REF = "5adf90231bdb384958a26d800f6706bb98593269";
 const REF = process.env.LITGUI_SITE_REF || PINNED_SITE_REF;
 const DEPS = process.env.LITGUI_SITE_DEPS || SITE;
 if (!fs.existsSync(path.join(SITE, "tunnel-auth-worker", "worker.js"))) throw new Error(`no litgui-site checkout at ${SITE} (set LITGUI_SITE_DIR)`);
@@ -348,4 +349,26 @@ test("G3/70 via the route: post-rename fault on tab A's build; tab B's build rea
   await a.pump();
   assert.equal(a.view, "ready");
   assert.equal(env.steps.filter((x) => x.body.stage === "plan").length, 1, "exactly one job");
+}));
+
+// ── P26: the seed marker end to end ──────────────────────────────────────────
+
+test("R5-P26 via the route: a seeded build through the real AiSession.confirmSeed — the sheet's and the plugin's copies of the v2 seed marker agree through the Worker (which passes radio.current.seed)", withRoute(async (env) => {
+  await env.rconsent();
+  const s = new AiSession({ request: (body) => env.route(body), setTimer: () => ({}), clearTimer: () => {} });
+  await s.open();
+  assert.equal(s.view, "form");
+  const st = await env.rstatus();
+  assert.ok(st.radio.current.seed, "the Worker re-serialises the seed projection");
+  const q = env.v.queue[0];
+  assert.deepEqual(st.radio.current.seed, { uri: q.uri, service: q.service, title: q.title, artist: q.artist, album: q.album });
+  // the player shows a live-edited title: the seed is the plugin's projection regardless
+  await s.confirmSeed({ title: `${q.title} (live)`, artist: q.artist, uri: q.uri, position: 0 });
+  assert.ok(s.seed, s.message);
+  await s.build({ prompt: "chill jazz", count: 10, useSeed: true });
+  assert.ok(s.job, s.message);
+  await env.ai.job.done;
+  await s.refresh();
+  assert.equal(s.view, "ready", s.message);
+  assert.deepEqual(env.steps[0].body.seed, { title: q.title, artist: q.artist, album: q.album });
 }));
