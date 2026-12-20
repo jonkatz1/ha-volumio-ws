@@ -36,7 +36,6 @@ class LitguiAiSheet extends LitElement {
       apiBase: { type: String, attribute: "api-base" },
       _prompt: { state: true },
       _count: { state: true },
-      _useSeed: { state: true },
       _menu: { state: true },
       _tick: { state: true },
     };
@@ -51,7 +50,6 @@ class LitguiAiSheet extends LitElement {
     this.apiBase = "";
     this._prompt = "";
     this._count = DEFAULT_LENGTH;
-    this._useSeed = false;
     this._menu = false;
     this._tick = 0;
     this._session = null;
@@ -70,6 +68,12 @@ class LitguiAiSheet extends LitElement {
       } else if (!this.open && this._session) {
         this._session.close();
       }
+    }
+    // P3: a confirmed starting track that is no longer the one shown is dropped; the user confirms again
+    const seed = this._session && this._session.seed;
+    if (changed.has("track") && seed) {
+      const t = this.track || {};
+      if (t.uri !== seed.uri || t.position !== seed.position) this._session.dropSeed();
     }
   }
 
@@ -138,7 +142,8 @@ class LitguiAiSheet extends LitElement {
           ${msg}
           <div class="disclosure">
             ${DISCLOSURE.map((p) => {
-              const parts = p.text.split("{model}");
+              // the model is named only once the bake-off picked it; until then the sentence is neutral
+              const parts = DISCLOSURE_MODEL ? p.text.split("{model}") : [p.text.replace(", {model}", "")];
               return html`<p>${p.title ? html`<strong>${p.title}</strong> ` : ""}${parts[0]}${parts.length > 1 ? html`<a href="${DISCLOSURE_MODEL.url}" target="_blank" rel="noopener noreferrer">${DISCLOSURE_MODEL.name}</a>${parts[1]}` : ""}</p>`;
             })}
           </div>
@@ -180,15 +185,15 @@ class LitguiAiSheet extends LitElement {
         @input=${(e) => { this._prompt = e.target.value; }}
       ></textarea>
       <label class="seed">
-        <input type="checkbox" ?disabled=${!hasTrack} .checked=${this._useSeed && hasTrack} @change=${(e) => { this._useSeed = e.target.checked; }} />
+        <input type="checkbox" ?disabled=${!hasTrack || s.busy} .checked=${!!s.seed} @change=${(e) => { if (e.target.checked) s.confirmSeed({ ...t }); else s.clearSeed(); }} />
         Use current track as a starting point
       </label>
-      ${this._useSeed && hasTrack ? html`<p class="track">${t.title}${t.artist ? html` · ${t.artist}` : ""}</p>` : ""}
+      ${s.seed ? html`<p class="track">${s.seed.title}${s.seed.artist ? html` · ${s.seed.artist}` : ""}</p>` : ""}
       <div class="lengths" role="radiogroup" aria-label="Length">
         ${LENGTHS.map((n) => html`<button role="radio" aria-checked=${n === this._count} class=${n === this._count ? "on" : ""} @click=${() => { this._count = n; }}>${n}</button>`)}
       </div>
       <div class="actions">
-        <button class="primary" ?disabled=${s.busy || !this._prompt.trim()} @click=${() => s.build({ prompt: this._prompt, count: this._count, useSeed: this._useSeed && hasTrack })}>Build</button>
+        <button class="primary" ?disabled=${s.busy || !this._prompt.trim()} @click=${() => s.build({ prompt: this._prompt, count: this._count, useSeed: !!s.seed })}>Build</button>
       </div>
     `;
   }

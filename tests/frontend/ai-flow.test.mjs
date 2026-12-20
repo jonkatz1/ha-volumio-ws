@@ -208,3 +208,71 @@ test("uncertainApplied: decided from gens; a build is never 'applied'", () => {
   assert.equal(uncertainApplied("consent", e, { ...e, epoch: "b".repeat(32), consentGen: 4 }), false);
   assert.equal(uncertainApplied("build", e, { ...e, jobSeq: 8 }), false);
 });
+
+// ── fix round 2 (T73-P1-R2: P3, P8, G3) ──────────────────────────────────────
+
+test("R2-P3: the confirmed starting track's marker is sent unchanged; a changed track -> seed_changed, the seed is dropped and must be confirmed again", withEnv(async (env) => {
+  env.start();
+  const s = await consented(env);
+  const shown = { title: "Now Playing", artist: "Current Artist", uri: env.v.queue[0].uri, position: 0 };
+  await s.confirmSeed(shown);
+  assert.ok(s.seed, "seed confirmed for the shown track");
+  const marker = s.seed.marker;
+  await s.refresh(); // later status reads issue other markers ...
+  await s.refresh();
+  const sent = [];
+  const real = s.request;
+  s.request = (b) => { sent.push(b); return real(b); };
+  await s.build({ prompt: "x", count: 10, useSeed: true });
+  assert.equal(sent.find((b) => b.op === "build").seed.marker, marker, "... but the build carries the confirmed one");
+  await flush();
+  await s.pump(2);
+  assert.ok(env.steps.length >= 1 && env.steps[0].body.seed, "the plan got the seed");
+  // the track changes before the next build: the plugin answers seed_changed, nothing is substituted
+  await s.place("discard");
+  env.v.queue = [{ uri: "music-library/other.flac", service: "mpd", title: "Other", artist: "Else" }];
+  sent.length = 0;
+  await s.build({ prompt: "x", count: 10, useSeed: true });
+  assert.equal(sent.find((b) => b.op === "build").seed.marker, marker, "the stale marker is sent as confirmed (never swapped)");
+  assert.equal(s.seed, null, "the seed is dropped");
+  assert.equal(s.message, errorCopy("seed_changed"), "the user is asked to confirm again");
+  await s.build({ prompt: "x", count: 10, useSeed: true });
+  assert.equal(sent.filter((b) => b.op === "build").length, 1, "no build without a confirmed seed");
+}));
+
+test("R2-P3: confirming a track that isn't the one the plugin has at that position -> no seed", withEnv(async (env) => {
+  env.start();
+  const s = await consented(env);
+  await s.confirmSeed({ title: "Shown", artist: "A", uri: "music-library/x.flac", position: 3 });
+  assert.equal(s.seed, null);
+  assert.equal(s.message, errorCopy("seed_changed"));
+}));
+
+test("R2-G3: tab B's build reaches the device while it is uncertain and gets ai_uncertain from it", withEnv(async (env) => {
+  env.start();
+  const b = await consented(env);
+  const sent = [];
+  const real = b.request;
+  b.request = async (body) => { const r = await real(body); sent.push([body.op, r.status, r.body && r.body.error]); return r; };
+  env.faults.fsyncDir = { n: 1e9, match: "data" };
+  const g = env.ai.state.gens;
+  await env.send("clearHistory", { expect: { epoch: g.epoch, historyGen: g.historyGen } }); // tab A's uncertain write
+  await b.build({ prompt: "other", count: 10, useSeed: false });
+  assert.deepEqual(sent.find((x) => x[0] === "build"), ["build", 503, "ai_uncertain"]);
+  assert.equal(b.view, "checking");
+}));
+
+test("R2-P8: copy — the daily cap is per account with the reset time, rate_limited and device_limit have their own lines, the disclosure names no model yet, prompts are cut by code points without control characters", async () => {
+  const { DISCLOSURE_MODEL, clipPrompt, resetAt } = await import("../../frontend/src/utils/ai-flow.js");
+  const now = Date.UTC(2026, 11, 20, 22, 30);
+  assert.equal(resetAt(now), Date.UTC(2026, 11, 21, 0, 0));
+  const cap = errorCopy("ai_daily_cap", now);
+  assert.match(cap, /for your account/);
+  assert.ok(cap.includes(new Date(resetAt(now)).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })), cap);
+  assert.match(errorCopy("rate_limited"), /Too many requests from this player/);
+  assert.match(errorCopy("device_limit"), /device limit/);
+  assert.notEqual(errorCopy("device_limit"), errorCopy("subscription_required"));
+  assert.equal(DISCLOSURE_MODEL, null);
+  assert.equal(Array.from(clipPrompt("🎷".repeat(250))).length, 200);
+  assert.equal(clipPrompt("chill\njazz\u0007 "), "chill jazz");
+});

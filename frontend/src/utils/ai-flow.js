@@ -28,8 +28,12 @@ export const LENGTHS = [10, 25, 50];
 export const DEFAULT_LENGTH = 25;
 export const POLL_MS = 1500;
 
-/** Disclosure v1 (§11.6), shown once per pairing before anything runs. */
-export const DISCLOSURE_MODEL = { name: "Llama 3.3 70B", url: "https://developers.cloudflare.com/workers-ai/models/llama-3.3-70b-instruct-fp8-fast/" };
+/**
+ * Disclosure v1 (§11.6), shown once per pairing before anything runs. The model's name and its
+ * data-use link are filled here once the bake-off picks the model (§7.4); until then the sentence
+ * stays neutral ("…for the model we use.") and names nothing.
+ */
+export const DISCLOSURE_MODEL = null; // e.g. { name, url } after the bake-off
 export const DISCLOSURE = [
   {
     title: "What AI playlists send, and to whom.",
@@ -72,12 +76,11 @@ const ERROR_COPY = {
   plugin_outdated: "Update the LitGUI plugin to use AI playlists.",
   payment_grace: "Update your payment method to keep using AI",
   subscription_required: "AI playlists need an active LitGUI Cloud subscription",
-  device_limit: "AI playlists need an active LitGUI Cloud subscription",
+  device_limit: "This player is over your plan's device limit. Remove a device on your dashboard to use AI here.",
   unavailable: "AI playlists are temporarily unavailable.",
   ai_global_cap: "AI playlists are temporarily unavailable.",
-  ai_daily_cap: "Today's AI allowance for this player is used up. It resets at 00:00 UTC.",
-  ai_plan_cap: "Today's AI playlist limit is reached. It resets at 00:00 UTC.",
   ai_rate: "Too many AI requests. Try again in a minute.",
+  rate_limited: "Too many requests from this player. Try again in a minute.",
   auth: "AI stopped: this player is no longer linked to your account",
   ai_not_ready: COPY.unavailableHere,
   ai_uncertain: COPY.checking,
@@ -86,16 +89,40 @@ const ERROR_COPY = {
 };
 const NETWORK_COPY = "Couldn't reach LitGUI. Try again in a moment.";
 
+/**
+ * The daily caps reset with the ledger's UTC day (§8.2: day = the UTC date): resetAt is the next
+ * 00:00 UTC, shown in the user's local time.
+ */
+export function resetAt(nowMs = Date.now()) {
+  const d = new Date(nowMs);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1);
+}
+function resetText(nowMs) {
+  return new Date(resetAt(nowMs)).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
 /** The user-facing line for an error code (network, 5xx and unknown codes -> the network copy). */
-export function errorCopy(code) {
+export function errorCopy(code, nowMs = Date.now()) {
+  // the daily allowance and the plan limit are per account (§8.2), not per player
+  if (code === "ai_daily_cap") return `Today's AI allowance for your account is used up. It resets at ${resetText(nowMs)}.`;
+  if (code === "ai_plan_cap") return `Today's AI playlist limit for your account is reached. It resets at ${resetText(nowMs)}.`;
   return ERROR_COPY[code] || NETWORK_COPY;
 }
 
 const LIVE = new Set(["planning", "searching", "choosing"]);
 
+/**
+ * The prompt as the Worker accepts it: control characters (newlines from the textarea included)
+ * become spaces, then at most PROMPT_MAX Unicode code points (the Worker's and the plugin's count).
+ */
+export function clipPrompt(prompt) {
+  const clean = String(prompt).replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").trim();
+  return Array.from(clean).slice(0, PROMPT_MAX).join("").trim();
+}
+
 export function buildFields({ prompt, count, seedMarker }, gens) {
   const f = {
-    prompt: String(prompt).trim().slice(0, PROMPT_MAX),
+    prompt: clipPrompt(prompt),
     count,
     expect: { epoch: gens.epoch, jobSeq: gens.jobSeq, consentGen: gens.consentGen, historyGen: gens.historyGen },
   };
@@ -121,7 +148,11 @@ export function uncertainApplied(op, expect, gens) {
  * One AI sheet. `request(body)` -> Promise<{status, body}>; `setTimer(fn, ms)` / `clearTimer`;
  * `onChange()` after every state change. State:
  *   view: loading | unavailable | disclosure | form | progress | ready | checking
- *   status (last good), job (the live job this sheet knows: {id, token}), message, busy
+ *   status (last good), job (the live job this sheet knows: {id, token}), message, busy,
+ *   seed: the starting track the user confirmed {marker, title, artist, position, uri}, or null.
+ * P3: the seed marker is taken once, when the user confirms the track the sheet shows, and sent
+ * unchanged; if the plugin finds the track changed (seed_changed) the seed is dropped and the user
+ * must confirm again. Nothing is substituted.
  */
 export class AiSession {
   constructor({ request, setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (t) => clearTimeout(t), onChange = () => {} }) {
@@ -136,8 +167,33 @@ export class AiSession {
     this.added = 0;
     this.busy = false;
     this.pending = null; // {op, expect} while checking an uncertain op
+    this.seed = null;
     this.timer = null;
     this.closed = false;
+  }
+
+  /**
+   * "Use current track": bind the marker of the item playing to the track the sheet shows
+   * ({title, artist, position, uri} from the player state). The marker is accepted only when the
+   * plugin's current item is at the shown queue position; otherwise the user is asked again.
+   */
+  async confirmSeed(track) {
+    this.seed = null;
+    if (!track || !track.title) return this._set({ message: errorCopy("seed_changed") });
+    const f = await this._fresh();
+    const cur = f.ok && f.data.radio && f.data.radio.current;
+    if (!cur || cur.position !== track.position) return this._set({ message: errorCopy("seed_changed") });
+    this._set({ seed: { marker: cur.marker, title: track.title, artist: track.artist || "", position: track.position, uri: track.uri }, message: "" });
+  }
+
+  clearSeed() {
+    this._set({ seed: null });
+  }
+
+  /** The shown track changed under a confirmed seed: drop it and ask again (P3). */
+  dropSeed() {
+    if (!this.seed) return;
+    this._set({ seed: null, message: errorCopy("seed_changed") });
   }
 
   _set(patch) {
@@ -231,6 +287,7 @@ export class AiSession {
     }
     if (mine && j.phase === "failed") {
       this.job = null;
+      if (j.error === "seed_changed") this.seed = null;
       this._set({ view: "form", message: errorCopy(j.error) });
       return;
     }
@@ -309,19 +366,18 @@ export class AiSession {
       const f = await this._fresh();
       if (!f.ok) return this._set({ message: errorCopy(f.error) });
       const s = f.data;
-      if (s.uncertain) {
-        // mutations are blocked until the device confirms its last write: this build was not sent
-        this._uncertain("build", null);
-        return;
-      }
-      const seedMarker = useSeed && s.radio && s.radio.current ? s.radio.current.marker : null;
-      if (useSeed && !seedMarker) return this._set({ message: errorCopy("seed_changed") });
+      // (an uncertain device still gets the request: it answers ai_uncertain itself, G3)
+      if (useSeed && !this.seed) return this._set({ message: errorCopy("seed_changed") });
+      const seedMarker = useSeed ? this.seed.marker : null; // the confirmed marker, unchanged (P3)
       const fields = buildFields({ prompt, count, seedMarker }, s.gens);
       const r = await this._send({ op: "build", ...fields });
       if (r.ok) {
         const j = r.data.job;
         this.job = { id: j.id, token: j.token };
-        if (j.phase === "failed") return this._set({ view: "form", message: errorCopy(j.error) });
+        if (j.phase === "failed") {
+          if (j.error === "seed_changed") this.seed = null;
+          return this._set({ view: "form", message: errorCopy(j.error) });
+        }
         this._set({ view: "progress", message: PHASE_COPY[j.phase] || PHASE_COPY.planning });
         return this._poll();
       }
