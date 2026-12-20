@@ -1627,7 +1627,12 @@ case_r7_origin_mismatch_on_claim() {
 case_r7_origin_mismatch_on_token_never_clears() {
   WRAPPER_EXTRA="$D1_TRACE"
   pair_running || { bad "setup pair"; return; }
-  local t0 c0
+  local t0 c0 n
+  # change the origin right after a recheck's token 200, not between a recheck's challenge
+  # and its token request (that 401 would be the server's correct answer to a proof signed
+  # for the old origin; T73's AI-file write lengthens each fetch enough to hit that window)
+  n="$(reqs token 200)"
+  wait_for 30 eval '[ "$(reqs token 200)" -gt '"$n"' ]' || bad "no recheck completed"
   t0="$(reqs token)"; c0="$(reqs challenge)"
   ctl auth '{"origin":"https://litgui.com"}' > /dev/null
   check "rechecks: many mismatches, no token request" wait_for 60 eval '[ "$(reqs challenge)" -ge $(( c0 + 6 )) ] && [ "$(reqs token)" = "$t0" ]'
