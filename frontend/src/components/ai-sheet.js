@@ -213,13 +213,20 @@ class LitguiAiSheet extends LitElement {
 
   static get styles() {
     return css`
-      :host { position: fixed; inset: 0; z-index: 60; pointer-events: none; }
+      /* Above the player bar (100), the top bar (110) and the queue/browse flyout scrim and panel
+         (190/200), so its body is never painted under the bar; below the toast (9000) and context
+         menu (9999), which must stay readable over it. The now-playing lightbox (1000) can't be open
+         at the same time: each covers the viewport with a scrim that closes it on click. */
+      :host { position: fixed; inset: 0; z-index: 300; pointer-events: none; }
       :host([open]) { pointer-events: auto; }
       .scrim { position: absolute; inset: 0; background: rgba(0, 0, 0, 0.5); }
       .sheet {
         position: absolute; right: 0; bottom: 0; left: 0; margin: 0 auto; max-width: 520px; max-height: 85vh;
         overflow: auto; background: var(--card-background-color, #1c1c1e); color: var(--primary-text-color, #fff);
         border-radius: 16px 16px 0 0; box-shadow: 0 -4px 24px rgba(0, 0, 0, 0.4);
+        /* the LAN and cloud shells set viewport-fit=cover: keep the last actions clear of the iOS
+           home indicator (0 elsewhere) */
+        padding-bottom: env(safe-area-inset-bottom, 0px);
       }
       header { display: flex; align-items: center; gap: 8px; padding: 12px 16px; border-bottom: 1px solid var(--divider-color, rgba(255, 255, 255, 0.08)); }
       .title { flex: 1; font-weight: 600; display: flex; align-items: center; gap: 6px; }
