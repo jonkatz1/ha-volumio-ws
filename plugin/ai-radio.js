@@ -1002,7 +1002,17 @@ function seedField(v) {
 function seedProjection(cur) {
   if (NO_SEED_SERVICES[cur.service] || STREAM_URI.test(cur.uri)) return null;
   if (fileNameTitle(cur.service, cur.uri, cur.title)) return null;
-  return { service: seedField(cur.service), title: seedField(cur.title), artist: seedField(cur.artist), album: seedField(cur.album) };
+  var f = seedFields(cur);
+  if (!f.title) return null;
+  return { service: seedField(cur.service), title: f.title, artist: f.artist, album: f.album };
+}
+
+/**
+ * X-15: the one clip of a seed's text (controls stripped, NFC, trimmed, 80/60/60 code points). Status
+ * shows exactly these and Build sends exactly these, so what the sheet displayed is what the model sees.
+ */
+function seedFields(cur) {
+  return { title: clip(cur.title, 80), artist: clip(cur.artist, 60), album: clip(cur.album, 60) };
 }
 
 /**
@@ -1155,7 +1165,7 @@ AiRadio.prototype._seedFor = function (m) {
       constEq(seedMarker(x.salt, s.position, cur.uri, p), m);
   });
   if (!hit) return null;
-  return { title: clip(cur.title, 80), artist: clip(cur.artist, 60), album: clip(cur.album, 60) };
+  return { title: p.title, artist: p.artist, album: p.album };
 };
 
 function JobStop(code) {

@@ -1398,17 +1398,17 @@ test("R4-P23: one monotonic Ready deadline — a backward wall-clock step doesn'
 
 // ── fix round 5 (T73-P1-R5: P24, P25) ────────────────────────────────────────
 
-test("R5-P24: status carries the seed projection Build verifies (same snapshot); fields clipped to 256 units and still verifiable", withEnv(async (env) => {
+test("R5-P24: status carries the seed projection Build verifies (same snapshot); fields clipped (X-15: 80 code points) and still verifiable", withEnv(async (env) => {
   env.start();
   await env.consent();
   const long = "T".repeat(300);
   env.v.queue = [{ uri: "music-library/a.flac", service: "mpd", title: long, artist: "Art", album: "Alb" }];
   const s = await env.status();
-  assert.deepEqual(s.radio.current.seed, { service: "mpd", title: "T".repeat(256), artist: "Art", album: "Alb" });
+  assert.deepEqual(s.radio.current.seed, { service: "mpd", title: "T".repeat(80), artist: "Art", album: "Alb" });
   const r = await env.send("build", env.buildFields(s.gens, { seed: { marker: env.seedMarker(s) } }));
   assert.notEqual(r.ok.job.error, "seed_changed", JSON.stringify(r.ok.job));
   await env.ai.job.done;
-  assert.equal(env.steps[0].body.seed.title, "T".repeat(80), "the model still gets its own clip");
+  assert.equal(env.steps[0].body.seed.title, "T".repeat(80), "the model gets the projection's clip");
 }));
 
 test("R5-P24: Webradio and network streams offer no seed, and Build refuses a marker for them", withEnv(async (env) => {
@@ -1430,11 +1430,12 @@ test("R5-P24: Webradio and network streams offer no seed, and Build refuses a ma
   assert.equal(env.steps.length, 0);
 }));
 
-test("R5-P25: the seed encoding is unambiguous — fields that collide under a NUL join don't verify each other", withEnv(async (env) => {
+test("R5-P25: the seed encoding is unambiguous — fields that collide under a separator join don't verify each other", withEnv(async (env) => {
   env.start();
   await env.consent();
-  const a = { uri: "music-library/n.flac", service: "mpd", title: "a\u0000b", artist: "c", album: "" };
-  const b = { ...a, title: "a", artist: "b\u0000c" };
+  // controls never reach the projection (X-15), so the collision uses a printable separator
+  const a = { uri: "music-library/n.flac", service: "mpd", title: "a|b", artist: "c", album: "" };
+  const b = { ...a, title: "a", artist: "b|c" };
   env.v.queue = [a];
   let s = await env.status();
   assert.notEqual(env.seedMarker(s, a), env.seedMarker(s, b));
@@ -1554,4 +1555,31 @@ test("consent v2 re-review: file-name titles are caught with the same normalizat
   assert.ok(pick, "the pick ran");
   const sent = JSON.stringify(env.steps.map((x) => x.body)).toLowerCase();
   for (const n of ["07 - track", "08 - other", "09 - third"]) assert.ok(!sent.includes(n), n);
+}));
+
+// ── T73 AI-on X-15 (F-24): one clip for the status projection and the Build seed ──
+
+test("X-15: a > 256-unit title is shown clipped in status and sent to the model equal to that projection; the marker matches", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const long = "\u00e9".repeat(150) + "x".repeat(150); // 300 UTF-16 units, 300 code points
+  env.v.queue = [{ ...env.v.queue[0], title: "  " + long + "\u0007 ", artist: "A".repeat(70), album: "B".repeat(70) }];
+  const s = await env.status();
+  const seed = s.radio.current.seed;
+  assert.equal(seed.title, long.slice(0, 80));
+  assert.equal(seed.artist, "A".repeat(60));
+  assert.equal(seed.album, "B".repeat(60));
+  const r = await env.send("build", env.buildFields(s.gens, { seed: { marker: env.seedMarker(s) } }));
+  assert.notEqual(r.ok.job.error, "seed_changed", JSON.stringify(r.ok.job));
+  await flush();
+  assert.deepEqual(env.steps[0].body.seed, { title: seed.title, artist: seed.artist, album: seed.album });
+}));
+
+test("X-15: a title that clips to \"\" (controls and spaces only) -> no seed in status", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  env.v.queue = [{ ...env.v.queue[0], title: " \u0001\u0002  \u009f " }];
+  const s = await env.status();
+  assert.ok(s.radio.current, "the marker is still issued");
+  assert.equal(s.radio.current.seed, undefined);
 }));
