@@ -40,8 +40,9 @@ class VolumioTopBar extends LitElement {
       activeDeviceId: { type: String, attribute: "active-device-id" },
       _searchValue: { type: String, state: true },
       _searchFocused: { type: Boolean, state: true },
-      _deviceMenuOpen: { type: Boolean, state: true },
-      _menuMaxHeight: { type: Number, state: true },
+      // Reflected: the host is raised above the player bar only while the menu is open.
+      _deviceMenuOpen: { type: Boolean, reflect: true, attribute: "menu-open" },
+      _menuTop: { type: Number, state: true },
       _mobileSearchOpen: { type: Boolean, state: true },
     };
   }
@@ -51,7 +52,13 @@ class VolumioTopBar extends LitElement {
       :host {
         display: block;
         position: relative;
-        /* Above the player bar (100, later in the DOM): the player menu can reach down over it. */
+        z-index: 100;
+      }
+
+      /* Player menu open: above the player bar (100, later in the DOM), which the menu can reach
+         down over on a short screen. Closed, the player bar's own popovers (mini-player volume and
+         More) stay on top. */
+      :host([menu-open]) {
         z-index: 101;
       }
 
@@ -321,7 +328,7 @@ class VolumioTopBar extends LitElement {
         padding: 4px;
         z-index: 110;
         box-sizing: border-box;
-        /* Fallback; on open the menu is capped at the viewport height left below the toggle. */
+        /* Fallback; the inline style caps it at the viewport height left below the toggle. */
         max-height: calc(100vh - 64px);
         overflow-y: auto;
         overscroll-behavior: contain;
@@ -553,7 +560,7 @@ class VolumioTopBar extends LitElement {
     // Close the device menu when clicking outside the host element.
     const path = e.composedPath ? e.composedPath() : [];
     if (!path.includes(this)) {
-      this._deviceMenuOpen = false;
+      this._setDeviceMenu(false);
     }
   }
 
@@ -777,7 +784,9 @@ class VolumioTopBar extends LitElement {
           <div
             class="device-menu"
             role="listbox"
-            style=${this._menuMaxHeight ? `max-height: ${this._menuMaxHeight}px` : ""}
+            style=${this._menuTop
+              ? `max-height: max(96px, calc(100vh - ${this._menuTop}px)); max-height: max(96px, calc(100dvh - ${this._menuTop}px))`
+              : ""}
           >
             ${devices.map((d) => {
               const isActive = d.config_entry_id === this.activeDeviceId;
@@ -812,17 +821,28 @@ class VolumioTopBar extends LitElement {
 
   /**
    * Open or close the player menu; `focus` ("active" | "first" | "last" | "toggle") moves focus
-   * once rendered. On open the menu is capped at the viewport height left below the toggle, so
-   * every player stays reachable (it scrolls) on a short screen.
+   * once rendered. The menu is capped at the viewport height left below the toggle, in viewport
+   * units, so the cap follows the viewport while the menu stays open (a shrink, a rotation) and
+   * every player stays reachable (it scrolls).
    */
   _setDeviceMenu(open, focus = null) {
     if (open) {
       const toggle = this.shadowRoot?.querySelector(".device-toggle");
-      const bottom = toggle ? toggle.getBoundingClientRect().bottom : 0;
-      this._menuMaxHeight = Math.max(96, Math.floor(window.innerHeight - bottom - 12));
+      this._menuTop = Math.ceil((toggle ? toggle.getBoundingClientRect().bottom : 48) + 12);
     }
     this._deviceMenuOpen = open;
     if (focus) this.updateComplete.then(() => this._focusPicker(focus));
+  }
+
+  /**
+   * Open the player menu with focus on the active player, the same way keyboard activation of the
+   * picker does (the offline screen's "Switch device" uses it). false when there is no menu (fewer
+   * than two players).
+   */
+  openDeviceMenu() {
+    if (!this.shadowRoot?.querySelector(".device-toggle")) return false;
+    this._setDeviceMenu(true, "active");
+    return true;
   }
 
   _pickerOptions() {

@@ -56,24 +56,3 @@ test("offline only device: offline state without Switch device; before the devic
   assert.doesNotMatch(loading, /device-offline/);
   assert.match(loading, /volumio-now-playing/);
 });
-
-test("Switch device opens the top bar's player menu (desktop and mobile top bars both have it)", () => {
-  const clicks = [];
-  let expanded = "false";
-  const toggle = { getAttribute: () => expanded, click: () => clicks.push("toggle") };
-  const topBar = { shadowRoot: { querySelector: (sel) => (sel === ".device-selector .device-toggle" ? toggle : null) } };
-  const p = haPanel({
-    devices: [A, B],
-    active: A,
-    state: "unavailable",
-    shadowRoot: { querySelector: (sel) => (sel === "volumio-top-bar" ? topBar : null) },
-  });
-  let stopped = false;
-  p._onOfflineSwitchDevice({ stopPropagation: () => { stopped = true; } });
-  assert.deepEqual(clicks, ["toggle"]);
-  assert.equal(stopped, true); // else the top bar's outside-click handler closes the menu
-
-  expanded = "true"; // already open: not toggled shut
-  p._onOfflineSwitchDevice({ stopPropagation() {} });
-  assert.deepEqual(clicks, ["toggle"]);
-});

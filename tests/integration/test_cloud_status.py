@@ -239,6 +239,66 @@ class Batch(Server):
         self.assertEqual(await second, [STATUS])
         self.assertEqual(len(self.requests), 1)
 
+    async def test_list_change_mid_batch_waits_and_never_more_than_four_fetches(self):
+        async def slowish(r):
+            await asyncio.sleep(0.15)
+            return web.json_response(REPLY)
+
+        self.reply = slowish
+        batch = cs.CloudStatusBatch()
+        first = asyncio.ensure_future(batch.statuses(self.session, self.players(6)))
+        await asyncio.sleep(0.05)  # first batch running
+        second = asyncio.ensure_future(batch.statuses(self.session, list(reversed(self.players(6)))))
+        self.assertEqual(await first, [STATUS] * 6)
+        self.assertEqual(await second, [STATUS] * 6)
+        self.assertEqual(len(self.requests), 12)
+        self.assertEqual(self.max_active, cs.MAX_CONCURRENT)
+
+    async def test_an_older_batch_never_overwrites_the_newer_cache(self):
+        async def by_host(r):
+            # Player A (127.0.0.1) answers slowly, player B (127.0.0.2) at once.
+            await asyncio.sleep(0.3 if r.host.startswith("127.0.0.1:") else 0)
+            return web.json_response({**REPLY, "name": r.host.split(":")[0]})
+
+        self.reply = by_host
+        batch = cs.CloudStatusBatch()
+        a, b = [("a", HOSTS[0])], [("b", HOSTS[1])]
+        older = asyncio.ensure_future(batch.statuses(self.session, a))
+        await asyncio.sleep(0.05)
+        newer = asyncio.ensure_future(batch.statuses(self.session, b))
+        self.assertEqual((await older)[0]["name"], "127.0.0.1")  # its own callers still get it
+        self.assertEqual((await newer)[0]["name"], "127.0.0.2")
+        n = len(self.requests)
+        self.assertEqual((await batch.statuses(self.session, b))[0]["name"], "127.0.0.2")
+        self.assertEqual(len(self.requests), n)  # B is the cached batch
+        await batch.statuses(self.session, a)
+        self.assertEqual(len(self.requests), n + 1)  # A was never cached over it
+
+    async def test_a_b_a_the_first_batch_finishing_does_not_clear_the_current_task(self):
+        seen = {}
+
+        async def by_host(r):
+            host = r.host.split(":")[0]
+            seen[host] = seen.get(host, 0) + 1
+            # A's first answer is quick, its later ones slow; B's quick.
+            await asyncio.sleep(0.4 if host == HOSTS[0] and seen[host] > 1 else 0.1)
+            return web.json_response(REPLY)
+
+        self.reply = by_host
+        ticks = iter(range(0, 10**6, 100))  # every cached result is already stale: only tracking can join
+        batch = cs.CloudStatusBatch(clock=lambda: next(ticks))
+        a, b = [("a", HOSTS[0])], [("b", HOSTS[1])]
+        first_a = asyncio.ensure_future(batch.statuses(self.session, a))
+        await asyncio.sleep(0.02)
+        to_b = asyncio.ensure_future(batch.statuses(self.session, b))
+        await asyncio.sleep(0.02)
+        back_to_a = asyncio.ensure_future(batch.statuses(self.session, a))
+        await first_a
+        # The A batch now current is still tracked: a new caller joins it.
+        joining = asyncio.ensure_future(batch.statuses(self.session, a))
+        self.assertEqual(await asyncio.gather(to_b, back_to_a, joining), [[STATUS]] * 3)
+        self.assertEqual(seen, {HOSTS[0]: 2, HOSTS[1]: 1})
+
     async def test_at_most_four_players_fetched_at_once(self):
         async def slowish(r):
             await asyncio.sleep(0.15)

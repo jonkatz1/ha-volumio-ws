@@ -100,7 +100,7 @@ function pickerRig({ open = true } = {}) {
     devices: [A, B, C].map((d) => ({ ...d, available: true })),
     activeDeviceId: "a",
     _deviceMenuOpen: open,
-    _menuMaxHeight: 0,
+    _menuTop: 0,
     updateComplete: Promise.resolve(),
     shadowRoot: {
       querySelector: (sel) => (sel === ".device-toggle" ? toggle : null),

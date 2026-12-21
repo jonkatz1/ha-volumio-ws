@@ -141,18 +141,24 @@ async def fetch_cloud_status(
 
 
 class CloudStatusBatch:
-    """Every player's status as one batch: concurrent callers share the batch in
-    flight, a finished batch is reused for CACHE_SECONDS, and at most
-    MAX_CONCURRENT players are fetched at once. A different player list (entry
-    added, removed or re-pointed) starts a new batch."""
+    """Every player's status as one batch; one instance per HA instance (kept in
+    hass.data). Concurrent callers share the batch in flight, a finished batch is
+    reused for CACHE_SECONDS. A different player list (entry added, removed or
+    re-pointed) gets its own batch, which waits for the running one: batches run
+    one at a time, and all of them share one MAX_CONCURRENT-slot semaphore, so at
+    most MAX_CONCURRENT players are fetched at once. Only the current batch (by
+    task identity) publishes its result to the cache and clears the tracking; a
+    superseded batch still answers its own callers."""
 
     def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
         self._clock = clock
         self._key: tuple[tuple[str, str], ...] | None = None
         self._at = 0.0
         self._result: list[dict[str, Any] | None] | None = None
-        self._task: asyncio.Future | None = None
+        self._task: asyncio.Task | None = None
         self._task_key: tuple[tuple[str, str], ...] | None = None
+        self._limit = asyncio.Semaphore(MAX_CONCURRENT)
+        self._running = asyncio.Lock()
 
     async def statuses(
         self, session: aiohttp.ClientSession, players: Sequence[tuple[str, str]]
@@ -174,17 +180,19 @@ class CloudStatusBatch:
     async def _run(
         self, session: aiohttp.ClientSession, key: tuple[tuple[str, str], ...]
     ) -> list[dict[str, Any] | None]:
-        limit = asyncio.Semaphore(MAX_CONCURRENT)
+        me = asyncio.current_task()
 
         async def one(host: str) -> dict[str, Any] | None:
-            async with limit:
+            async with self._limit:
                 return await fetch_cloud_status(session, host)
 
         try:
-            result = list(await asyncio.gather(*(one(host) for _, host in key)))
+            async with self._running:
+                result = list(await asyncio.gather(*(one(host) for _, host in key)))
+            if self._task is me:
+                self._key, self._at, self._result = key, self._clock(), result
+            return result
         finally:
-            if self._task_key == key:
+            if self._task is me:
                 self._task = None
                 self._task_key = None
-        self._key, self._at, self._result = key, self._clock(), result
-        return result

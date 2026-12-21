@@ -1975,14 +1975,12 @@ class VolumioPanel extends LitElement {
   }
 
   _onOfflineSwitchDevice(e) {
-    // Opens the top bar's player menu (desktop and mobile). The click must
-    // stop here, or the top bar's outside-click handler closes the menu at once.
-    const toggle = this.shadowRoot
-      ?.querySelector("volumio-top-bar")
-      ?.shadowRoot?.querySelector(".device-selector .device-toggle");
-    if (!toggle) return;
-    e.stopPropagation();
-    if (toggle.getAttribute("aria-expanded") !== "true") toggle.click();
+    // Opens the top bar's player menu (desktop and mobile) the way the
+    // picker's own keyboard activation does: focus lands on the active
+    // player, so the arrows work at once. The click must stop here, or the
+    // top bar's outside-click handler closes the menu at once.
+    const bar = this.shadowRoot?.querySelector("volumio-top-bar");
+    if (bar?.openDeviceMenu?.()) e.stopPropagation();
   }
 
   async _onDeviceChange(e) {
@@ -3780,8 +3778,12 @@ class VolumioPanel extends LitElement {
   // ── Keyboard Shortcuts ────────────────────────────────────
 
   _onKeyDown(e) {
-    const target = e.composedPath?.()?.[0] || e.target;
+    const path = e.composedPath?.() || [];
+    const target = path[0] || e.target;
     if (target.tagName === "INPUT" || target.tagName === "TEXTAREA") return;
+    // Keys in the top bar's player picker are the picker's (any key: Space,
+    // Enter, arrows with or without Shift), never playback shortcuts.
+    if (path.some((n) => n?.classList?.contains?.("device-selector"))) return;
     // T70-S: a focused control (the seek bar) already handled this key.
     if (e.defaultPrevented) return;
     if (!this.isConnected) return;

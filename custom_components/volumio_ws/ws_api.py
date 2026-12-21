@@ -129,7 +129,9 @@ async def ws_cloud_status(
     reused for 10 s, at most 4 players are fetched at once (3 s timeout
     each). Read-only: nothing is sent to the player.
     """
-    batch: CloudStatusBatch = hass.data.setdefault(_CLOUD_STATUS_KEY, CloudStatusBatch())
+    batch: CloudStatusBatch | None = hass.data.get(_CLOUD_STATUS_KEY)
+    if batch is None:
+        batch = hass.data[_CLOUD_STATUS_KEY] = CloudStatusBatch()
     entries = hass.config_entries.async_entries(DOMAIN)
     statuses = await batch.statuses(
         async_get_clientsession(hass),
