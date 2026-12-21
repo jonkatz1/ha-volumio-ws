@@ -491,3 +491,33 @@ test("consent v2: the disclosure view renders the summary and 'Full details' -> 
   assert.equal(s.view, "form");
   assert.equal(JSON.parse((await import("node:fs")).readFileSync(env.statePath, "utf8")).consent.version, 5);
 }));
+
+// T73 AI-on: job codes the cloud route can return each have their own line, not the network copy.
+const NET = "Couldn't reach LitGUI. Try again in a moment.";
+test("AI-on copy: ai_unavailable -> temporarily unavailable", () => {
+  assert.equal(errorCopy("ai_unavailable"), "AI playlists are temporarily unavailable.");
+});
+test("AI-on copy: too_large -> its own line suggesting a shorter prompt or fewer tracks", () => {
+  const t = errorCopy("too_large");
+  assert.notEqual(t, NET);
+  assert.match(t, /too big/);
+  assert.match(t, /shorter prompt/);
+  assert.match(t, /fewer tracks/);
+});
+test("AI-on copy: device_error -> its own line about the player", () => {
+  const t = errorCopy("device_error");
+  assert.notEqual(t, NET);
+  assert.match(t, /went wrong on the player/);
+  assert.match(t, /Try again/);
+});
+test("AI-on copy: consent_withdrawn -> AI is off on this player", () => {
+  assert.equal(COPY.off, "AI is off on this player.");
+  assert.equal(errorCopy("consent_withdrawn"), COPY.off);
+});
+test("AI-on copy: cleared -> the cleared line", () => {
+  assert.equal(errorCopy("cleared"), COPY.cleared);
+  assert.notEqual(errorCopy("cleared"), NET);
+});
+test("AI-on copy: unreachable keeps the network line", () => {
+  assert.equal(errorCopy("unreachable"), NET);
+});

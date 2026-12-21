@@ -98,6 +98,11 @@ const ERROR_COPY = {
   ai_uncertain: COPY.checking,
   job_not_found: COPY.gone,
   state_changed: COPY.queueChanged,
+  ai_unavailable: "AI playlists are temporarily unavailable.",
+  too_large: "That request is too big. Try a shorter prompt or fewer tracks.",
+  device_error: "Something went wrong on the player. Try again.",
+  consent_withdrawn: COPY.off,
+  cleared: COPY.cleared,
 };
 const NETWORK_COPY = "Couldn't reach LitGUI. Try again in a moment.";
 
