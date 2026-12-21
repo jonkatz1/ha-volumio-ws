@@ -13,10 +13,14 @@ Endpoints:
     build its device selector and resolve the active device.
   volumio_ws/subscribe_queue — Subscribe to real-time queue updates
     for a specific Volumio device (selected by config_entry_id).
+  volumio_ws/cloud_status — Read-only LitGUI cloud status of every
+    configured player, fetched from each player's GET :7777/api/cloud
+    (see cloud_status.py). The panel never fetches the player itself.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
@@ -27,7 +31,9 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST, CONF_PORT
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
+from .cloud_status import fetch_cloud_status
 from .const import DEFAULT_PORT, DOMAIN
 from .coordinator import VolumioWebSocketCoordinator
 
@@ -39,6 +45,7 @@ def async_register_ws_api(hass: HomeAssistant) -> None:
     """Register WebSocket API commands for the panel."""
     websocket_api.async_register_command(hass, ws_list_devices)
     websocket_api.async_register_command(hass, ws_subscribe_queue)
+    websocket_api.async_register_command(hass, ws_cloud_status)
 
 
 def _get_coordinator(
@@ -96,6 +103,41 @@ async def ws_list_devices(
     entries = hass.config_entries.async_entries(DOMAIN)
     devices = [_entry_to_device_record(entry, registry) for entry in entries]
     connection.send_result(msg["id"], {"devices": devices})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "volumio_ws/cloud_status",
+    }
+)
+@websocket_api.async_response
+async def ws_cloud_status(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Return every configured player's LitGUI cloud status.
+
+    Result: {"players": [{"config_entry_id", "status"}]}, one per config
+    entry, fetched concurrently (3 s timeout each). status is the
+    player's /api/cloud snapshot reduced to state, detail, deviceId,
+    name, origin and apiBase, or null when the player's LitGUI service
+    couldn't be reached. Read-only: nothing is sent to the player.
+    """
+    session = async_get_clientsession(hass)
+    entries = hass.config_entries.async_entries(DOMAIN)
+    statuses = await asyncio.gather(
+        *(fetch_cloud_status(session, entry.data.get(CONF_HOST, "")) for entry in entries)
+    )
+    connection.send_result(
+        msg["id"],
+        {
+            "players": [
+                {"config_entry_id": entry.entry_id, "status": status}
+                for entry, status in zip(entries, statuses)
+            ]
+        },
+    )
 
 
 @websocket_api.websocket_command(

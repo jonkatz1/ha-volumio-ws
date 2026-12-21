@@ -3,7 +3,8 @@
  * and the tests share one table.
  *
  * Input is the litgui-tunnel wrapper's status snapshot from the plugin's GET /api/cloud
- * ({ state, detail, deviceId, name?, origin? }, plus the plugin's own `apiBase` since T59). The
+ * ({ state, detail, deviceId, name?, origin? }, plus the plugin's own `apiBase` since T59; in HA
+ * the integration fetches it for each player and passes the same fields on). The
  * detail strings are the wrapper's own (T72, frozen for the .26 test); an unknown detail falls
  * back to "Error: <detail>" and an unknown state to its raw name, so a future wrapper never
  * renders a blank row.
@@ -54,7 +55,7 @@ function errorLabel(detail) {
 }
 
 // T59 PC-8: server-neutral ("your LitGUI dashboard"): the device may be paired to a server other
-// than litgui.com (preview); the dashboard link under the row names the actual one.
+// than litgui.com (preview); the "LitGUI account" row below it names the actual one.
 const LAPSED_LABELS = {
   subscription_required:
     "Remote access paused: your LitGUI subscription isn't active. Renew from your LitGUI dashboard; this device reconnects within 15 minutes.",
@@ -101,6 +102,39 @@ export function cloudStateLabel(status) {
   // escapes it); no-name running falls through to the plain "Connected" label.
   if (state === "running" && status && status.name) return 'Connected as "' + status.name + '"';
   return STATE_LABELS[state] || state;
+}
+
+const PAIRED_STATES = new Set(["running", "waiting-tunnel", "lapsed", "server_mismatch"]);
+const UNPAIRED_STATES = new Set(["idle", "claiming", "revoked"]);
+
+/**
+ * "Paired" / "Not paired" where the state says so, for the HA read-only card: running, connecting,
+ * lapsed and server_mismatch (pairing kept) are paired; idle, claiming and revoked are not, except
+ * "revoked" while it is still being verified with the server. "" when the state alone can't tell
+ * (starting, unavailable, unsupported, error: the wrapper's deviceId is set mid-claim too); the
+ * state label then stands alone.
+ */
+export function cloudPairingLabel(status) {
+  const state = cloudState(status);
+  const detail = status && typeof status.detail === "string" ? status.detail : "";
+  if (state === "revoked" && detail.startsWith("verifying with server")) return "Paired";
+  if (PAIRED_STATES.has(state)) return "Paired";
+  if (UNPAIRED_STATES.has(state)) return "Not paired";
+  return "";
+}
+
+/** Port of the LitGUI plugin's own page on the player (plugin/index.js DEFAULT_PORT). */
+export const LITGUI_PORT = 7777;
+
+/**
+ * The player's own LitGUI page (where pairing happens), from the HA config entry's host: a host
+ * name, IPv4 or IPv6 literal. null for anything else, so the link is never built from garbage.
+ */
+export function playerPageUrl(host) {
+  if (typeof host !== "string" || !host) return null;
+  if (/^[A-Za-z0-9.-]+$/.test(host)) return `http://${host}:${LITGUI_PORT}/`;
+  if (/^[0-9A-Fa-f:.]+$/.test(host) && host.includes(":")) return `http://[${host}]:${LITGUI_PORT}/`;
+  return null;
 }
 
 /** Status dot class. */

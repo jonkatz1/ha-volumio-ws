@@ -16,6 +16,7 @@ import { resolveArt } from "./utils/format-utils.js";
 import { safeGet, safeSet, safeRemove } from "./utils/storage-utils.js";
 import { createAdapter } from "./adapters/index.js";
 import { pairErrorMessage } from "./utils/cloud-labels.js";
+import { siteOrigin } from "./utils/ai-flow.js";
 import { APP_VERSION } from "./version.js";
 import "./components/litgui-icon.js";
 import "./components/top-bar.js";
@@ -92,7 +93,6 @@ class VolumioPanel extends LitElement {
       // Multi-device (issue #38)
       _devices: { type: Array, state: true },
       _activeDeviceId: { type: String, state: true },
-      _offlinePickerOpen: { type: Boolean, state: true },
       // Context menu state
       _ctxOpen: { type: Boolean, state: true },
       _ctxX: { type: Number, state: true },
@@ -132,6 +132,8 @@ class VolumioPanel extends LitElement {
       _cloudStatus: { type: Object, state: true },
       _cloudPairPending: { type: Boolean, state: true },
       _cloudPairError: { type: String, state: true },
+      // HA: every player's cloud status (undefined = not fetched yet, null = fetch failed)
+      _haCloud: { type: Array, state: true },
     };
   }
 
@@ -575,11 +577,6 @@ class VolumioPanel extends LitElement {
         .device-offline .browse-btn:hover {
           opacity: 0.85;
         }
-        .device-offline .offline-devices {
-          display: flex;
-          flex-direction: column;
-          gap: 8px;
-        }
 
         /* ── Equalizer animation ──────────────────── */
         @keyframes eq-bar1 { 0%,100%{height:3px} 50%{height:12px} }
@@ -764,7 +761,6 @@ class VolumioPanel extends LitElement {
     // Multi-device (issue #38)
     this._devices = [];
     this._activeDeviceId = "";
-    this._offlinePickerOpen = false;
     // Context menu state
     this._ctxOpen = false;
     this._ctxX = 0;
@@ -810,6 +806,8 @@ class VolumioPanel extends LitElement {
     this._cloudPairPending = false;
     this._cloudPairError = "";
     this._cloudPollTimer = null;
+    this._haCloud = undefined;
+    this._haCloudSeq = 0;
   }
 
   connectedCallback() {
@@ -1714,6 +1712,8 @@ class VolumioPanel extends LitElement {
         .cloudStatus=${this._cloudStatus}
         .cloudPairPending=${this._cloudPairPending}
         .cloudPairError=${this._cloudPairError}
+        site-origin=${this._mode === "cloud" ? siteOrigin() : ""}
+        .haCloud=${this._mode === "ha" ? this._haCloudPlayers() : null}
         ui-port="${typeof window !== "undefined" && window.location ? window.location.port : ""}"
         .aboutInfo=${{
           volumioUrl: this._adapter.getVolumioUrl(),
@@ -1970,38 +1970,19 @@ class VolumioPanel extends LitElement {
         ${others.length > 0 ? html`
           <button class="browse-btn" @click=${this._onOfflineSwitchDevice}>Switch device</button>
         ` : ""}
-        ${others.length > 0 && this._offlinePickerOpen ? html`
-          <div class="offline-devices" role="listbox">
-            ${others.map((d) => html`
-              <button
-                class="browse-btn"
-                role="option"
-                aria-selected="false"
-                @click=${() => {
-                  this._offlinePickerOpen = false;
-                  this._onDeviceChange({ detail: { config_entry_id: d.config_entry_id } });
-                }}
-              >${d.name || d.config_entry_id}</button>
-            `)}
-          </div>
-        ` : ""}
       </div>
     `;
   }
 
   _onOfflineSwitchDevice(e) {
-    // Desktop: open the top bar's device menu. The click must stop here,
-    // or the top bar's outside-click handler closes the menu at once.
+    // Opens the top bar's player menu (desktop and mobile). The click must
+    // stop here, or the top bar's outside-click handler closes the menu at once.
     const toggle = this.shadowRoot
       ?.querySelector("volumio-top-bar")
-      ?.shadowRoot?.querySelector(".device-selector .icon-btn");
-    if (toggle) {
-      e.stopPropagation();
-      if (toggle.getAttribute("aria-expanded") !== "true") toggle.click();
-      return;
-    }
-    // The mobile top bar has no device menu: list the devices here.
-    this._offlinePickerOpen = !this._offlinePickerOpen;
+      ?.shadowRoot?.querySelector(".device-selector .device-toggle");
+    if (!toggle) return;
+    e.stopPropagation();
+    if (toggle.getAttribute("aria-expanded") !== "true") toggle.click();
   }
 
   async _onDeviceChange(e) {
@@ -2749,15 +2730,18 @@ class VolumioPanel extends LitElement {
 
   /**
    * Start/stop the cloud status poll so it runs exactly while the
-   * standalone settings view is on screen. Called from updated() on
-   * every render — both branches are idempotent.
+   * settings view is on screen: the device's own status (standalone,
+   * every 5 s) or every player's, via the integration (HA, every 10 s).
+   * Called from updated() on every render — both branches are idempotent.
    */
   _syncCloudPolling() {
-    const shouldPoll = this._mode === "volumio" && this._activeView === "settings";
+    const ha = this._mode === "ha";
+    const shouldPoll = (ha || this._mode === "volumio") && this._activeView === "settings";
     if (shouldPoll && this._cloudPollTimer === null) {
+      const fetch = ha ? () => this._fetchHaCloud() : () => this._fetchCloudStatus();
       // Immediate fetch on view-enter; the interval takes over from there.
-      this._fetchCloudStatus();
-      this._cloudPollTimer = setInterval(() => this._fetchCloudStatus(), 5000);
+      fetch();
+      this._cloudPollTimer = setInterval(fetch, ha ? 10000 : 5000);
     } else if (!shouldPoll && this._cloudPollTimer !== null) {
       clearInterval(this._cloudPollTimer);
       this._cloudPollTimer = null;
@@ -2775,6 +2759,35 @@ class VolumioPanel extends LitElement {
     if (fetched && fetched.state === "idle" && inWindow) return;
     this._pairSubmittedAt = 0;
     this._cloudStatus = fetched;
+  }
+
+  /** HA: every player's cloud status; a reply older than the latest request is dropped. */
+  async _fetchHaCloud() {
+    const seq = ++this._haCloudSeq;
+    const players = await this._adapter.fetchPlayersCloud();
+    if (seq === this._haCloudSeq) this._haCloud = players;
+  }
+
+  /**
+   * HA settings' LitGUI Cloud card: one entry per player in the device
+   * list (name, host), with its status from the last fetch — result
+   * undefined until the first reply, { ok: false } when the integration
+   * couldn't reach the player (or the whole fetch failed).
+   */
+  _haCloudPlayers() {
+    const fetched = this._haCloud;
+    return this._devices.map((d) => {
+      let result;
+      if (fetched === null) {
+        result = { ok: false };
+      } else if (fetched !== undefined) {
+        const entry = fetched.find((p) => p && p.config_entry_id === d.config_entry_id);
+        result = entry && entry.status && typeof entry.status === "object"
+          ? { ok: true, status: entry.status }
+          : { ok: false };
+      }
+      return { id: d.config_entry_id, name: d.name, host: d.host, result };
+    });
   }
 
   /**

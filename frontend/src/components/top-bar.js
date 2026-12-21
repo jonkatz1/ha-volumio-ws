@@ -6,6 +6,8 @@
  *   breadcrumb: array - breadcrumb segments [{label, path}]
  *   showBackButton: boolean
  *   narrow: boolean - narrow viewport
+ *   devices: array - HA players [{ config_entry_id, name, available }]; empty outside HA
+ *   activeDeviceId: string
  *
  * Events:
  *   volumio-navigate: { view, path }
@@ -13,6 +15,7 @@
  *   volumio-toggle-queue: {}
  *   volumio-search-focus: {}
  *   volumio-back: {}
+ *   volumio-device-change: { config_entry_id }
  */
 import { LitElement, html, css } from "lit";
 import { safeGet, safeSet } from "../utils/storage-utils.js";
@@ -240,7 +243,68 @@ class VolumioTopBar extends LitElement {
 
       .device-selector {
         position: relative;
+        flex-shrink: 1;
+        min-width: 0;
+      }
+
+      .device-toggle,
+      .device-single {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        height: 40px;
+        max-width: 220px;
+        padding: 0 8px 0 10px;
+        border: none;
+        border-radius: 8px;
+        background: transparent;
+        color: var(--primary-text-color);
+        font-size: 13px;
+        font-weight: 500;
+      }
+
+      .device-toggle {
+        cursor: pointer;
+      }
+
+      .device-toggle:hover {
+        background: var(--divider-color, rgba(255,255,255,0.08));
+      }
+
+      .device-toggle litgui-icon {
+        --mdc-icon-size: 18px;
         flex-shrink: 0;
+      }
+
+      .device-name {
+        min-width: 0;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .device-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        flex-shrink: 0;
+        background: var(--secondary-text-color, #999);
+      }
+
+      .device-dot.online {
+        background: #4caf50;
+      }
+
+      .topbar.mobile .device-toggle,
+      .topbar.mobile .device-single {
+        height: 44px;
+        max-width: 34vw;
+        padding: 0 4px 0 8px;
+      }
+
+      /* Room for the player picker: Now Playing keeps its icon only. */
+      .topbar.mobile.with-devices .mobile-quick-btn span {
+        display: none;
       }
 
       .device-menu {
@@ -571,8 +635,9 @@ class VolumioTopBar extends LitElement {
     // Reuse the existing search markup, handlers (_onSearchInput, _onSearchKeydown,
     // _clearSearch, _executeSearch, _useRecentSearch) and _recentSearches state.
     // No duplicated logic — only the chrome shape differs from desktop.
+    const withDevices = Array.isArray(this.devices) && this.devices.length > 0;
     return html`
-      <div class="topbar mobile">
+      <div class="topbar mobile ${withDevices ? "with-devices" : ""}">
         <button
           class="icon-btn"
           @click=${this._toggleNav}
@@ -612,6 +677,8 @@ class VolumioTopBar extends LitElement {
         >
           <litgui-icon icon="mdi:playlist-music"></litgui-icon>
         </button>
+
+        ${this._renderDeviceSelector()}
       </div>
 
       ${this._mobileSearchOpen ? html`
@@ -664,23 +731,40 @@ class VolumioTopBar extends LitElement {
     }
   }
 
+  /**
+   * HA player picker, desktop and mobile: the active player's name with its online/offline dot.
+   * Two or more players: a menu listing every player (one per config entry) with its dot. One
+   * player: just its name and dot, no menu. No players (LAN, cloud): nothing.
+   */
   _renderDeviceSelector() {
     const devices = Array.isArray(this.devices) ? this.devices : [];
-    if (devices.length <= 1) return "";
+    if (devices.length === 0) return "";
     const active = devices.find((d) => d.config_entry_id === this.activeDeviceId)
       || devices[0];
-    const activeName = active?.name || "Device";
+    const nameOf = (d) => d.name || d.config_entry_id;
+    const availability = (d) => (d.available ? "online" : "offline");
+    const dot = (d) => html`<span class="device-dot ${availability(d)}" aria-hidden="true"></span>`;
+    if (devices.length === 1) {
+      return html`
+        <div class="device-selector">
+          <div class="device-single" title="${nameOf(active)} (${availability(active)})">
+            ${dot(active)}<span class="device-name">${nameOf(active)}</span>
+          </div>
+        </div>
+      `;
+    }
     return html`
       <div class="device-selector">
         <button
-          class="icon-btn"
+          class="device-toggle"
           @click=${this._toggleDeviceMenu}
-          title="Device: ${activeName} — switch"
-          aria-label="Switch Volumio device (current: ${activeName})"
+          title="Player: ${nameOf(active)} — switch"
+          aria-label="Switch Volumio player (current: ${nameOf(active)}, ${availability(active)})"
           aria-haspopup="listbox"
           aria-expanded=${this._deviceMenuOpen ? "true" : "false"}
         >
-          <litgui-icon icon="mdi:speaker-multiple"></litgui-icon>
+          ${dot(active)}<span class="device-name">${nameOf(active)}</span>
+          <litgui-icon icon="mdi:chevron-down"></litgui-icon>
         </button>
         ${this._deviceMenuOpen ? html`
           <div class="device-menu" role="listbox">
@@ -691,12 +775,14 @@ class VolumioTopBar extends LitElement {
                   class="device-menu-item ${isActive ? "active" : ""}"
                   role="option"
                   aria-selected=${isActive ? "true" : "false"}
+                  aria-label="${nameOf(d)}, ${availability(d)}"
                   @click=${() => this._selectDevice(d.config_entry_id)}
                 >
                   ${isActive
                     ? html`<litgui-icon icon="mdi:check"></litgui-icon>`
                     : html`<span class="device-menu-spacer"></span>`}
-                  <span class="device-menu-name">${d.name || d.config_entry_id}</span>
+                  ${dot(d)}
+                  <span class="device-menu-name">${nameOf(d)}</span>
                 </button>
               `;
             })}

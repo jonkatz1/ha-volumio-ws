@@ -26,6 +26,10 @@
  *   choices never write localStorage, so the saved device is used again
  *   on a later load once it is back online. Only setDevice writes it.
  *
+ *   Device listeners get every record with its current `available` flag,
+ *   and hear again whenever any device's availability changes (the
+ *   player picker's online/offline dots).
+ *
  *   The panel reads the device list via getDevices() and switches
  *   devices via setDevice(configEntryId). The adapter unsubscribes the
  *   old queue, applies the new IDs, notifies state and device listeners,
@@ -179,6 +183,8 @@ export class HAAdapter {
     this._queueGen = 0;
     // Bumped on every device activation (switch or refreshed record).
     this._deviceGen = 0;
+    // Availability of each device ("1"/"0" in list order) as last sent to device listeners.
+    this._availabilitySent = "";
   }
 
   // ── Lifecycle ──────────────────────────────────────────────
@@ -212,6 +218,8 @@ export class HAAdapter {
         return;
       }
     }
+
+    if (this._availabilityKey() !== this._availabilitySent) this._fireDevices();
 
     const next = this._normalize();
     if (stateChanged(this._lastState, next)) {
@@ -586,11 +594,31 @@ export class HAAdapter {
    * is standalone-only: the /api/cloud route lives on the plugin's
    * Express server, which the HA-hosted panel never talks to. Always
    * resolves to null — callers read null as "no cloud surface in this
-   * mode".
+   * mode". HA's read-only view of every player is fetchPlayersCloud().
    * @returns {Promise<null>}
    */
   async fetchCloudStatus() {
     return null;
+  }
+
+  /**
+   * Each player's LitGUI cloud status, fetched by the integration from the
+   * player's GET /api/cloud (volumio_ws/cloud_status; the browser never
+   * calls the player). Resolves to [{ config_entry_id, status }] with
+   * status null for a player the integration couldn't reach, or null when
+   * the command itself failed (e.g. an integration without it). Never throws.
+   * @returns {Promise<Array<{config_entry_id: string, status: object|null}>|null>}
+   */
+  async fetchPlayersCloud() {
+    if (!this._hass) return null;
+    try {
+      const result = await this._hass.connection.sendMessagePromise({
+        type: "volumio_ws/cloud_status",
+      });
+      return Array.isArray(result?.players) ? result.players : null;
+    } catch {
+      return null;
+    }
   }
 
   /**
@@ -617,6 +645,12 @@ export class HAAdapter {
       ? this._hass?.states?.[device.entity_id]
       : null;
     return !!entity && entity.state !== "unavailable";
+  }
+
+  _availabilityKey() {
+    let key = "";
+    for (const d of this._devices) key += this._isDeviceAvailable(d) ? "1" : "0";
+    return key;
   }
 
   /**
@@ -783,8 +817,9 @@ export class HAAdapter {
   }
 
   _fireDevices() {
+    this._availabilitySent = this._availabilityKey();
     const payload = {
-      devices: this._devices.slice(),
+      devices: this._devices.map((d) => ({ ...d, available: this._isDeviceAvailable(d) })),
       activeId: this._configEntryId,
     };
     for (const cb of this._devicesListeners) {

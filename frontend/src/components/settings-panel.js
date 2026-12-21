@@ -6,6 +6,9 @@
  *   queueThumbnails: boolean
  *   browseViewMode: string - "grid" | "list"
  *   aboutInfo: object - { volumioUrl, entityId }
+ *   siteOrigin: string - cloud mode: the Worker-injected account site (<meta name="litgui-site">)
+ *   haCloud: array|null - HA mode: one entry per player, { id, name, host, result } where result
+ *     is undefined (not fetched yet), { ok: false } or { ok: true, status } (its GET /api/cloud)
  *
  * Events:
  *   volumio-setting-change: { key: string, value: any }
@@ -13,7 +16,7 @@
 import { LitElement, html, css } from "lit";
 import { unsafeHTML } from "lit/directives/unsafe-html.js";
 import { iconDark } from "../assets/branding/index.js";
-import { cloudState, cloudStateLabel, cloudDotClass, dashboardLink, pairAllowed, pairBlockedMessage, STALE_PAIR_MESSAGE } from "../utils/cloud-labels.js";
+import { cloudState, cloudStateLabel, cloudDotClass, cloudPairingLabel, dashboardLink, playerPageUrl, pairAllowed, pairBlockedMessage, STALE_PAIR_MESSAGE } from "../utils/cloud-labels.js";
 import { PairDraft } from "../utils/pair-draft.js";
 
 class VolumioSettingsPanel extends LitElement {
@@ -28,6 +31,8 @@ class VolumioSettingsPanel extends LitElement {
       cloudStatus: { type: Object },
       cloudPairPending: { type: Boolean },
       cloudPairError: { type: String },
+      siteOrigin: { type: String, attribute: "site-origin" },
+      haCloud: { type: Array },
     };
   }
 
@@ -346,6 +351,33 @@ class VolumioSettingsPanel extends LitElement {
         opacity: 0.4;
         cursor: default;
       }
+      a.btn {
+        display: inline-flex;
+        align-items: center;
+        text-decoration: none;
+        white-space: nowrap;
+      }
+      .btn.ghost {
+        background: transparent;
+        color: var(--primary-color, #03a9f4);
+        border: 1px solid var(--primary-color, #03a9f4);
+      }
+      .row-actions {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: flex-end;
+        gap: 8px;
+        flex-shrink: 0;
+      }
+      @media (max-width: 480px) {
+        .ha-cloud-player {
+          flex-direction: column;
+          align-items: stretch;
+        }
+        .ha-cloud-player .row-actions {
+          justify-content: flex-start;
+        }
+      }
       .pair-error {
         font-size: 12px;
         color: var(--error-color, #f44336);
@@ -373,13 +405,6 @@ class VolumioSettingsPanel extends LitElement {
       .dot-red {
         background: var(--error-color, #f44336);
       }
-      .cloud-link {
-        color: var(--primary-color, #EF9F27);
-        text-decoration: none;
-      }
-      .cloud-link:hover {
-        text-decoration: underline;
-      }
     `;
   }
 
@@ -395,6 +420,8 @@ class VolumioSettingsPanel extends LitElement {
     this._pairDraft = new PairDraft();
     this.cloudPairPending = false;
     this.cloudPairError = "";
+    this.siteOrigin = "";
+    this.haCloud = null;
   }
 
   render() {
@@ -486,9 +513,9 @@ class VolumioSettingsPanel extends LitElement {
             <div class="setting-info">
               <div class="setting-label"><span class="status-dot ${this._cloudDotClass()}"></span>Remote access</div>
               <div class="setting-desc">${this._cloudStateLabel()}</div>
-              ${this._renderDashboardLink()}
             </div>
           </div>
+          ${this._renderAccountRow()}
           ${this._cloudState() === "idle" || this._cloudState() === "error" ? html`
             <div class="setting-row">
               <input
@@ -515,6 +542,15 @@ class VolumioSettingsPanel extends LitElement {
           ` : ""}
         </div>
       ` : ""}
+
+      ${!this.standalone && this._accountLink() ? html`
+        <div class="section">
+          <div class="section-title">Account</div>
+          ${this._renderAccountRow()}
+        </div>
+      ` : ""}
+
+      ${this._renderHaCloud()}
 
       ${this.aboutInfo.volumioUrl && this.standalone && this.uiPort === "7777" ? html`
         <div class="section">
@@ -608,14 +644,76 @@ class VolumioSettingsPanel extends LitElement {
     return cloudDotClass(this.cloudStatus);
   }
 
-  // T59 PC-8: a link to the dashboard of the server this device is set up for, in every state. The
-  // origin is the plugin's `apiBase` (root's api-base file), not the status's service-written
-  // `origin`; nothing when there is no valid https apiBase (older plugin, service unavailable).
-  _renderDashboardLink() {
-    const link = dashboardLink(this.cloudStatus && this.cloudStatus.apiBase);
+  // The account site's dashboard, { href, host } or null. LAN (T59 PC-8): the dashboard of the server
+  // this device is set up for, in every state; the origin is the plugin's `apiBase` (root's api-base
+  // file), never the status's service-written `origin`; nothing without a valid https apiBase (older
+  // plugin, service unavailable). Cloud: the account site the Worker injected (`siteOrigin`); nothing
+  // without it. HA has neither (siteOrigin ""): each player's card carries its own link.
+  _accountLink() {
+    return this.standalone
+      ? dashboardLink(this.cloudStatus && this.cloudStatus.apiBase)
+      : dashboardLink(this.siteOrigin);
+  }
+
+  // The one "LitGUI account" row: the only dashboard link on the settings screen.
+  _renderAccountRow() {
+    const link = this._accountLink();
     if (!link) return "";
     return html`
-      <div class="setting-desc"><a class="cloud-link dashboard-link" href=${link.href} target="_blank" rel="noopener noreferrer">Open your LitGUI dashboard on ${link.host}</a></div>
+      <div class="setting-row account-row">
+        <div class="setting-info">
+          <div class="setting-label">LitGUI account</div>
+          <div class="setting-desc">${link.host}</div>
+        </div>
+        <a class="btn account-link" href=${link.href} target="_blank" rel="noopener noreferrer">Manage account</a>
+      </div>
+    `;
+  }
+
+  // HA: read-only LitGUI Cloud card, one row per player, from the integration's fetch of the
+  // player's GET /api/cloud (the browser never calls the player). Pairing happens on the player's
+  // own page, which "Open player settings" opens.
+  _renderHaCloud() {
+    if (!Array.isArray(this.haCloud) || this.haCloud.length === 0) return "";
+    return html`
+      <div class="section ha-cloud">
+        <div class="section-title">LitGUI Cloud</div>
+        ${this.haCloud.map((p) => this._renderHaCloudPlayer(p))}
+      </div>
+    `;
+  }
+
+  _renderHaCloudPlayer(p) {
+    const r = p.result;
+    const status = r && r.ok ? r.status : null;
+    let dot = "dot-grey";
+    let desc = "Checking…";
+    if (status) {
+      const label = cloudStateLabel(status);
+      const pairing = cloudPairingLabel(status);
+      dot = cloudDotClass(status);
+      desc = pairing && pairing !== label ? `${pairing} · ${label}` : label;
+    } else if (r) {
+      desc = "Couldn't reach this player's LitGUI service";
+    }
+    const link = status ? dashboardLink(status.apiBase) : null;
+    const page = playerPageUrl(p.host);
+    return html`
+      <div class="setting-row ha-cloud-player" data-player=${p.id}>
+        <div class="setting-info">
+          <div class="setting-label"><span class="status-dot ${dot}"></span>${p.name || p.id}</div>
+          <div class="setting-desc cloud-state">${desc}</div>
+          ${link ? html`<div class="setting-desc">LitGUI account: ${link.host}</div>` : ""}
+        </div>
+        <div class="row-actions">
+          ${link ? html`
+            <a class="btn ghost account-link" href=${link.href} target="_blank" rel="noopener noreferrer">Manage account</a>
+          ` : ""}
+          ${page ? html`
+            <a class="btn player-settings-link" href=${page} target="_blank" rel="noopener noreferrer">Open player settings</a>
+          ` : ""}
+        </div>
+      </div>
     `;
   }
 

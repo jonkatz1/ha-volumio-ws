@@ -92,7 +92,8 @@ test("live: active goes unavailable, other available: switches once, queue resub
   await s.update({ a: "playing", b: "playing" }); // A back: no switch back mid-session
   assert.equal(s.adapter.getActiveDeviceId(), "b");
   assert.deepEqual(s.log.subscribes, ["a", "b"]);
-  assert.equal(s.log.devicesEvents.length, events);
+  // A's return is announced once (its online dot), still on B.
+  assert.deepEqual(s.log.devicesEvents.slice(events), ["b"]);
   assert.deepEqual(storage.writes, []);
 });
 

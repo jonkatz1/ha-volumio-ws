@@ -17,7 +17,6 @@ function haPanel({ devices, active, state, shadowRoot = null }) {
     _searchQuery: "",
     _devices: devices,
     _activeDeviceId: active?.config_entry_id || "",
-    _offlinePickerOpen: false,
     _isFavorite: false,
     _adapter: {
       stale: false,
@@ -58,29 +57,23 @@ test("offline only device: offline state without Switch device; before the devic
   assert.match(loading, /volumio-now-playing/);
 });
 
-test("Switch device opens the top bar's device menu, or lists devices inline without one", () => {
+test("Switch device opens the top bar's player menu (desktop and mobile top bars both have it)", () => {
   const clicks = [];
-  const toggle = { getAttribute: () => "false", click: () => clicks.push("toggle") };
-  const topBar = { shadowRoot: { querySelector: (sel) => (sel === ".device-selector .icon-btn" ? toggle : null) } };
-  const desktop = haPanel({
+  let expanded = "false";
+  const toggle = { getAttribute: () => expanded, click: () => clicks.push("toggle") };
+  const topBar = { shadowRoot: { querySelector: (sel) => (sel === ".device-selector .device-toggle" ? toggle : null) } };
+  const p = haPanel({
     devices: [A, B],
     active: A,
     state: "unavailable",
     shadowRoot: { querySelector: (sel) => (sel === "volumio-top-bar" ? topBar : null) },
   });
   let stopped = false;
-  desktop._onOfflineSwitchDevice({ stopPropagation: () => { stopped = true; } });
+  p._onOfflineSwitchDevice({ stopPropagation: () => { stopped = true; } });
   assert.deepEqual(clicks, ["toggle"]);
   assert.equal(stopped, true); // else the top bar's outside-click handler closes the menu
 
-  // Mobile top bar has no device menu.
-  const mobile = haPanel({
-    devices: [A, B],
-    active: A,
-    state: "unavailable",
-    shadowRoot: { querySelector: () => ({ shadowRoot: { querySelector: () => null } }) },
-  });
-  mobile._onOfflineSwitchDevice({ stopPropagation() {} });
-  assert.equal(mobile._offlinePickerOpen, true);
-  assert.match(center(mobile), /Living Room/);
+  expanded = "true"; // already open: not toggled shut
+  p._onOfflineSwitchDevice({ stopPropagation() {} });
+  assert.deepEqual(clicks, ["toggle"]);
 });
