@@ -44,7 +44,7 @@ The rest of this README covers the Home Assistant integration.
 - Multi-device support with a top-bar player picker (every player by name, with an online/offline dot)
 - Keyboard shortcuts for power users
 - Dark and light theme support via HA theme variables
-- Settings panel with per-user preferences, and a read-only LitGUI Cloud card per player (pairing state, account dashboard link, a link to the player's own LitGUI page, where pairing happens)
+- Settings panel with per-user preferences, and for HA admins a read-only LitGUI Cloud card per player (pairing state, a Manage account link when the player names litgui.com or preview.litgui.com, a link to the player's own LitGUI page, where pairing happens)
 
 **Real-Time Connection** — WebSocket (Socket.IO) for push-based state, not polling:
 - Instant playback state updates via `pushState`
@@ -110,7 +110,7 @@ Each device has a "Configure" option in Settings → Integrations:
 
 Add each Volumio device as a separate integration entry. The panel's player picker (top bar, desktop and mobile) lists every player with an online/offline dot and switches between them; with a single player it just shows its name.
 
-The panel's Settings → LitGUI Cloud card reads each player's LitGUI status through Home Assistant (the integration calls the player's `http://<host>:7777/api/cloud` over your network). The player's LitGUI plugin only answers requests addressed to an IP address, `localhost` or the player's own hostname (or hostname`.local`), so a player configured under another DNS name shows "Couldn't reach this player's LitGUI service".
+The panel's Settings → LitGUI Cloud card (HA admins only) reads each player's LitGUI status through Home Assistant (the integration calls the player's `http://<host>:7777/api/cloud` over your network, at most once every 10 seconds). The configured host must be a plain IP address or host name (no scheme, port or path). The player's LitGUI plugin only answers requests addressed to an IP address, `localhost` or the player's own hostname (or hostname`.local`), so a player configured under another DNS name shows "Couldn't reach this player's LitGUI service".
 
 ## Services
 

@@ -13,14 +13,13 @@ Endpoints:
     build its device selector and resolve the active device.
   volumio_ws/subscribe_queue — Subscribe to real-time queue updates
     for a specific Volumio device (selected by config_entry_id).
-  volumio_ws/cloud_status — Read-only LitGUI cloud status of every
-    configured player, fetched from each player's GET :7777/api/cloud
+  volumio_ws/cloud_status — Admin only. Read-only LitGUI cloud status of
+    every configured player, fetched from each player's GET :7777/api/cloud
     (see cloud_status.py). The panel never fetches the player itself.
 """
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from typing import Any
 
@@ -33,11 +32,14 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-from .cloud_status import fetch_cloud_status
+from .cloud_status import CloudStatusBatch
 from .const import DEFAULT_PORT, DOMAIN
 from .coordinator import VolumioWebSocketCoordinator
 
 _LOGGER = logging.getLogger(__name__)
+
+# hass.data key of the shared CloudStatusBatch (hass.data[DOMAIN] holds coordinators).
+_CLOUD_STATUS_KEY = f"{DOMAIN}_cloud_status"
 
 
 @callback
@@ -105,6 +107,7 @@ async def ws_list_devices(
     connection.send_result(msg["id"], {"devices": devices})
 
 
+@websocket_api.require_admin
 @websocket_api.websocket_command(
     {
         vol.Required("type"): "volumio_ws/cloud_status",
@@ -116,18 +119,21 @@ async def ws_cloud_status(
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
 ) -> None:
-    """Return every configured player's LitGUI cloud status.
+    """Return every configured player's LitGUI cloud status (admins only).
 
     Result: {"players": [{"config_entry_id", "status"}]}, one per config
-    entry, fetched concurrently (3 s timeout each). status is the
-    player's /api/cloud snapshot reduced to state, detail, deviceId,
-    name, origin and apiBase, or null when the player's LitGUI service
-    couldn't be reached. Read-only: nothing is sent to the player.
+    entry. status is the player's /api/cloud snapshot reduced to state,
+    detail, name and apiBase, or null when the player's LitGUI service
+    couldn't be reached (or its host is not a plain host). One batch for
+    all callers: concurrent calls share the fetch in flight, a result is
+    reused for 10 s, at most 4 players are fetched at once (3 s timeout
+    each). Read-only: nothing is sent to the player.
     """
-    session = async_get_clientsession(hass)
+    batch: CloudStatusBatch = hass.data.setdefault(_CLOUD_STATUS_KEY, CloudStatusBatch())
     entries = hass.config_entries.async_entries(DOMAIN)
-    statuses = await asyncio.gather(
-        *(fetch_cloud_status(session, entry.data.get(CONF_HOST, "")) for entry in entries)
+    statuses = await batch.statuses(
+        async_get_clientsession(hass),
+        [(entry.entry_id, entry.data.get(CONF_HOST, "")) for entry in entries],
     )
     connection.send_result(
         msg["id"],

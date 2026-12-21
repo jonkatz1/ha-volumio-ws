@@ -105,36 +105,100 @@ export function cloudStateLabel(status) {
 }
 
 const PAIRED_STATES = new Set(["running", "waiting-tunnel", "lapsed", "server_mismatch"]);
-const UNPAIRED_STATES = new Set(["idle", "claiming", "revoked"]);
+const UNPAIRED_STATES = new Set(["idle", "revoked"]);
+
+// "claiming" details once the SERVER HAS CONFIRMED the claim and only the local publish remains
+// (plugin/litgui-tunnel-wrapper.sh, CL_STATE=final): claim_gate's resume of a final claim record
+// writes "finishing pairing"; claim_finalise, retrying the local store, writes
+// "local storage error -- finishing pairing". Every other "claiming" detail is a claim still
+// awaiting the server: "code received" and "confirming pairing with server" (claim_gate, pending
+// claim / ambiguous answer), "local storage error -- retrying" (claim record or identity not yet
+// stored, nothing sent), "server busy -- retrying" (register failed).
+const CLAIM_CONFIRMED_DETAILS = new Set(["finishing pairing", "local storage error -- finishing pairing"]);
+
+function claimConfirmed(state, detail) {
+  return state === "claiming" && CLAIM_CONFIRMED_DETAILS.has(detail);
+}
 
 /**
  * "Paired" / "Not paired" where the state says so, for the HA read-only card: running, connecting,
- * lapsed and server_mismatch (pairing kept) are paired; idle, claiming and revoked are not, except
- * "revoked" while it is still being verified with the server. "" when the state alone can't tell
- * (starting, unavailable, unsupported, error: the wrapper's deviceId is set mid-claim too); the
- * state label then stands alone.
+ * lapsed and server_mismatch (pairing kept) are paired, and so is a claim the server has confirmed
+ * that is finishing locally; idle and revoked are not, except "revoked" while it is still being
+ * verified with the server. "" when the state alone can't tell: a claim awaiting the server
+ * ("Pairing…" says it), starting, unavailable, unsupported, error; the state label then stands alone.
  */
 export function cloudPairingLabel(status) {
   const state = cloudState(status);
   const detail = status && typeof status.detail === "string" ? status.detail : "";
   if (state === "revoked" && detail.startsWith("verifying with server")) return "Paired";
-  if (PAIRED_STATES.has(state)) return "Paired";
+  if (PAIRED_STATES.has(state) || claimConfirmed(state, detail)) return "Paired";
   if (UNPAIRED_STATES.has(state)) return "Not paired";
   return "";
+}
+
+/** The HA card's status line: "<Paired|Not paired> · <state label>", or the state label alone. */
+export function cloudSummary(status) {
+  const state = cloudState(status);
+  const detail = status && typeof status.detail === "string" ? status.detail : "";
+  if (claimConfirmed(state, detail)) return "Paired · finishing setup";
+  const label = cloudStateLabel(status);
+  const pairing = cloudPairingLabel(status);
+  return pairing && pairing !== label ? `${pairing} · ${label}` : label;
 }
 
 /** Port of the LitGUI plugin's own page on the player (plugin/index.js DEFAULT_PORT). */
 export const LITGUI_PORT = 7777;
 
+const IPV4 = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
+const DNS_LABEL = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
+// A last label like this makes URL parsers read the host as an IPv4 number.
+const NUMERIC_LABEL = /^(0x[0-9a-f]*|\d+)$/;
+
 /**
- * The player's own LitGUI page (where pairing happens), from the HA config entry's host: a host
- * name, IPv4 or IPv6 literal. null for anything else, so the link is never built from garbage.
+ * The player's own LitGUI page (where pairing happens), from the HA config entry's host, with the
+ * same rules as the integration's fetch (cloud_status.canonical_host): an IPv4 literal, an IPv6
+ * literal bare or in one pair of brackets (as HA stores it, "[fd00::26]"; the URL gets exactly one
+ * pair) or a DNS host name. null for anything with a scheme, path, port, userinfo, "?", "#", "%" or
+ * whitespace, so the link is never built from garbage.
  */
 export function playerPageUrl(host) {
-  if (typeof host !== "string" || !host) return null;
-  if (/^[A-Za-z0-9.-]+$/.test(host)) return `http://${host}:${LITGUI_PORT}/`;
-  if (/^[0-9A-Fa-f:.]+$/.test(host) && host.includes(":")) return `http://[${host}]:${LITGUI_PORT}/`;
-  return null;
+  if (typeof host !== "string" || !host || host.length > 253 || /[\s/?#%@\\]/.test(host)) return null;
+  const bracketed = host.startsWith("[") && host.endsWith("]");
+  const inner = bracketed ? host.slice(1, -1) : host;
+  if (/[[\]]/.test(inner)) return null;
+  if (inner.includes(":")) {
+    // IPv6: the URL parser validates the literal and canonicalises it.
+    let url;
+    try {
+      url = new URL(`http://[${inner}]:${LITGUI_PORT}/`);
+    } catch {
+      return null;
+    }
+    return url.href;
+  }
+  if (bracketed) return null;
+  if (IPV4.test(host)) return `http://${host}:${LITGUI_PORT}/`;
+  const name = host.toLowerCase();
+  const labels = name.split(".");
+  if (!labels.every((l) => DNS_LABEL.test(l)) || NUMERIC_LABEL.test(labels[labels.length - 1])) return null;
+  return `http://${name}:${LITGUI_PORT}/`;
+}
+
+/**
+ * HA only: the LitGUI account sites a "Manage account" button may open. In HA the apiBase comes
+ * from the player's unauthenticated LAN reply, so any other https origin is shown as text only.
+ * (LAN and cloud take the origin from the player page itself or from the Worker.)
+ */
+export const LITGUI_ACCOUNT_ORIGINS = new Set(["https://litgui.com", "https://preview.litgui.com"]);
+
+/**
+ * The HA card's account line from the player's apiBase: { href, host, trusted } where trusted means
+ * the origin is one of LITGUI_ACCOUNT_ORIGINS; null without a valid https apiBase (dashboardLink).
+ */
+export function haAccountLink(apiBase) {
+  const link = dashboardLink(apiBase);
+  if (!link) return null;
+  return { ...link, trusted: LITGUI_ACCOUNT_ORIGINS.has(new URL(link.href).origin) };
 }
 
 /** Status dot class. */

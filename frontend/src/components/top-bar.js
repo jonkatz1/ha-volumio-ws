@@ -41,6 +41,7 @@ class VolumioTopBar extends LitElement {
       _searchValue: { type: String, state: true },
       _searchFocused: { type: Boolean, state: true },
       _deviceMenuOpen: { type: Boolean, state: true },
+      _menuMaxHeight: { type: Number, state: true },
       _mobileSearchOpen: { type: Boolean, state: true },
     };
   }
@@ -50,7 +51,8 @@ class VolumioTopBar extends LitElement {
       :host {
         display: block;
         position: relative;
-        z-index: 100;
+        /* Above the player bar (100, later in the DOM): the player menu can reach down over it. */
+        z-index: 101;
       }
 
       .topbar {
@@ -318,6 +320,11 @@ class VolumioTopBar extends LitElement {
         box-shadow: 0 4px 16px rgba(0,0,0,0.4);
         padding: 4px;
         z-index: 110;
+        box-sizing: border-box;
+        /* Fallback; on open the menu is capped at the viewport height left below the toggle. */
+        max-height: calc(100vh - 64px);
+        overflow-y: auto;
+        overscroll-behavior: contain;
       }
 
       .device-menu-item {
@@ -754,7 +761,7 @@ class VolumioTopBar extends LitElement {
       `;
     }
     return html`
-      <div class="device-selector">
+      <div class="device-selector" @keydown=${this._onPickerKeydown}>
         <button
           class="device-toggle"
           @click=${this._toggleDeviceMenu}
@@ -767,13 +774,19 @@ class VolumioTopBar extends LitElement {
           <litgui-icon icon="mdi:chevron-down"></litgui-icon>
         </button>
         ${this._deviceMenuOpen ? html`
-          <div class="device-menu" role="listbox">
+          <div
+            class="device-menu"
+            role="listbox"
+            style=${this._menuMaxHeight ? `max-height: ${this._menuMaxHeight}px` : ""}
+          >
             ${devices.map((d) => {
               const isActive = d.config_entry_id === this.activeDeviceId;
               return html`
                 <button
                   class="device-menu-item ${isActive ? "active" : ""}"
                   role="option"
+                  tabindex="-1"
+                  data-id=${d.config_entry_id}
                   aria-selected=${isActive ? "true" : "false"}
                   aria-label="${nameOf(d)}, ${availability(d)}"
                   @click=${() => this._selectDevice(d.config_entry_id)}
@@ -794,11 +807,88 @@ class VolumioTopBar extends LitElement {
 
   _toggleDeviceMenu(e) {
     e.stopPropagation();
-    this._deviceMenuOpen = !this._deviceMenuOpen;
+    this._setDeviceMenu(!this._deviceMenuOpen);
   }
 
-  _selectDevice(configEntryId) {
-    this._deviceMenuOpen = false;
+  /**
+   * Open or close the player menu; `focus` ("active" | "first" | "last" | "toggle") moves focus
+   * once rendered. On open the menu is capped at the viewport height left below the toggle, so
+   * every player stays reachable (it scrolls) on a short screen.
+   */
+  _setDeviceMenu(open, focus = null) {
+    if (open) {
+      const toggle = this.shadowRoot?.querySelector(".device-toggle");
+      const bottom = toggle ? toggle.getBoundingClientRect().bottom : 0;
+      this._menuMaxHeight = Math.max(96, Math.floor(window.innerHeight - bottom - 12));
+    }
+    this._deviceMenuOpen = open;
+    if (focus) this.updateComplete.then(() => this._focusPicker(focus));
+  }
+
+  _pickerOptions() {
+    return [...(this.shadowRoot?.querySelectorAll(".device-menu-item") || [])];
+  }
+
+  _focusPicker(where, from = null) {
+    if (where === "toggle") {
+      this.shadowRoot?.querySelector(".device-toggle")?.focus();
+      return;
+    }
+    const options = this._pickerOptions();
+    if (options.length === 0) return;
+    let i = 0;
+    if (where === "last") i = options.length - 1;
+    else if (where === "active") i = Math.max(0, options.findIndex((o) => o.getAttribute("aria-selected") === "true"));
+    else if (where === "next" || where === "prev") {
+      const at = options.indexOf(from);
+      i = (at + (where === "next" ? 1 : -1) + options.length) % options.length;
+    }
+    options[i].focus();
+  }
+
+  /**
+   * Keys on the picker stay in the picker: each key handled here is preventDefault()ed, which the
+   * panel's global shortcuts (Space = play/pause, arrows = seek/volume) take as "already handled".
+   * Space/Enter toggle the menu on the button and pick the focused player on an option; arrows,
+   * Home and End move between players; Escape closes the menu and returns focus to the button.
+   */
+  _onPickerKeydown(e) {
+    const target = e.target;
+    const option = target?.closest?.(".device-menu-item") || null;
+    if (!option && !target?.closest?.(".device-toggle")) return;
+    switch (e.key) {
+      case " ":
+      case "Enter":
+        e.preventDefault();
+        if (option) this._selectDevice(option.dataset.id, true);
+        else this._setDeviceMenu(!this._deviceMenuOpen, this._deviceMenuOpen ? null : "active");
+        return;
+      case "ArrowDown":
+      case "ArrowUp":
+        e.preventDefault();
+        if (!this._deviceMenuOpen) this._setDeviceMenu(true, e.key === "ArrowDown" ? "active" : "last");
+        else if (option) this._focusPicker(e.key === "ArrowDown" ? "next" : "prev", option);
+        else this._focusPicker(e.key === "ArrowDown" ? "first" : "last");
+        return;
+      case "Home":
+      case "End":
+        if (!this._deviceMenuOpen) return;
+        e.preventDefault();
+        this._focusPicker(e.key === "Home" ? "first" : "last");
+        return;
+      case "Escape":
+        if (!this._deviceMenuOpen) return;
+        e.preventDefault();
+        this._setDeviceMenu(false, "toggle");
+        return;
+      case "Tab":
+        if (this._deviceMenuOpen) this._setDeviceMenu(false);
+        return;
+    }
+  }
+
+  _selectDevice(configEntryId, refocus = false) {
+    this._setDeviceMenu(false, refocus ? "toggle" : null);
     // Sent for the active device too: picking it is an explicit choice.
     this.dispatchEvent(new CustomEvent("volumio-device-change", {
       detail: { config_entry_id: configEntryId },

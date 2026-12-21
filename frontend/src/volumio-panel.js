@@ -1713,7 +1713,7 @@ class VolumioPanel extends LitElement {
         .cloudPairPending=${this._cloudPairPending}
         .cloudPairError=${this._cloudPairError}
         site-origin=${this._mode === "cloud" ? siteOrigin() : ""}
-        .haCloud=${this._mode === "ha" ? this._haCloudPlayers() : null}
+        .haCloud=${this._haCloudAllowed() ? this._haCloudPlayers() : null}
         ui-port="${typeof window !== "undefined" && window.location ? window.location.port : ""}"
         .aboutInfo=${{
           volumioUrl: this._adapter.getVolumioUrl(),
@@ -2731,12 +2731,13 @@ class VolumioPanel extends LitElement {
   /**
    * Start/stop the cloud status poll so it runs exactly while the
    * settings view is on screen: the device's own status (standalone,
-   * every 5 s) or every player's, via the integration (HA, every 10 s).
-   * Called from updated() on every render — both branches are idempotent.
+   * every 5 s) or every player's, via the integration (HA admins only,
+   * every 10 s). Called from updated() on every render — both branches
+   * are idempotent.
    */
   _syncCloudPolling() {
     const ha = this._mode === "ha";
-    const shouldPoll = (ha || this._mode === "volumio") && this._activeView === "settings";
+    const shouldPoll = (ha ? this._haCloudAllowed() : this._mode === "volumio") && this._activeView === "settings";
     if (shouldPoll && this._cloudPollTimer === null) {
       const fetch = ha ? () => this._fetchHaCloud() : () => this._fetchCloudStatus();
       // Immediate fetch on view-enter; the interval takes over from there.
@@ -2759,6 +2760,14 @@ class VolumioPanel extends LitElement {
     if (fetched && fetched.state === "idle" && inWindow) return;
     this._pairSubmittedAt = 0;
     this._cloudStatus = fetched;
+  }
+
+  /**
+   * HA: the LitGUI Cloud card is for HA admins (volumio_ws/cloud_status is
+   * admin-only); for anyone else the section is hidden and never fetched.
+   */
+  _haCloudAllowed() {
+    return this._mode === "ha" && !!this.hass?.user?.is_admin;
   }
 
   /** HA: every player's cloud status; a reply older than the latest request is dropped. */

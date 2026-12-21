@@ -51,7 +51,9 @@ class VolumioToastNotification extends LitElement {
         display: flex;
         align-items: center;
         gap: 12px;
-        pointer-events: auto;
+        /* Closed, it is invisible but stays in place: it must not swallow taps (e.g. on a player in
+           the top bar's menu that reaches down this far on a short screen). */
+        pointer-events: none;
         opacity: 0;
         transform: translateY(20px);
         transition: opacity 200ms ease-out, transform 200ms ease-out;
@@ -60,6 +62,7 @@ class VolumioToastNotification extends LitElement {
       :host([open]) .toast {
         opacity: 1;
         transform: translateY(0);
+        pointer-events: auto;
       }
 
       .toast-message {

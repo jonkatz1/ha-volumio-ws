@@ -16,7 +16,7 @@
 import { LitElement, html, css } from "lit";
 import { unsafeHTML } from "lit/directives/unsafe-html.js";
 import { iconDark } from "../assets/branding/index.js";
-import { cloudState, cloudStateLabel, cloudDotClass, cloudPairingLabel, dashboardLink, playerPageUrl, pairAllowed, pairBlockedMessage, STALE_PAIR_MESSAGE } from "../utils/cloud-labels.js";
+import { cloudState, cloudStateLabel, cloudDotClass, cloudSummary, dashboardLink, haAccountLink, playerPageUrl, pairAllowed, pairBlockedMessage, STALE_PAIR_MESSAGE } from "../utils/cloud-labels.js";
 import { PairDraft } from "../utils/pair-draft.js";
 
 class VolumioSettingsPanel extends LitElement {
@@ -689,24 +689,25 @@ class VolumioSettingsPanel extends LitElement {
     let dot = "dot-grey";
     let desc = "Checking…";
     if (status) {
-      const label = cloudStateLabel(status);
-      const pairing = cloudPairingLabel(status);
       dot = cloudDotClass(status);
-      desc = pairing && pairing !== label ? `${pairing} · ${label}` : label;
+      desc = cloudSummary(status);
     } else if (r) {
       desc = "Couldn't reach this player's LitGUI service";
     }
-    const link = status ? dashboardLink(status.apiBase) : null;
+    // The apiBase comes from the player's unauthenticated LAN reply: a button only for a LitGUI site.
+    const link = status ? haAccountLink(status.apiBase) : null;
     const page = playerPageUrl(p.host);
     return html`
       <div class="setting-row ha-cloud-player" data-player=${p.id}>
         <div class="setting-info">
           <div class="setting-label"><span class="status-dot ${dot}"></span>${p.name || p.id}</div>
           <div class="setting-desc cloud-state">${desc}</div>
-          ${link ? html`<div class="setting-desc">LitGUI account: ${link.host}</div>` : ""}
+          ${link ? html`
+            <div class="setting-desc account-host">LitGUI account: ${link.host}${link.trusted ? "" : " (not a LitGUI site)"}</div>
+          ` : ""}
         </div>
         <div class="row-actions">
-          ${link ? html`
+          ${link && link.trusted ? html`
             <a class="btn ghost account-link" href=${link.href} target="_blank" rel="noopener noreferrer">Manage account</a>
           ` : ""}
           ${page ? html`
