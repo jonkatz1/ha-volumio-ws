@@ -73,8 +73,8 @@ class LitguiAiSheet extends LitElement {
       }
     }
     // X-14 (P3/P9): the shown item changed (URI or queue position; the playback record's title/artist
-    // can legitimately differ from the queue row's projection, P24): a seed for the old item is
-    // dropped and status is re-read
+    // can legitimately differ from the queue row's projection, P24): a seed for the old item and the
+    // cached current item are dropped, so "Use current track" is off until the next status read
     if (changed.has("track") && this._session) {
       const old = changed.get("track");
       const t = this.track || {};

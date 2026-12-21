@@ -522,8 +522,9 @@ test("AI-on copy: unreachable keeps the network line", () => {
   assert.equal(errorCopy("unreachable"), NET);
 });
 
-// T73 AI-on X-14 (F-23): the sheet re-reads status when the shown item changes.
-test("X-14: eligible track -> another track at the same position -> status is re-read and offers the new seed", withEnv(async (env) => {
+// T73 AI-on X-14 (F-23, N-8): a shown-item change drops the cached seed and current item without a
+// status read; the next status read (the sheet opening) offers the new item.
+test("X-14: eligible track -> another track at the same position -> seed and current dropped, option off, no status read; reopening offers the new seed", withEnv(async (env) => {
   env.start();
   const s = await consented(env);
   const a = { title: "Now Playing", uri: env.v.queue[0].uri, position: 0 };
@@ -536,9 +537,17 @@ test("X-14: eligible track -> another track at the same position -> status is re
   sent.length = 0;
   env.v.queue = [{ uri: "music-library/NAS/next.flac", service: "mpd", title: "Next Song", artist: "Next Artist", album: "Next Album" }];
   const b = { title: "Next Song", uri: "music-library/NAS/next.flac", position: 0 };
-  await s.trackChanged(b);
-  assert.equal(sent.filter((x) => x.op === "status").length, 1, "one status re-read");
+  s.trackChanged(b);
+  await flush();
+  assert.equal(sent.length, 0, "no status read on a track change");
   assert.equal(s.seed, null, "the old seed is dropped");
+  assert.equal(s.message, errorCopy("seed_changed"));
+  assert.equal(s.status.radio.current, undefined, "the cached current item is dropped");
+  assert.equal(s.seedOffered(b), false, "'Use current track' is off");
+  assert.equal(s.seedOffered(a), false, "the old track isn't offered either");
+  s.close();
+  await s.open();
+  assert.equal(sent.filter((x) => x.op === "status").length, 1, "the sheet opening reads status");
   assert.equal(s.status.radio.current.seed.title, "Next Song");
   assert.equal(s.seedOffered(b), true);
 }));
@@ -550,7 +559,7 @@ test("X-14: a status without radio.current turns 'Use current track' off", withE
   assert.equal(s.seedOffered(a), true, "control");
   env.v.queue = [];
   const b = { title: "Some Radio", uri: "http://stream.example/x.mp3", position: 0 };
-  await s.trackChanged(b);
+  await s.refresh();
   assert.equal(s.status.radio.current, undefined);
   assert.equal(s.seedOffered(b), false);
 }));
