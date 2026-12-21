@@ -99,7 +99,7 @@ const ERROR_COPY = {
   job_not_found: COPY.gone,
   state_changed: COPY.queueChanged,
   ai_unavailable: "AI playlists are temporarily unavailable.",
-  too_large: "That request is too big. Try a shorter prompt or fewer tracks.",
+  too_large: "This request is too large for AI playlists. Try a shorter or more specific prompt.",
   device_error: "Something went wrong on the player. Try again.",
   consent_withdrawn: COPY.off,
   cleared: COPY.cleared,
@@ -203,7 +203,7 @@ export function uncertainApplied(op, expect, gens) {
  * must confirm again. Nothing is substituted.
  */
 export class AiSession {
-  constructor({ request, setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (t) => clearTimeout(t), onChange = () => {} }) {
+  constructor({ request, setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (t) => clearTimeout(t), onChange = () => {}, track = null }) {
     this.request = request;
     this.setTimer = setTimer;
     this.clearTimer = clearTimer;
@@ -218,6 +218,11 @@ export class AiSession {
     this.seed = null;
     this.seedPending = null; // the track a confirmation in flight is for
     this.seedSeq = 0; // bumped by every confirm / uncheck / track change: stale confirmations are dropped
+    // the item the player shows ({uri, position}) and its revision, bumped on every URI or position
+    // change; statusTrack: the shown item the cached status's current item was read for
+    this.shown = track ? { uri: track.uri, position: track.position } : null;
+    this.trackRev = 0;
+    this.statusTrack = null;
     this.timer = null;
     this.closed = false;
   }
@@ -265,12 +270,18 @@ export class AiSession {
   }
 
   /**
-   * X-14: the player's position or current URI changed while the sheet is open. A confirmed seed for
-   * another item is dropped (P3, P9) and so is the cached current item with its seed projection, which
-   * turns "Use current track" off. No status is read here (the consent v5 data flow): the next status
-   * read (the sheet opening) offers the new item.
+   * X-14: the player's position or current URI changed. A confirmed seed for another item is dropped
+   * (P3, P9) and so is the cached current item with its seed projection, which turns "Use current
+   * track" off. No status is read here (the consent v5 data flow): the next status read (the sheet
+   * opening) offers the new item; any read started before the change brings no current item.
    */
   trackChanged(track) {
+    const next = track ? { uri: track.uri, position: track.position } : null;
+    const prev = this.shown;
+    if (prev === next || (prev && next && prev.uri === next.uri && prev.position === next.position)) return;
+    this.shown = next;
+    this.trackRev++;
+    this.statusTrack = null;
     const seed = this.seed || this.seedPending;
     if (seed && (!track || track.uri !== seed.uri || track.position !== seed.position)) this.dropSeed();
     if (this.status && this.status.radio && this.status.radio.current) {
@@ -278,10 +289,42 @@ export class AiSession {
     }
   }
 
-  /** "Use current track" is offered only when status reports the shown item with a seed projection. */
+  /**
+   * "Use current track" is offered only when status, read for this exact shown item (URI and
+   * position), reports it with a seed projection.
+   */
   seedOffered(track) {
     const cur = this.status && this.status.radio && this.status.radio.current;
-    return !!(track && track.title && cur && cur.position === track.position && cur.seed);
+    const at = this.statusTrack;
+    return !!(track && track.title && cur && cur.seed && cur.position === track.position &&
+      at && at.uri === track.uri && at.position === track.position);
+  }
+
+  /**
+   * The one way status is read and applied. A response to a request started before the latest shown
+   * URI or position change carries no current item (it may describe the previous one). A status with
+   * no current item drops the confirmed and pending seeds and any confirmation in flight, before Build
+   * can read a marker. Returns the _send result (data = the status as applied) and whether a seed was
+   * dropped.
+   */
+  async _readStatus() {
+    const rev = this.trackRev;
+    const r = await this._send({ op: "status" });
+    if (!r.ok) return r;
+    let s = r.data;
+    const radio = s.radio && typeof s.radio === "object" ? s.radio : null;
+    const real = radio && radio.current;
+    if (real && rev !== this.trackRev) s = { ...s, radio: { ...radio, current: undefined } };
+    this.status = s;
+    this.statusTrack = rev === this.trackRev ? this.shown : null;
+    let dropped = false;
+    if (!real && (this.seed || this.seedPending)) {
+      this.seedSeq++;
+      this.seed = null;
+      this.seedPending = null;
+      dropped = true;
+    }
+    return { ok: true, data: s, dropped };
   }
 
   _set(patch) {
@@ -335,7 +378,7 @@ export class AiSession {
 
   /** Read status and derive the view. */
   async refresh() {
-    const r = await this._send({ op: "status" });
+    const r = await this._readStatus();
     if (this.closed) return;
     if (!r.ok) {
       this._stopPoll();
@@ -344,21 +387,24 @@ export class AiSession {
       return;
     }
     const s = r.data;
-    this.status = s;
     if (s.uncertain) {
       this._set({ view: "checking", message: COPY.checking });
       return this._poll();
     }
     if (this.view === "checking" && this.pending) return this._settleUncertain(s);
-    this._fromStatus(s);
+    this._fromStatus(s, r.dropped ? errorCopy("seed_changed") : undefined);
   }
 
   _fromStatus(s, message) {
     const j = s.job;
     const mine = j && this.job && j.id === this.job.id;
+    // this sheet's job ended by another tab: history cleared (-> the form) or AI turned off (-> the
+    // disclosure), each with its line
+    const ended = mine && j.phase === "cancelled" && (j.error === "cleared" || j.error === "consent_withdrawn") ? errorCopy(j.error) : null;
+    if (ended) this.job = null;
     if (!s.consent) {
       this._stopPoll();
-      this._set({ view: "disclosure", message: message ?? "" });
+      this._set({ view: "disclosure", message: ended ?? message ?? "" });
       return;
     }
     if (j && LIVE.has(j.phase)) {
@@ -391,7 +437,7 @@ export class AiSession {
       return;
     }
     this.job = null;
-    this._set({ view: "form", message: message ?? "" });
+    this._set({ view: "form", message: ended ?? message ?? "" });
   }
 
   _settleUncertain(s) {
@@ -428,8 +474,8 @@ export class AiSession {
   }
 
   async _fresh() {
-    const r = await this._send({ op: "status" });
-    if (r.ok) this.status = r.data;
+    const r = await this._readStatus();
+    if (r.dropped) this._set({ message: errorCopy("seed_changed") });
     return r;
   }
 

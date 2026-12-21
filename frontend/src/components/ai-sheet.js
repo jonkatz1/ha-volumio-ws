@@ -65,6 +65,7 @@ class LitguiAiSheet extends LitElement {
           this._session = new AiSession({
             request: (body) => this.adapter.aiRequest(body),
             onChange: () => { this._tick++; },
+            track: this.track,
           });
         }
         this._session.open();
@@ -72,14 +73,11 @@ class LitguiAiSheet extends LitElement {
         this._session.close();
       }
     }
-    // X-14 (P3/P9): the shown item changed (URI or queue position; the playback record's title/artist
-    // can legitimately differ from the queue row's projection, P24): a seed for the old item and the
-    // cached current item are dropped, so "Use current track" is off until the next status read
-    if (changed.has("track") && this._session) {
-      const old = changed.get("track");
-      const t = this.track || {};
-      if (old !== undefined && (!old || old.uri !== t.uri || old.position !== t.position)) this._session.trackChanged(this.track);
-    }
+    // X-14 (P3/P9): the shown item (URI and queue position; the playback record's title/artist can
+    // legitimately differ from the queue row's projection, P24). On a change the session drops a seed
+    // for the old item and the cached current item, so "Use current track" is off until the next
+    // status read; an unchanged item is a no-op
+    if (changed.has("track") && this._session) this._session.trackChanged(this.track);
   }
 
   disconnectedCallback() {

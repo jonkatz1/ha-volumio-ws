@@ -11,9 +11,10 @@ import { withEnv, flush, fakeWorker } from "../plugin/ai-harness.mjs";
 import { AiSession, COPY, PHASE_COPY, PLAY_NOW_ENABLED, errorCopy, uncertainApplied } from "../../frontend/src/utils/ai-flow.js";
 
 /** A session on a manual timer list: pump() fires the due polls and lets everything settle. */
-function sheet(env) {
+function sheet(env, track = null) {
   const timers = [];
   const s = new AiSession({
+    track,
     request: fakeWorker(env),
     setTimer: (fn) => { const t = { fn }; timers.push(t); return t; },
     clearTimer: (t) => { const i = timers.indexOf(t); if (i !== -1) timers.splice(i, 1); },
@@ -29,8 +30,8 @@ function sheet(env) {
   return s;
 }
 
-async function consented(env) {
-  const s = sheet(env);
+async function consented(env, track = null) {
+  const s = sheet(env, track);
   await s.open();
   if (s.view === "disclosure") await s.accept();
   assert.equal(s.view, "form", s.message);
@@ -497,12 +498,8 @@ const NET = "Couldn't reach LitGUI. Try again in a moment.";
 test("AI-on copy: ai_unavailable -> temporarily unavailable", () => {
   assert.equal(errorCopy("ai_unavailable"), "AI playlists are temporarily unavailable.");
 });
-test("AI-on copy: too_large -> its own line suggesting a shorter prompt or fewer tracks", () => {
-  const t = errorCopy("too_large");
-  assert.notEqual(t, NET);
-  assert.match(t, /too big/);
-  assert.match(t, /shorter prompt/);
-  assert.match(t, /fewer tracks/);
+test("AI-on copy: too_large -> its own line suggesting a shorter or more specific prompt", () => {
+  assert.equal(errorCopy("too_large"), "This request is too large for AI playlists. Try a shorter or more specific prompt.");
 });
 test("AI-on copy: device_error -> its own line about the player", () => {
   const t = errorCopy("device_error");
@@ -526,9 +523,10 @@ test("AI-on copy: unreachable keeps the network line", () => {
 // status read; the next status read (the sheet opening) offers the new item.
 test("X-14: eligible track -> another track at the same position -> seed and current dropped, option off, no status read; reopening offers the new seed", withEnv(async (env) => {
   env.start();
-  const s = await consented(env);
   const a = { title: "Now Playing", uri: env.v.queue[0].uri, position: 0 };
+  const s = await consented(env, a);
   assert.equal(s.status.radio.current.seed.title, "Now Playing");
+  assert.equal(s.seedOffered(a), true, "control");
   const sent = [];
   const real = s.request;
   s.request = (b) => { sent.push(b); return real(b); };
@@ -554,12 +552,87 @@ test("X-14: eligible track -> another track at the same position -> seed and cur
 
 test("X-14: a status without radio.current turns 'Use current track' off", withEnv(async (env) => {
   env.start();
-  const s = await consented(env);
   const a = { title: "Now Playing", uri: env.v.queue[0].uri, position: 0 };
+  const s = await consented(env, a);
   assert.equal(s.seedOffered(a), true, "control");
   env.v.queue = [];
-  const b = { title: "Some Radio", uri: "http://stream.example/x.mp3", position: 0 };
   await s.refresh();
   assert.equal(s.status.radio.current, undefined);
-  assert.equal(s.seedOffered(b), false);
+  assert.equal(s.seedOffered(a), false);
 }));
+
+test("X-14 review: a delayed status carrying track A's snapshot, landing after B replaced A at the same position, doesn't offer a seed", withEnv(async (env) => {
+  env.start();
+  const a = { title: "Now Playing", uri: env.v.queue[0].uri, position: 0 };
+  const s = await consented(env, a);
+  const real = s.request;
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  let statusReads = 0;
+  s.request = async (body) => {
+    const r = await real(body);
+    if (body.op === "status") { statusReads++; await gate; }
+    return r;
+  };
+  const p = s.refresh();
+  await flush();
+  assert.equal(statusReads, 1, "the status (A's snapshot) was read before the change");
+  env.v.queue = [{ uri: "music-library/NAS/next.flac", service: "mpd", title: "Next Song", artist: "Next Artist", album: "Next Album" }];
+  const b = { title: "Next Song", uri: "music-library/NAS/next.flac", position: 0 };
+  s.trackChanged(b);
+  release();
+  await p;
+  assert.equal(statusReads, 1, "no extra request");
+  assert.equal(s.status.radio.current, undefined, "the late response's current item is discarded");
+  assert.equal(s.seedOffered(b), false);
+  assert.equal(s.seedOffered(a), false);
+}));
+
+test("X-14 review: a status without radio.current clears a confirmed seed; Build can't send its marker", withEnv(async (env) => {
+  env.start();
+  const cur = { ...env.v.queue[0] };
+  const a = { title: "Now Playing", uri: cur.uri, position: 0 };
+  const s = await consented(env, a);
+  await s.confirmSeed(a);
+  assert.ok(s.seed, "seed confirmed");
+  env.v.queue = [];
+  await s.refresh();
+  assert.equal(s.seed, null, "refresh: the confirmed seed is cleared");
+  assert.equal(s.seedPending, null);
+  assert.equal(s.message, errorCopy("seed_changed"));
+  // Build's own status read (no current item) clears it before the marker is read
+  env.v.queue = [cur];
+  await s.refresh();
+  await s.confirmSeed(a);
+  assert.ok(s.seed, "seed confirmed again");
+  env.v.queue = [];
+  const sent = [];
+  const real = s.request;
+  s.request = (b) => { sent.push(b); return real(b); };
+  await s.build({ prompt: "x", count: 10, useSeed: true });
+  assert.equal(s.seed, null);
+  assert.equal(sent.filter((b) => b.op === "build").length, 0, "no build with the old marker");
+  assert.equal(s.message, errorCopy("seed_changed"));
+}));
+
+for (const [how, code, view, copy] of [["clearHistory", "cleared", "form", COPY.cleared], ["withdraw", "consent_withdrawn", "disclosure", COPY.off]]) {
+  test(`AI-on copy (polled): this tab's job cancelled by another tab's ${how} -> ${view} with "${copy}"`, withEnv(async (env) => {
+    env.start();
+    const a = await consented(env);
+    env.stepScript.pick = () => new Promise(() => {}); // the build stays live
+    await a.build({ prompt: "chill jazz", count: 10, useSeed: false });
+    await flush();
+    await a.pump();
+    assert.equal(a.view, "progress");
+    const b = sheet(env);
+    await b.open();
+    await b[how]();
+    const st = await env.status();
+    assert.equal(st.job.phase, "cancelled");
+    assert.equal(st.job.error, code);
+    await a.pump();
+    assert.equal(a.view, view);
+    assert.equal(a.message, copy);
+    assert.equal(a.timers.length, 0, "no polling left");
+  }));
+}
