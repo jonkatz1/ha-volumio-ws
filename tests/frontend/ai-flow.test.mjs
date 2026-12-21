@@ -460,7 +460,7 @@ const metaDoc = (content) => ({ querySelector: (sel) => (sel === 'meta[name="lit
 test("consent v2: the disclosure view renders the summary and 'Full details' -> {trusted site}/ai in a new tab (noopener noreferrer); Continue is required before anything runs", withEnv(async (env) => {
   const { renderConsentSummary } = await import("../../frontend/src/components/ai-consent.js");
   const { CONSENT_SUMMARY, CONSENT_VERSION, siteOrigin, consentDetailsUrl } = await import("../../frontend/src/utils/ai-flow.js");
-  assert.equal(CONSENT_VERSION, 3);
+  assert.equal(CONSENT_VERSION, 4);
   // the origin comes only from the Worker-injected meta, validated
   assert.equal(siteOrigin(metaDoc("https://preview.litgui.com")), "https://preview.litgui.com");
   for (const bad of [undefined, "", "http://preview.litgui.com", "https://evil.example/path", "javascript:alert(1)", "https://x.com\"><script>"]) {
@@ -468,16 +468,13 @@ test("consent v2: the disclosure view renders the summary and 'Full details' -> 
     assert.equal(consentDetailsUrl(siteOrigin(metaDoc(bad))), null);
   }
   const page = flat(renderConsentSummary(consentDetailsUrl(siteOrigin(metaDoc("https://preview.litgui.com")))));
-  assert.ok(page.includes(`<strong>${CONSENT_SUMMARY.title}</strong>`));
-  assert.equal(CONSENT_SUMMARY.title, "AI playlists");
   assert.deepEqual(CONSENT_SUMMARY.paragraphs, [
-    "To build a playlist, this player sends your request, the title, artist, album, year and length of the tracks being considered, and, once you agree, the current track's title, artist and album (the AI sees them only if you choose \"Use current track\") to LitGUI's AI service on Cloudflare. Search words go to your music services under your account. AI requests never include file names or folder paths.",
-    "LitGUI keeps a record of each AI call this player makes (when, and how much AI it used; no text) for 35 days; a record whose outcome can't be confirmed is kept longer, without your account or player.",
+    "AI playlists send your request and details of your tracks (like title and artist) to LitGUI's AI service on Cloudflare. File names and folder paths are never sent. LitGUI keeps a usage record, never your text, usually for 35 days.",
   ]);
   for (const p of CONSENT_SUMMARY.paragraphs) assert.ok(page.includes(`<p>${p}</p>`), p);
   assert.ok(page.includes('<a href="https://preview.litgui.com/ai" target="_blank" rel="noopener noreferrer">Full details</a>'), page);
   assert.ok(!flat(renderConsentSummary(null)).includes("<a "), "no trusted origin -> the summary without a link");
-  // nothing runs before Continue: only status reads; a build is refused by the device; Continue sends consent v3
+  // nothing runs before Continue: only status reads; a build is refused by the device; Continue sends consent v4
   env.start();
   const s = sheet(env);
   const ops = [];
@@ -492,5 +489,5 @@ test("consent v2: the disclosure view renders the summary and 'Full details' -> 
   await s.accept();
   assert.ok(ops.includes("consent"));
   assert.equal(s.view, "form");
-  assert.equal(JSON.parse((await import("node:fs")).readFileSync(env.statePath, "utf8")).consent.version, 3);
+  assert.equal(JSON.parse((await import("node:fs")).readFileSync(env.statePath, "utf8")).consent.version, 4);
 }));

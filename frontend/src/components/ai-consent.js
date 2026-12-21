@@ -10,7 +10,6 @@ import { CONSENT_SUMMARY } from "../utils/ai-flow.js";
 export function renderConsentSummary(detailsUrl) {
   return html`
     <div class="disclosure">
-      <p><strong>${CONSENT_SUMMARY.title}</strong></p>
       ${CONSENT_SUMMARY.paragraphs.map((p) => html`<p>${p}</p>`)}
       ${detailsUrl ? html`<p><a href="${detailsUrl}" target="_blank" rel="noopener noreferrer">${CONSENT_SUMMARY.linkText}</a></p>` : ""}
     </div>

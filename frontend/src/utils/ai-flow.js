@@ -22,9 +22,9 @@
  */
 
 export const PLAY_NOW_ENABLED = false;
-// v3 (2026-12-21): the summary and the full text as they stand now; any change to either bumps it (the
-// plugin then refuses the old version). The full text is the site page {site}/ai ("Version 3").
-export const CONSENT_VERSION = 3;
+// v4 (2026-12-21): the summary and the full text as they stand now; any change to either bumps it (the
+// plugin then refuses the old version). The full text is the site page {site}/ai ("Version 4").
+export const CONSENT_VERSION = 4;
 export const PROMPT_MAX = 200;
 export const LENGTHS = [10, 25, 50];
 export const DEFAULT_LENGTH = 25;
@@ -32,14 +32,12 @@ export const POLL_MS = 1500;
 
 /**
  * The consent screen (§11.6): a short summary, shown once per pairing before anything runs, with a
- * link to the full text on the site of this environment ({site}/ai, one copy, "Version 3"). Accepting
- * it accepts CONSENT_VERSION.
+ * link to the full text on the site of this environment ({site}/ai, one copy, "Version 4"). Accepting
+ * it accepts CONSENT_VERSION. Any change to this text or to /ai is a new version (§11.6).
  */
 export const CONSENT_SUMMARY = {
-  title: "AI playlists",
   paragraphs: [
-    "To build a playlist, this player sends your request, the title, artist, album, year and length of the tracks being considered, and, once you agree, the current track's title, artist and album (the AI sees them only if you choose \"Use current track\") to LitGUI's AI service on Cloudflare. Search words go to your music services under your account. AI requests never include file names or folder paths.",
-    "LitGUI keeps a record of each AI call this player makes (when, and how much AI it used; no text) for 35 days; a record whose outcome can't be confirmed is kept longer, without your account or player.",
+    "AI playlists send your request and details of your tracks (like title and artist) to LitGUI's AI service on Cloudflare. File names and folder paths are never sent. LitGUI keeps a usage record, never your text, usually for 35 days.",
   ],
   linkText: "Full details",
 };
