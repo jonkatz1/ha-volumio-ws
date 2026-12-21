@@ -59,6 +59,12 @@ class LitguiAiSheet extends LitElement {
   }
 
   updated(changed) {
+    // X-14 (P3/P9): the shown item (URI and queue position; the playback record's title/artist can
+    // legitimately differ from the queue row's projection, P24). On a change the session drops a seed
+    // for the old item and the cached current item, so "Use current track" is off until the next
+    // status read; an unchanged item is a no-op. Applied before open() below, so a reopen in the same
+    // update reads status for the item now shown
+    if (changed.has("track") && this._session) this._session.trackChanged(this.track);
     if (changed.has("open") || changed.has("mode")) {
       if (this.open && this.mode === "cloud" && this.adapter && typeof this.adapter.aiRequest === "function") {
         if (!this._session) {
@@ -73,11 +79,6 @@ class LitguiAiSheet extends LitElement {
         this._session.close();
       }
     }
-    // X-14 (P3/P9): the shown item (URI and queue position; the playback record's title/artist can
-    // legitimately differ from the queue row's projection, P24). On a change the session drops a seed
-    // for the old item and the cached current item, so "Use current track" is off until the next
-    // status read; an unchanged item is a no-op
-    if (changed.has("track") && this._session) this._session.trackChanged(this.track);
   }
 
   disconnectedCallback() {

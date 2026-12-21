@@ -636,3 +636,57 @@ for (const [how, code, view, copy] of [["clearHistory", "cleared", "form", COPY.
     assert.equal(a.timers.length, 0, "no polling left");
   }));
 }
+
+// T73 AI-on code review of 4158040 (P2s): the reopen reads for the item now shown; an obsolete reply
+// never touches newer current-item or seed state.
+test("X-14 review: the sheet reopens and shows a new track in one update -> status is read for the new track and offers its seed", withEnv(async (env) => {
+  await import("../../frontend/src/components/ai-sheet.js");
+  const Sheet = customElements.get("litgui-ai-sheet");
+  env.start();
+  const a = { title: "Now Playing", uri: env.v.queue[0].uri, position: 0 };
+  const s = await consented(env, a);
+  s.close();
+  env.v.queue = [{ uri: "music-library/NAS/next.flac", service: "mpd", title: "Next Song", artist: "Next Artist", album: "Next Album" }];
+  const b = { title: "Next Song", uri: "music-library/NAS/next.flac", position: 0 };
+  let opened;
+  const realOpen = s.open.bind(s);
+  s.open = () => (opened = realOpen());
+  const el = Object.create(Sheet.prototype);
+  for (const [k, v] of Object.entries({ open: true, mode: "cloud", adapter: { aiRequest: () => {} }, track: b, _session: s, _tick: 0 })) {
+    Object.defineProperty(el, k, { value: v, writable: true, configurable: true });
+  }
+  el.updated(new Map([["open", false], ["track", a]]));
+  assert.ok(opened, "the session was opened");
+  await opened;
+  assert.equal(s.status.radio.current.seed.title, "Next Song");
+  assert.equal(s.seedOffered(b), true);
+}));
+
+test("X-14 review: an old reply with no current item, held until B's seed is confirmed, leaves B's seed alone", withEnv(async (env) => {
+  env.start();
+  const a = { title: "Now Playing", uri: env.v.queue[0].uri, position: 0 };
+  const s = await consented(env, a);
+  const real = s.request;
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  let hold = true;
+  s.request = async (body) => {
+    const r = await real(body);
+    if (body.op === "status" && hold) { hold = false; await gate; }
+    return r;
+  };
+  env.v.queue = []; // the old read sees no current item
+  const p = s.refresh();
+  await flush();
+  env.v.queue = [{ uri: "music-library/NAS/next.flac", service: "mpd", title: "Next Song", artist: "Next Artist", album: "Next Album" }];
+  const b = { title: "Next Song", uri: "music-library/NAS/next.flac", position: 0 };
+  s.trackChanged(b);
+  await s.confirmSeed(b);
+  assert.ok(s.seed, "B confirmed");
+  const seedB = s.seed;
+  release();
+  await p;
+  assert.equal(s.seed, seedB, "B's seed survives the old reply");
+  assert.equal(s.status.radio.current.seed.title, "Next Song", "B's snapshot isn't overwritten");
+  assert.equal(s.seedOffered(b), true);
+}));

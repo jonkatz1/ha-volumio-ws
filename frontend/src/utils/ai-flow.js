@@ -223,6 +223,8 @@ export class AiSession {
     this.shown = track ? { uri: track.uri, position: track.position } : null;
     this.trackRev = 0;
     this.statusTrack = null;
+    this.statusSeq = 0; // numbers status reads in the order they start
+    this.currentSeq = 0; // the read whose current item (and seed effect) is applied
     this.timer = null;
     this.closed = false;
   }
@@ -301,22 +303,32 @@ export class AiSession {
   }
 
   /**
-   * The one way status is read and applied. A response to a request started before the latest shown
-   * URI or position change carries no current item (it may describe the previous one). A status with
-   * no current item drops the confirmed and pending seeds and any confirmation in flight, before Build
-   * can read a marker. Returns the _send result (data = the status as applied) and whether a seed was
-   * dropped.
+   * The one way status is read and applied. The current item, and its effect on the seed, come only
+   * from a reply to a read started at the current shown-track revision and newer than the read
+   * already applied; any other reply (it may describe a previous item, or predate a newer snapshot)
+   * keeps the cached current item and the seeds, while its job and other fields apply. An applied
+   * status with no current item drops the confirmed and pending seeds and any confirmation in flight,
+   * before Build can read a marker. Returns the _send result (data = the status as applied) and
+   * whether a seed was dropped.
    */
   async _readStatus() {
     const rev = this.trackRev;
+    const seq = ++this.statusSeq;
     const r = await this._send({ op: "status" });
     if (!r.ok) return r;
     let s = r.data;
-    const radio = s.radio && typeof s.radio === "object" ? s.radio : null;
-    const real = radio && radio.current;
-    if (real && rev !== this.trackRev) s = { ...s, radio: { ...radio, current: undefined } };
+    const radio = s.radio && typeof s.radio === "object" ? s.radio : {};
+    const real = radio.current;
+    const current = rev === this.trackRev && seq > this.currentSeq;
+    if (!current) {
+      const prev = this.status && this.status.radio && this.status.radio.current;
+      s = { ...s, radio: { ...radio, current: prev } };
+      this.status = s;
+      return { ok: true, data: s, dropped: false };
+    }
+    this.currentSeq = seq;
     this.status = s;
-    this.statusTrack = rev === this.trackRev ? this.shown : null;
+    this.statusTrack = this.shown;
     let dropped = false;
     if (!real && (this.seed || this.seedPending)) {
       this.seedSeq++;
