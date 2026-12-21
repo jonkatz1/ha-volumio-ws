@@ -25,10 +25,10 @@ import { AiSession, COPY } from "../../frontend/src/utils/ai-flow.js";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "..", "..");
 const SITE = process.env.LITGUI_SITE_DIR || path.join(path.dirname(repoRoot), path.basename(repoRoot).replace(/^ha-volumio-ws/, "litgui-site"));
-// Pinned: the litgui-site tip this plugin round was built against (T73 P1 consent re-review: site 90adbf7, with the
+// Pinned: the litgui-site tip this plugin round was built against (T73 P1 AI route gate: site b67e842, with the
 // radio.current.seed allowlist the P26 seeded-build test needs).
 // Override with LITGUI_SITE_REF to run against a newer site commit.
-const PINNED_SITE_REF = "90adbf70a51a02ffdb82fdd808dcd07dca0e9c13";
+const PINNED_SITE_REF = "b67e8429704b2687c0cdc7af50e0b914e3dea643";
 const REF = process.env.LITGUI_SITE_REF || PINNED_SITE_REF;
 const DEPS = process.env.LITGUI_SITE_DEPS || SITE;
 if (!fs.existsSync(path.join(SITE, "tunnel-auth-worker", "worker.js"))) throw new Error(`no litgui-site checkout at ${SITE} (set LITGUI_SITE_DIR)`);
@@ -136,7 +136,7 @@ function setup() {
   const wenv = {
     DB: db, JWT_SECRET: SECRET, DEVICE_DOMAIN: DOMAIN, TUNNEL_PREFIX: "litgui-prev-", SITE_ORIGIN: "https://preview.litgui.test",
     ASSETS: { fetch: async () => new Response("<html></html>", { headers: { "Content-Type": "text/html" } }) },
-    TAP_LIMITER: limiter(), AI_MUT_LIMITER: limiter(), AI_STATUS_LIMITER: limiter(), DEVICE_AUTH_ORIGIN: ORIGIN,
+    TAP_LIMITER: limiter(), AI_MUT_LIMITER: limiter(), AI_STATUS_LIMITER: limiter(), DEVICE_AUTH_ORIGIN: ORIGIN, AI_ROUTE: "1",
   };
   env.forwarded = []; // every data object the Worker sent to the device
   // Volumio's pluginEndpoint (F28): the plugin's resolve / reject, always HTTP 200
