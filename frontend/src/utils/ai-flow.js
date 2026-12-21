@@ -22,32 +22,44 @@
  */
 
 export const PLAY_NOW_ENABLED = false;
-export const CONSENT_VERSION = 1;
+// v2: the full text's "what is kept" wording (per-call records; an unconfirmed outcome's record kept
+// longer without the account or player). The full text is the site page {site}/ai ("Version 2").
+export const CONSENT_VERSION = 2;
 export const PROMPT_MAX = 200;
 export const LENGTHS = [10, 25, 50];
 export const DEFAULT_LENGTH = 25;
 export const POLL_MS = 1500;
 
 /**
- * Disclosure v1 (§11.6), shown once per pairing before anything runs. The model's name and its
- * data-use link are filled here once the bake-off picks the model (§7.4); until then the sentence
- * stays neutral ("…for the model we use.") and names nothing.
+ * The consent screen (§11.6): a short summary, shown once per pairing before anything runs, with a
+ * link to the full text on the site of this environment ({site}/ai, one copy, "Version 2"). Accepting
+ * it accepts CONSENT_VERSION.
  */
-export const DISCLOSURE_MODEL = null; // e.g. { name, url } after the bake-off
-export const DISCLOSURE = [
-  {
-    title: "What AI playlists send, and to whom.",
-    text: "To build a playlist, this player sends to LitGUI's AI service (Cloudflare Workers, operated for LitGUI) and Cloudflare Workers AI: your request text; if you choose \"Use current track\", that track's title, artist and album; and for each candidate track its title, artist, album, year and length. With AI Radio on, each candidate also carries a mark saying whether you recently liked or skipped that artist; the titles of what you played are not sent.",
-  },
-  {
-    title: "",
-    text: "Search words written by the AI from your request — and from your starting track, if you chose one — are sent by this player to your music services (such as Qobuz and Tidal) under your account. File names, folder paths and track links stay on this player.",
-  },
-  {
-    title: "What is kept.",
-    text: "LitGUI keeps, for 35 days, how much AI this player used each day (no text). Cloudflare states that Workers AI does not keep your requests for the model we use, {model}. This player keeps a list of recent AI Radio tracks, your liked/skipped artists from the last 7 days and your last radio request, so it can avoid repeats; \"Clear AI history\" deletes them. Re-pairing this player deletes them too.",
-  },
-];
+export const CONSENT_SUMMARY = {
+  title: "AI playlists",
+  paragraphs: [
+    "To build a playlist, this player sends your request, the title, artist, album, year and length of the tracks being considered, and, if you choose \"Use current track\", that track's title, artist and album, to LitGUI's AI service on Cloudflare. Search words go to your music services under your account. File names and folder paths stay on this player.",
+    "LitGUI keeps a record of each AI call this player makes (when, and how much AI it used; no text) for 35 days.",
+  ],
+  linkText: "Full details",
+};
+
+// The account site of this environment, as the device-host Worker injects it into the cloud shell
+// (<meta name="litgui-site" content="{SITE_ORIGIN}">, validated there with this same pattern; the shell
+// reads it for "Back to dashboard"). Never from the URL or other page input.
+const SITE_ORIGIN_RE = /^https:\/\/[a-z0-9.-]+$/;
+
+/** The trusted site origin, or "" when the page carries none (LAN, HA, a shell without the meta). */
+export function siteOrigin(doc = globalThis.document) {
+  const m = doc && typeof doc.querySelector === "function" ? doc.querySelector('meta[name="litgui-site"]') : null;
+  const v = m && typeof m.content === "string" ? m.content : "";
+  return SITE_ORIGIN_RE.test(v) ? v : "";
+}
+
+/** The full consent text's URL on that site, or null (the summary is then shown without the link). */
+export function consentDetailsUrl(origin) {
+  return SITE_ORIGIN_RE.test(origin || "") ? `${origin}/ai` : null;
+}
 
 export const PHASE_COPY = {
   planning: "Planning…",

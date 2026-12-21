@@ -16,16 +16,17 @@
 import { LitElement, html, css } from "lit";
 import { live } from "lit/directives/live.js";
 import "./litgui-icon.js";
+import { renderConsentSummary } from "./ai-consent.js";
 import {
   AiSession,
   COPY,
   DEFAULT_LENGTH,
-  DISCLOSURE,
-  DISCLOSURE_MODEL,
   LENGTHS,
   PLAY_NOW_ENABLED,
   limitPromptInput,
   errorCopy,
+  consentDetailsUrl,
+  siteOrigin,
 } from "../utils/ai-flow.js";
 
 class LitguiAiSheet extends LitElement {
@@ -145,13 +146,7 @@ class LitguiAiSheet extends LitElement {
       case "disclosure":
         return html`
           ${msg}
-          <div class="disclosure">
-            ${DISCLOSURE.map((p) => {
-              // the model is named only once the bake-off picked it; until then the sentence is neutral
-              const parts = DISCLOSURE_MODEL ? p.text.split("{model}") : [p.text.replace(", {model}", "")];
-              return html`<p>${p.title ? html`<strong>${p.title}</strong> ` : ""}${parts[0]}${parts.length > 1 ? html`<a href="${DISCLOSURE_MODEL.url}" target="_blank" rel="noopener noreferrer">${DISCLOSURE_MODEL.name}</a>${parts[1]}` : ""}</p>`;
-            })}
-          </div>
+          ${renderConsentSummary(consentDetailsUrl(siteOrigin()))}
           <div class="actions">
             <button class="primary" ?disabled=${s.busy} @click=${() => s.accept()}>Continue</button>
             <button ?disabled=${s.busy} @click=${this._close}>Not now</button>

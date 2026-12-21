@@ -262,8 +262,8 @@ test("R2-G3: tab B's build reaches the device while it is uncertain and gets ai_
   assert.equal(b.view, "checking");
 }));
 
-test("R2-P8: copy — the daily cap is per account with the reset time, rate_limited and device_limit have their own lines, the disclosure names no model yet, prompts are cut by code points without control characters", async () => {
-  const { DISCLOSURE_MODEL, clipPrompt, resetAt } = await import("../../frontend/src/utils/ai-flow.js");
+test("R2-P8: copy — the daily cap is per account with the reset time, rate_limited and device_limit have their own lines, the consent summary names no model, prompts are cut by code points without control characters", async () => {
+  const { CONSENT_SUMMARY, clipPrompt, resetAt } = await import("../../frontend/src/utils/ai-flow.js");
   const now = Date.UTC(2026, 11, 20, 22, 30);
   assert.equal(resetAt(now), Date.UTC(2026, 11, 21, 0, 0));
   const cap = errorCopy("ai_daily_cap", now);
@@ -272,7 +272,7 @@ test("R2-P8: copy — the daily cap is per account with the reset time, rate_lim
   assert.match(errorCopy("rate_limited"), /Too many requests from this player/);
   assert.match(errorCopy("device_limit"), /device limit/);
   assert.notEqual(errorCopy("device_limit"), errorCopy("subscription_required"));
-  assert.equal(DISCLOSURE_MODEL, null);
+  assert.ok(!/\{model\}|Workers AI does not keep/.test(CONSENT_SUMMARY.paragraphs.join(" ")), "the model sentence lives on the site page");
   assert.equal(Array.from(clipPrompt("🎷".repeat(250))).length, 200);
   assert.equal(clipPrompt("chill\njazz\u0007 "), "chill jazz");
 });
@@ -443,3 +443,54 @@ test("R5-P25: the sheet's seed marker is the agreed v2 encoding, and NUL-join co
   const emoji = { uri: "music-library/é.flac", service: "mpd", title: "🎷 \"Night\" \\ Tune", artist: "Ünïcode", album: "" };
   assert.equal(await seedMarkerOf(salt, 0, emoji), seedMarker(salt, 0, emoji));
 });
+
+// ── consent summary + link (T73 P1, consent v2) ──────────────────────────────
+
+/** A lit TemplateResult flattened to its HTML text (strings with their values, recursively). */
+function flat(v) {
+  if (v === null || v === undefined || v === false) return "";
+  if (Array.isArray(v)) return v.map(flat).join("");
+  if (typeof v === "object" && Array.isArray(v.strings) && Array.isArray(v.values)) {
+    return v.strings.reduce((out, s, i) => out + s + (i < v.values.length ? flat(v.values[i]) : ""), "");
+  }
+  return String(v);
+}
+const metaDoc = (content) => ({ querySelector: (sel) => (sel === 'meta[name="litgui-site"]' && content !== undefined ? { content } : null) });
+
+test("consent v2: the disclosure view renders the summary and 'Full details' -> {trusted site}/ai in a new tab (noopener noreferrer); Continue is required before anything runs", withEnv(async (env) => {
+  const { renderConsentSummary } = await import("../../frontend/src/components/ai-consent.js");
+  const { CONSENT_SUMMARY, CONSENT_VERSION, siteOrigin, consentDetailsUrl } = await import("../../frontend/src/utils/ai-flow.js");
+  assert.equal(CONSENT_VERSION, 2);
+  // the origin comes only from the Worker-injected meta, validated
+  assert.equal(siteOrigin(metaDoc("https://preview.litgui.com")), "https://preview.litgui.com");
+  for (const bad of [undefined, "", "http://preview.litgui.com", "https://evil.example/path", "javascript:alert(1)", "https://x.com\"><script>"]) {
+    assert.equal(siteOrigin(metaDoc(bad)), "", String(bad));
+    assert.equal(consentDetailsUrl(siteOrigin(metaDoc(bad))), null);
+  }
+  const page = flat(renderConsentSummary(consentDetailsUrl(siteOrigin(metaDoc("https://preview.litgui.com")))));
+  assert.ok(page.includes(`<strong>${CONSENT_SUMMARY.title}</strong>`));
+  assert.equal(CONSENT_SUMMARY.title, "AI playlists");
+  assert.deepEqual(CONSENT_SUMMARY.paragraphs, [
+    "To build a playlist, this player sends your request, the title, artist, album, year and length of the tracks being considered, and, if you choose \"Use current track\", that track's title, artist and album, to LitGUI's AI service on Cloudflare. Search words go to your music services under your account. File names and folder paths stay on this player.",
+    "LitGUI keeps a record of each AI call this player makes (when, and how much AI it used; no text) for 35 days.",
+  ]);
+  for (const p of CONSENT_SUMMARY.paragraphs) assert.ok(page.includes(`<p>${p}</p>`), p);
+  assert.ok(page.includes('<a href="https://preview.litgui.com/ai" target="_blank" rel="noopener noreferrer">Full details</a>'), page);
+  assert.ok(!flat(renderConsentSummary(null)).includes("<a "), "no trusted origin -> the summary without a link");
+  // nothing runs before Continue: only status reads; a build is refused by the device; Continue sends consent v2
+  env.start();
+  const s = sheet(env);
+  const ops = [];
+  const real = s.request;
+  s.request = (b) => { ops.push(b.op); return real(b); };
+  await s.open();
+  assert.equal(s.view, "disclosure");
+  const g = (await env.status()).gens;
+  assert.equal((await env.send("build", env.buildFields(g))).err, "consent_required");
+  assert.deepEqual([...new Set(ops)], ["status"]);
+  assert.equal(env.steps.length + env.v.searches.length, 0);
+  await s.accept();
+  assert.ok(ops.includes("consent"));
+  assert.equal(s.view, "form");
+  assert.equal(JSON.parse((await import("node:fs")).readFileSync(env.statePath, "utf8")).consent.version, 2);
+}));
