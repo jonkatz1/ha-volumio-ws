@@ -227,9 +227,13 @@ function makeEnv(opts = {}) {
     return r.ok;
   };
   env.buildFields = (g, extra = {}) => ({ prompt: "chill jazz for a dinner party", count: 10, expect: { epoch: g.epoch, jobSeq: g.jobSeq, consentGen: g.consentGen, historyGen: g.historyGen }, ...extra });
-  // the seed marker a sheet computes from status `s` over the fields `seed` (default: status's own
-  // seed projection, P24)
-  env.seedMarker = (s, seed = s.radio.current.seed) => seedMarker(s.radio.current.salt, s.radio.current.position, seed);
+  // the seed marker a sheet computes from status `s` over the item it displays: `item` {uri, service,
+  // title, artist, album}, default status's own seed projection plus the URI the player shows (the
+  // queue item's; status never carries it)
+  env.seedMarker = (s, item) => {
+    const cur = s.radio.current;
+    return seedMarker(cur.salt, cur.position, item || { ...cur.seed, uri: env.v.queue[cur.position].uri });
+  };
   env.build = async (extra) => {
     const g = (await env.status()).gens;
     return env.send("build", env.buildFields(g, extra));

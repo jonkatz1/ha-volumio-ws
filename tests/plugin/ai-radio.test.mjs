@@ -102,13 +102,12 @@ test("a valid MAC + status -> the minimal status (gens, consent, current marker)
   assert.equal(s.uncertain, false);
   assert.match(s.gens.epoch, /^[0-9a-f]{32}$/);
   for (const k of ["consentGen", "historyGen", "radioGen", "stationsGen", "jobSeq"]) assert.equal(s.gens[k], 0);
-  const cur = s.radio.current;
+  assert.deepEqual(s.radio, { on: false }, "no track before consent");
+  await env.consent();
+  const cur = (await env.status()).radio.current;
   assert.equal(cur.position, 0);
   assert.equal(cur.marker, crypto.createHash("sha256").update(cur.salt + env.v.queue[0].uri).digest("hex").slice(0, 12));
-  // P24: the URI appears only inside the seed projection
-  const { seed, ...rest } = cur;
-  assert.equal(seed.uri, env.v.queue[0].uri);
-  assert.ok(!JSON.stringify({ ...s, radio: { ...s.radio, current: rest } }).includes(env.v.queue[0].uri), "no URI outside the seed projection");
+  assert.deepEqual(cur.seed, { service: "mpd", title: "Now Playing", artist: "Current Artist", album: "Current Album" });
 }));
 
 // ── §22.1 freshness, keys, owner ─────────────────────────────────────────────
@@ -1405,20 +1404,19 @@ test("R5-P24: status carries the seed projection Build verifies (same snapshot);
   const long = "T".repeat(300);
   env.v.queue = [{ uri: "music-library/a.flac", service: "mpd", title: long, artist: "Art", album: "Alb" }];
   const s = await env.status();
-  assert.deepEqual(s.radio.current.seed, { uri: "music-library/a.flac", service: "mpd", title: "T".repeat(256), artist: "Art", album: "Alb" });
+  assert.deepEqual(s.radio.current.seed, { service: "mpd", title: "T".repeat(256), artist: "Art", album: "Alb" });
   const r = await env.send("build", env.buildFields(s.gens, { seed: { marker: env.seedMarker(s) } }));
   assert.notEqual(r.ok.job.error, "seed_changed", JSON.stringify(r.ok.job));
   await env.ai.job.done;
   assert.equal(env.steps[0].body.seed.title, "T".repeat(80), "the model still gets its own clip");
 }));
 
-test("R5-P24: Webradio, network streams and over-long URIs offer no seed, and Build refuses a marker for them", withEnv(async (env) => {
+test("R5-P24: Webradio and network streams offer no seed, and Build refuses a marker for them", withEnv(async (env) => {
   env.start();
   await env.consent();
   const items = [
     { uri: "http://stream.example/radio.mp3", service: "webradio", title: "Live Song", artist: "Station FM", album: "" },
     { uri: "https://stream.example/jazz.aac", service: "mpd", title: "Jazz Stream", artist: "", album: "" },
-    { uri: "music-library/" + "x".repeat(300) + ".flac", service: "mpd", title: "Long", artist: "A", album: "B" },
   ];
   assert.ok((await env.status()).radio.current.seed, "control: a library track offers a seed");
   for (const it of items) {
@@ -1466,4 +1464,59 @@ test("consent v2: a stored v1 consent is no longer current (disclosure again, bu
   s = await env.status();
   assert.equal(s.consent, true);
   assert.equal(env.steps.length + env.v.searches.length, 0, "nothing ran before the v2 accept");
+}));
+
+// ── consent v2 review (T73ConsentReview): nothing about the track before consent ──
+
+test("consent v2 review: status before consent, with a stored v1 consent, and after withdrawal carries no track at all; after consent no URI anywhere", withEnv(async (env) => {
+  const cur = env.v.queue[0];
+  const leaks = (s) => ["uri", "title", "artist", "album"].filter((k) => JSON.stringify(s).includes(cur[k]));
+  env.start();
+  let s = await env.status();
+  assert.deepEqual(s.radio, { on: false }, "no consent");
+  assert.deepEqual(leaks(s), []);
+  await env.consent();
+  s = await env.status();
+  assert.ok(s.radio.current && s.radio.current.seed, "consented: the marker and the seed projection");
+  assert.ok(!JSON.stringify(s).includes(cur.uri), "never the URI");
+  // a player that accepted v1
+  const st = JSON.parse(stateFile(env));
+  st.consent.version = 1;
+  fs.writeFileSync(env.statePath, JSON.stringify(st));
+  env.start();
+  s = await env.status();
+  assert.deepEqual(s.radio, { on: false }, "v1 consent");
+  assert.deepEqual(leaks(s), []);
+  // consent again, then withdraw
+  assert.ok((await env.send("consent", { version: 2, expect: { epoch: s.gens.epoch, consentGen: s.gens.consentGen } })).ok);
+  s = await env.status();
+  assert.ok((await env.send("consent", { withdraw: true, expect: { epoch: s.gens.epoch, consentGen: s.gens.consentGen, radioGen: s.gens.radioGen } })).ok);
+  s = await env.status();
+  assert.deepEqual(s.radio, { on: false }, "withdrawn");
+  assert.deepEqual(leaks(s), []);
+}));
+
+test("consent v2 review: a title that is only the file name never leaves the player — not as a candidate, not as a seed", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const untagged = { type: "song", service: "mpd", title: "07 - track.flac", artist: "Some Artist", album: "", uri: "music-library/NAS/Some Artist/07 - track.flac" };
+  const stem = { ...untagged, title: "08 - other", uri: "music-library/NAS/Some Artist/08 - other.mp3" };
+  env.v.results["jazz one"] = { navigation: { lists: [{ items: [untagged, stem, ...songs("jazz one").navigation.lists[0].items] }] } };
+  // as the playing item: no seed projection, and a marker over it doesn't resolve
+  env.v.queue = [{ uri: untagged.uri, service: "mpd", title: untagged.title, artist: untagged.artist, album: "" }];
+  const s = await env.status();
+  assert.ok(s.radio.current, "the item is current");
+  assert.equal(s.radio.current.seed, undefined);
+  const r = await env.send("build", env.buildFields(s.gens, { seed: { marker: env.seedMarker(s, env.v.queue[0]) } }));
+  assert.equal(r.ok.job.error, "seed_changed");
+  // as candidates: excluded from the model rows
+  env.steps.length = 0;
+  const b = await env.send("build", env.buildFields((await env.status()).gens));
+  assert.ok(b.ok, JSON.stringify(b.err));
+  await env.ai.job.done;
+  const pick = env.steps.find((x) => x.body.stage === "pick");
+  assert.ok(pick, "the pick ran");
+  const titles = pick.body.candidates.map((c) => c.t);
+  assert.ok(!titles.includes(untagged.title) && !titles.includes(stem.title), JSON.stringify(titles));
+  assert.ok(!JSON.stringify(env.steps.map((x) => x.body)).includes("07 - track") && !JSON.stringify(env.steps.map((x) => x.body)).includes("08 - other"));
 }));

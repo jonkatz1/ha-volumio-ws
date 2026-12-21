@@ -438,10 +438,10 @@ test("R5-P25: the sheet's seed marker is the agreed v2 encoding, and NUL-join co
   const a = { uri: "music-library/n.flac", service: "mpd", title: "a\u0000b", artist: "c", album: "" };
   const b = { ...a, title: "a", artist: "b\u0000c" };
   const salt = "0123456789abcdef0123456789abcdef";
-  assert.notEqual(await seedMarkerOf(salt, 3, a), await seedMarkerOf(salt, 3, b));
-  assert.equal(await seedMarkerOf(salt, 3, a), seedMarker(salt, 3, a));
+  assert.notEqual(await seedMarkerOf(salt, 3, a.uri, a), await seedMarkerOf(salt, 3, b.uri, b));
+  assert.equal(await seedMarkerOf(salt, 3, a.uri, a), seedMarker(salt, 3, a));
   const emoji = { uri: "music-library/é.flac", service: "mpd", title: "🎷 \"Night\" \\ Tune", artist: "Ünïcode", album: "" };
-  assert.equal(await seedMarkerOf(salt, 0, emoji), seedMarker(salt, 0, emoji));
+  assert.equal(await seedMarkerOf(salt, 0, emoji.uri, emoji), seedMarker(salt, 0, emoji));
 });
 
 // ── consent summary + link (T73 P1, consent v2) ──────────────────────────────
@@ -472,7 +472,7 @@ test("consent v2: the disclosure view renders the summary and 'Full details' -> 
   assert.equal(CONSENT_SUMMARY.title, "AI playlists");
   assert.deepEqual(CONSENT_SUMMARY.paragraphs, [
     "To build a playlist, this player sends your request, the title, artist, album, year and length of the tracks being considered, and, if you choose \"Use current track\", that track's title, artist and album, to LitGUI's AI service on Cloudflare. Search words go to your music services under your account. File names and folder paths stay on this player.",
-    "LitGUI keeps a record of each AI call this player makes (when, and how much AI it used; no text) for 35 days.",
+    "LitGUI keeps a record of each AI call this player makes (when, and how much AI it used; no text) for 35 days; a record whose outcome can't be confirmed is kept longer, without your account or player.",
   ]);
   for (const p of CONSENT_SUMMARY.paragraphs) assert.ok(page.includes(`<p>${p}</p>`), p);
   assert.ok(page.includes('<a href="https://preview.litgui.com/ai" target="_blank" rel="noopener noreferrer">Full details</a>'), page);

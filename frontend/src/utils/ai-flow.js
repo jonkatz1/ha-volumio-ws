@@ -39,7 +39,7 @@ export const CONSENT_SUMMARY = {
   title: "AI playlists",
   paragraphs: [
     "To build a playlist, this player sends your request, the title, artist, album, year and length of the tracks being considered, and, if you choose \"Use current track\", that track's title, artist and album, to LitGUI's AI service on Cloudflare. Search words go to your music services under your account. File names and folder paths stay on this player.",
-    "LitGUI keeps a record of each AI call this player makes (when, and how much AI it used; no text) for 35 days.",
+    "LitGUI keeps a record of each AI call this player makes (when, and how much AI it used; no text) for 35 days; a record whose outcome can't be confirmed is kept longer, without your account or player.",
   ],
   linkText: "Full details",
 };
@@ -136,13 +136,14 @@ async function sha256hex(s) {
 }
 
 /**
- * P22/P25: the seed marker a build carries, over the status salt, position and the seed projection
- * status gave (P24: the fields the sheet displays), in an unambiguous encoding:
+ * P22/P25: the seed marker a build carries, over the status salt, position, the URI the sheet displays
+ * (verified against the status marker; never sent) and the seed projection status gave (P24: the
+ * fields the sheet displays), in an unambiguous encoding:
  * hex(sha256(UTF-8(JSON.stringify(["litgui-ai-seed-v2", salt, position, uri, service, title, artist, album]))))[0:12].
  * The plugin recomputes it from the playing item's projection at Build; any difference is seed_changed.
  */
-export async function seedMarkerOf(salt, position, seed) {
-  return (await sha256hex(JSON.stringify(["litgui-ai-seed-v2", salt, position, seed.uri, seed.service, seed.title, seed.artist, seed.album]))).slice(0, 12);
+export async function seedMarkerOf(salt, position, uri, seed) {
+  return (await sha256hex(JSON.stringify(["litgui-ai-seed-v2", salt, position, uri, seed.service, seed.title, seed.artist, seed.album]))).slice(0, 12);
 }
 
 /**
@@ -220,12 +221,13 @@ export class AiSession {
 
   /**
    * "Use current track" (P3, P9, P24): the player shows `track` ({title, position, uri}); a fresh
-   * status must report that exact item as current (same queue position, its URI in the seed
-   * projection, and the issued marker hex(sha256(salt ‖ uri))[0:12] of that URI: another item put in
-   * the same slot doesn't match). The seed is then status's projection {uri, service, title, artist,
-   * album}, which the sheet displays and hashes (P24: not the player's playback record, which can
-   * differ from the queue row). No projection (Webradio, streams): seed_unavailable. A confirmation
-   * the user unchecked, or whose track changed, while it was in flight is dropped.
+   * status must report that exact item as current (same queue position, and the issued marker
+   * hex(sha256(salt ‖ uri))[0:12] equals the marker of the displayed URI: another item put in the same
+   * slot doesn't match; status never carries the URI). The seed is then status's projection {service,
+   * title, artist, album}, which the sheet displays and hashes with the displayed URI (P24: not the
+   * player's playback record, which can differ from the queue row). No projection (Webradio, streams,
+   * a title that is only the file name): seed_unavailable. A confirmation the user unchecked, or whose
+   * track changed, while it was in flight is dropped.
    */
   async confirmSeed(track) {
     const seq = ++this.seedSeq;
@@ -237,13 +239,14 @@ export class AiSession {
     const cur = f.ok && f.data.radio && f.data.radio.current;
     // P24: no seed projection -> this source can't seed a build (Webradio, streams)
     if (cur && cur.position === track.position && cur.seed === undefined) return this._set({ seedPending: null, message: errorCopy("seed_unavailable") });
+    // the URI never leaves the player: the displayed URI is checked against the status marker
     const ok = !!cur && cur.position === track.position && typeof cur.salt === "string" && !!cur.seed &&
-      cur.seed.uri === track.uri && (await markerOf(cur.salt, track.uri)) === cur.marker;
+      (await markerOf(cur.salt, track.uri)) === cur.marker;
     // P24: the seed is status's projection, displayed and hashed as given (not the playback record)
-    const marker = ok ? await seedMarkerOf(cur.salt, cur.position, cur.seed) : null;
+    const marker = ok ? await seedMarkerOf(cur.salt, cur.position, track.uri, cur.seed) : null;
     if (seq !== this.seedSeq) return;
     if (!ok) return this._set({ seedPending: null, message: errorCopy("seed_changed") });
-    this._set({ seedPending: null, seed: { ...cur.seed, marker, position: cur.position }, message: "" });
+    this._set({ seedPending: null, seed: { ...cur.seed, uri: track.uri, marker, position: cur.position }, message: "" });
   }
 
   clearSeed() {

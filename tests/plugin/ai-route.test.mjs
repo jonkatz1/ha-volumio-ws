@@ -25,10 +25,10 @@ import { AiSession, COPY } from "../../frontend/src/utils/ai-flow.js";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "..", "..");
 const SITE = process.env.LITGUI_SITE_DIR || path.join(path.dirname(repoRoot), path.basename(repoRoot).replace(/^ha-volumio-ws/, "litgui-site"));
-// Pinned: the litgui-site tip this plugin round was built against (T73 P1 consent v2: site aa66553, with the
+// Pinned: the litgui-site tip this plugin round was built against (T73 P1 consent review: site da2f1fc, with the
 // radio.current.seed allowlist the P26 seeded-build test needs).
 // Override with LITGUI_SITE_REF to run against a newer site commit.
-const PINNED_SITE_REF = "aa6655386be94e865db8f60e49b2e71e0cfd0a65";
+const PINNED_SITE_REF = "da2f1fca8e6976215848a689c6c4b918a182b76e";
 const REF = process.env.LITGUI_SITE_REF || PINNED_SITE_REF;
 const DEPS = process.env.LITGUI_SITE_DEPS || SITE;
 if (!fs.existsSync(path.join(SITE, "tunnel-auth-worker", "worker.js"))) throw new Error(`no litgui-site checkout at ${SITE} (set LITGUI_SITE_DIR)`);
@@ -361,7 +361,8 @@ test("R5-P26 via the route: a seeded build through the real AiSession.confirmSee
   const st = await env.rstatus();
   assert.ok(st.radio.current.seed, "the Worker re-serialises the seed projection");
   const q = env.v.queue[0];
-  assert.deepEqual(st.radio.current.seed, { uri: q.uri, service: q.service, title: q.title, artist: q.artist, album: q.album });
+  assert.deepEqual(st.radio.current.seed, { service: q.service, title: q.title, artist: q.artist, album: q.album });
+  assert.ok(!JSON.stringify(st).includes(q.uri), "the URI never leaves the player");
   // the player shows a live-edited title: the seed is the plugin's projection regardless
   await s.confirmSeed({ title: `${q.title} (live)`, artist: q.artist, uri: q.uri, position: 0 });
   assert.ok(s.seed, s.message);

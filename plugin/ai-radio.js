@@ -969,6 +969,18 @@ var STREAM_URI = /^(?:https?|mms|mmsh|mmst|rtsp|rtmp|icy):\/\//i;
 // each field ≤ 256 UTF-16 units: the whole status stays well under the Worker's 16 KiB answer cap
 var SEED_FIELD_MAX = 256;
 
+/**
+ * A title that is only the track's file name (Volumio shows the file name when a local file has no
+ * title tag). Such a track never leaves the player: not as a candidate, not as a seed (consent text:
+ * "File names and folder paths stay on this player").
+ */
+function fileNameTitle(service, uri, title) {
+  if (service !== 'mpd' || typeof uri !== 'string' || typeof title !== 'string') return false;
+  var base = uri.slice(uri.lastIndexOf('/') + 1);
+  var t = title.trim();
+  return t !== '' && (t === base || t === base.replace(/\.[^.]*$/, ''));
+}
+
 function seedField(v) {
   var t = typeof v === 'string' ? v : (v === undefined || v === null ? '' : String(v));
   if (t.length <= SEED_FIELD_MAX) return t;
@@ -979,25 +991,25 @@ function seedField(v) {
 
 /**
  * P24: the one authoritative seed projection of a queue item: what status shows the sheet and what
- * Build verifies. null when the item can't seed a build.
+ * Build verifies. null when the item can't seed a build. The URI is not part of it (it never leaves
+ * the player): the sheet checks the URI it displays against the status marker hex(sha256(salt ‖ uri))
+ * and hashes that displayed URI into the seed marker; Build recomputes with the playing item's URI.
  */
 function seedProjection(cur) {
   if (NO_SEED_SERVICES[cur.service] || STREAM_URI.test(cur.uri)) return null;
-  if (cur.uri.length > SEED_FIELD_MAX) return null; // a URI is never clipped: the sheet compares it exactly
-  return {
-    uri: seedField(cur.uri), service: seedField(cur.service),
-    title: seedField(cur.title), artist: seedField(cur.artist), album: seedField(cur.album),
-  };
+  if (fileNameTitle(cur.service, cur.uri, cur.title)) return null;
+  return { service: seedField(cur.service), title: seedField(cur.title), artist: seedField(cur.artist), album: seedField(cur.album) };
 }
 
 /**
- * P22/P25: the seed marker a build carries, over the status salt and the projection the sheet
- * displayed, in an unambiguous encoding:
+ * P22/P25: the seed marker a build carries, over the status salt, the position, the URI the sheet
+ * displayed and the projection it displayed, in an unambiguous encoding:
  * hex(sha256(UTF-8(JSON.stringify(["litgui-ai-seed-v2", salt, position, uri, service, title, artist, album]))))[0:12].
- * The plugin recomputes it from the playing item's projection at Build; any difference is seed_changed.
+ * The plugin recomputes it from the playing item (its URI + projection) at Build; any difference is
+ * seed_changed.
  */
-function seedMarker(salt, position, p) {
-  return sha256hex(JSON.stringify(['litgui-ai-seed-v2', salt, position, p.uri, p.service, p.title, p.artist, p.album])).slice(0, 12);
+function seedMarker(salt, position, uri, p) {
+  return sha256hex(JSON.stringify(['litgui-ai-seed-v2', salt, position, uri, p.service, p.title, p.artist, p.album])).slice(0, 12);
 }
 
 /** P21: replace the live Ready job's confirmation id if this request names it exactly. */
@@ -1047,6 +1059,13 @@ AiRadio.prototype._status = function () {
   this._expireReady();
   var job = this._publicJob(this.job);
   if (job) out.job = job;
+  // Before a current consent (none, withdrawn, or an older version) status carries no track at all.
+  if (consent) this._statusCurrent(out);
+  return out;
+};
+
+/** radio.current for a consented status: the playing queue item's marker, salt and seed projection. */
+AiRadio.prototype._statusCurrent = function (out) {
   try {
     var s = this._readState();
     var cur = s.queue[s.position];
@@ -1060,7 +1079,6 @@ AiRadio.prototype._status = function () {
       if (p) out.radio.current.seed = p;
     }
   } catch (e) {}
-  return out;
 };
 
 // ── jobs ──────────────────────────────────────────────────────────────────────
@@ -1130,7 +1148,7 @@ AiRadio.prototype._seedFor = function (m) {
   var nowMs = this.mono();
   var hit = this.salts.some(function (x) {
     return nowMs - x.at < SALT_TTL_MS && x.position === s.position && x.uri === cur.uri && x.service === cur.service &&
-      constEq(seedMarker(x.salt, s.position, p), m);
+      constEq(seedMarker(x.salt, s.position, cur.uri, p), m);
   });
   if (!hit) return null;
   return { title: clip(cur.title, 80), artist: clip(cur.artist, 60), album: clip(cur.album, 60) };
@@ -1225,6 +1243,7 @@ function validSong(it) {
   var title = clip(it.title, 80);
   var artist = clip(it.artist, 60);
   if (!title || !artist) return null;
+  if (fileNameTitle(service, it.uri, it.title)) return null; // a file name never leaves the player
   // the model sees clipped text; dedup keys and queue writes use the bounded full metadata (P6, P13)
   var c = { uri: it.uri, service: service, title: title, artist: artist, album: clip(it.album, 60) };
   c.full = { title: keyText(it.title).trim(), artist: keyText(it.artist).trim(), album: keyText(it.album).trim() };
