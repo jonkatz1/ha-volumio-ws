@@ -72,14 +72,13 @@ class LitguiAiSheet extends LitElement {
         this._session.close();
       }
     }
-    // P3/P9: a confirmed (or still confirming) starting track that is no longer the one shown is
-    // dropped; the user confirms again
-    const seed = this._session && (this._session.seed || this._session.seedPending);
-    if (changed.has("track") && seed) {
+    // X-14 (P3/P9): the shown item changed (URI or queue position; the playback record's title/artist
+    // can legitimately differ from the queue row's projection, P24): a seed for the old item is
+    // dropped and status is re-read
+    if (changed.has("track") && this._session) {
+      const old = changed.get("track");
       const t = this.track || {};
-      // (URI and queue position: the playback record's title/artist can legitimately differ from the
-      // queue row's projection the seed carries, P24)
-      if (t.uri !== seed.uri || t.position !== seed.position) this._session.dropSeed();
+      if (old !== undefined && (!old || old.uri !== t.uri || old.position !== t.position)) this._session.trackChanged(this.track);
     }
   }
 
@@ -179,6 +178,7 @@ class LitguiAiSheet extends LitElement {
     // P24: the plugin offers no seed projection for the playing item (Webradio, streams)
     const cur = s.status && s.status.radio && s.status.radio.current;
     const noSeed = !!(hasTrack && cur && cur.position === t.position && !cur.seed);
+    const offered = s.seedOffered(t);
     return html`
       ${msg}
       <textarea
@@ -192,7 +192,7 @@ class LitguiAiSheet extends LitElement {
         }}
       ></textarea>
       <label class="seed">
-        <input type="checkbox" ?disabled=${!hasTrack || noSeed || s.busy} .checked=${live(!!(s.seed || s.seedPending))} @change=${(e) => { if (e.target.checked) s.confirmSeed({ ...t }); else s.clearSeed(); }} />
+        <input type="checkbox" ?disabled=${s.busy || (!s.seed && !s.seedPending && !offered)} .checked=${live(!!(s.seed || s.seedPending))} @change=${(e) => { if (e.target.checked) s.confirmSeed({ ...t }); else s.clearSeed(); }} />
         Use current track as a starting point
       </label>
       ${noSeed ? html`<p class="track">${errorCopy("seed_unavailable")}</p>` : ""}

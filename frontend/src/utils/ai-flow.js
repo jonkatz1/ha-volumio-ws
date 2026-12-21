@@ -218,6 +218,7 @@ export class AiSession {
     this.seed = null;
     this.seedPending = null; // the track a confirmation in flight is for
     this.seedSeq = 0; // bumped by every confirm / uncheck / track change: stale confirmations are dropped
+    this.trackSeq = 0; // bumped by every shown-track change: only the latest re-read status is kept
     this.timer = null;
     this.closed = false;
   }
@@ -262,6 +263,30 @@ export class AiSession {
     if (!this.seed && !this.seedPending) return;
     this.seedSeq++;
     this._set({ seed: null, seedPending: null, message: errorCopy("seed_changed") });
+  }
+
+  /**
+   * X-14: the player's position or current URI changed while the sheet is open. A confirmed seed for
+   * another item is dropped (P3, P9), the cached current item (and its seed projection) is dropped, and
+   * the form re-reads status, so "Use current track" reflects the item now playing.
+   */
+  async trackChanged(track) {
+    const seed = this.seed || this.seedPending;
+    if (seed && (!track || track.uri !== seed.uri || track.position !== seed.position)) this.dropSeed();
+    const seq = ++this.trackSeq;
+    if (this.status && this.status.radio && this.status.radio.current) {
+      this._set({ status: { ...this.status, radio: { ...this.status.radio, current: undefined } } });
+    }
+    if (this.closed || this.view !== "form") return;
+    const r = await this._send({ op: "status" });
+    if (seq !== this.trackSeq || this.closed || !r.ok) return;
+    this._set({ status: r.data });
+  }
+
+  /** "Use current track" is offered only when status reports the shown item with a seed projection. */
+  seedOffered(track) {
+    const cur = this.status && this.status.radio && this.status.radio.current;
+    return !!(track && track.title && cur && cur.position === track.position && cur.seed);
   }
 
   _set(patch) {
