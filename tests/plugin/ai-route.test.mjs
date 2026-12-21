@@ -25,10 +25,10 @@ import { AiSession, COPY } from "../../frontend/src/utils/ai-flow.js";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "..", "..");
 const SITE = process.env.LITGUI_SITE_DIR || path.join(path.dirname(repoRoot), path.basename(repoRoot).replace(/^ha-volumio-ws/, "litgui-site"));
-// Pinned: the litgui-site tip this plugin round was built against (T73 P1 AI route gate: site b67e842, with the
+// Pinned: the litgui-site tip this plugin round was built against (T73 P1 consent v3: site caaeee2, with the
 // radio.current.seed allowlist the P26 seeded-build test needs).
 // Override with LITGUI_SITE_REF to run against a newer site commit.
-const PINNED_SITE_REF = "b67e8429704b2687c0cdc7af50e0b914e3dea643";
+const PINNED_SITE_REF = "caaeee24f3b2d702601d8a212917de3b5eaf3098";
 const REF = process.env.LITGUI_SITE_REF || PINNED_SITE_REF;
 const DEPS = process.env.LITGUI_SITE_DEPS || SITE;
 if (!fs.existsSync(path.join(SITE, "tunnel-auth-worker", "worker.js"))) throw new Error(`no litgui-site checkout at ${SITE} (set LITGUI_SITE_DIR)`);
@@ -184,7 +184,7 @@ function setup() {
   };
   env.rconsent = async () => {
     const g = (await env.rstatus()).gens;
-    const r = await env.route({ op: "consent", version: 2, expect: { epoch: g.epoch, consentGen: g.consentGen } });
+    const r = await env.route({ op: "consent", version: 3, expect: { epoch: g.epoch, consentGen: g.consentGen } });
     assert.equal(r.status, 200, JSON.stringify(r.body));
   };
   env.rbuild = (g, extra = {}) => env.route({ op: "build", prompt: "chill jazz for a dinner party", count: 10,

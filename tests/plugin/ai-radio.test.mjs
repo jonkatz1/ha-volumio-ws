@@ -220,7 +220,7 @@ test("55: two requests in the same second with different nonces both accepted; a
 test("43: a consent / clearHistory accepted, the plugin restarts with the same aged token file, replay within 120 s -> refused, no effect; token file removed + restored -> refused", withEnv(async (env) => {
   env.start();
   const g = (await env.status()).gens;
-  const consent = env.req("consent", { version: 2, expect: { epoch: g.epoch, consentGen: 0 } });
+  const consent = env.req("consent", { version: 3, expect: { epoch: g.epoch, consentGen: 0 } });
   assert.ok((await env.call(consent)).ok);
   const clr = env.req("clearHistory", { expect: { epoch: g.epoch, historyGen: 0 } });
   assert.ok((await env.call(clr)).ok);
@@ -242,7 +242,7 @@ test("56: the journal append alone fails -> logged, the filter is skipped, the r
   env.start();
   const g = (await env.status()).gens;
   env.faults.append = { n: 1, match: "ai-nonces" };
-  const consent = env.req("consent", { version: 2, expect: { epoch: g.epoch, consentGen: 0 } });
+  const consent = env.req("consent", { version: 3, expect: { epoch: g.epoch, consentGen: 0 } });
   const r = await env.call(consent);
   assert.ok(r.ok, "applied");
   assert.ok(env.logs.some((l) => l.includes("ai-journal-append-failed")));
@@ -333,7 +333,7 @@ async function acceptEveryOp(env) {
   // every P1 mutating op, accepted once; returns the signed requests
   const out = {};
   let g = (await env.status()).gens;
-  out.consent = env.req("consent", { version: 2, expect: { epoch: g.epoch, consentGen: g.consentGen } });
+  out.consent = env.req("consent", { version: 3, expect: { epoch: g.epoch, consentGen: g.consentGen } });
   assert.ok((await env.call(out.consent)).ok);
   g = (await env.status()).gens;
   out.build = env.req("build", env.buildFields(g));
@@ -413,8 +413,8 @@ test("61: a legitimate retry with unchanged expect of an op lost before the plug
   env.start();
   const g = (await env.status()).gens;
   // lost in transit: the first attempt never arrived; the client's retry is a new signed request, same expect
-  env.req("consent", { version: 2, expect: { epoch: g.epoch, consentGen: 0 } });
-  assert.ok((await env.send("consent", { version: 2, expect: { epoch: g.epoch, consentGen: 0 } })).ok);
+  env.req("consent", { version: 3, expect: { epoch: g.epoch, consentGen: 0 } });
+  assert.ok((await env.send("consent", { version: 3, expect: { epoch: g.epoch, consentGen: 0 } })).ok);
   for (const step of ["write", "fdatasync", "rename"]) {
     const g2 = (await env.status()).gens;
     const fields = { expect: { epoch: g2.epoch, historyGen: g2.historyGen } };
@@ -473,7 +473,7 @@ for (const step of ["open", "write", "fdatasync", "rename"]) {
     env.start();
     await env.consent();
     const ops = {
-      consent: (g) => ["consent", { version: 2, expect: { epoch: g.epoch, consentGen: g.consentGen } }],
+      consent: (g) => ["consent", { version: 3, expect: { epoch: g.epoch, consentGen: g.consentGen } }],
       clearHistory: (g) => ["clearHistory", { expect: { epoch: g.epoch, historyGen: g.historyGen } }],
       build: (g) => ["build", env.buildFields(g)],
       withdraw: (g) => ["consent", { withdraw: true, clear: true, expect: { epoch: g.epoch, consentGen: g.consentGen, radioGen: g.radioGen, historyGen: g.historyGen } }],
@@ -520,7 +520,7 @@ test("67 (G2): rename ok, directory fsync fails -> ai_uncertain; effects skipped
   assert.equal(s.gens.jobSeq, g.jobSeq + 1, "published generation shown");
   assert.equal(s.job, undefined, "no job");
   assert.equal((await env.send("clearHistory", { expect: { epoch: s.gens.epoch, historyGen: s.gens.historyGen } })).err, "ai_uncertain");
-  assert.equal((await env.send("consent", { version: 2, expect: { epoch: s.gens.epoch, consentGen: s.gens.consentGen } })).err, "ai_uncertain");
+  assert.equal((await env.send("consent", { version: 3, expect: { epoch: s.gens.epoch, consentGen: s.gens.consentGen } })).err, "ai_uncertain");
   env.faults.fsyncDir = { n: 0 };
   const s2 = await env.status(); // trigger 1: a status read retries the directory fsync
   assert.equal(s2.uncertain, false);
@@ -984,7 +984,7 @@ test("state file: 0640, atomic (no temp left), holds identity + gens + consent o
   const st = JSON.parse(stateFile(env));
   assert.deepEqual(Object.keys(st).sort(), ["consent", "gens", "identity", "v"]);
   assert.deepEqual(st.identity, { deviceId: env.deviceId, owner: env.owner, pairEpoch: env.pairEpoch });
-  assert.deepEqual(st.consent, { version: 2, owner: env.owner, deviceId: env.deviceId });
+  assert.deepEqual(st.consent, { version: 3, owner: env.owner, deviceId: env.deviceId });
   assert.ok(!fs.readdirSync(env.dataDir).some((f) => f.includes(".tmp-")));
   if (process.platform !== "win32") assert.equal(fs.statSync(env.statePath).mode & 0o777, 0o640);
 }));
@@ -1445,26 +1445,32 @@ test("R5-P25: the seed encoding is unambiguous — fields that collide under a N
   assert.notEqual(r.ok.job.error, "seed_changed", "control: tuple a verifies");
 }));
 
-// ── consent v2 (T73 P1: the "what is kept" wording changed) ──────────────────
+// ── consent version (T73 P1: v2 then v3 — any change to the summary or /ai bumps it) ──
 
-test("consent v2: a stored v1 consent is no longer current (disclosure again, builds refused); a v1 consent request is refused; v2 is accepted", withEnv(async (env) => {
-  env.start();
-  await env.consent();
-  const st = JSON.parse(stateFile(env));
-  assert.equal(st.consent.version, 2);
-  st.consent.version = 1; // a player that accepted the v1 text
-  fs.writeFileSync(env.statePath, JSON.stringify(st));
-  env.start();
-  let s = await env.status();
-  assert.equal(s.consent, false);
-  assert.equal(s.reason, "consent_required");
-  assert.equal((await env.send("build", env.buildFields(s.gens))).err, "consent_required");
-  assert.equal((await env.send("consent", { version: 1, expect: { epoch: s.gens.epoch, consentGen: s.gens.consentGen } })).err, "bad_request");
-  assert.ok((await env.send("consent", { version: 2, expect: { epoch: s.gens.epoch, consentGen: s.gens.consentGen } })).ok);
-  s = await env.status();
-  assert.equal(s.consent, true);
-  assert.equal(env.steps.length + env.v.searches.length, 0, "nothing ran before the v2 accept");
-}));
+for (const old of [1, 2]) {
+  test(`consent v3: a stored v${old} consent is no longer current (no track in status, builds refused); a v${old} consent request (a tab loaded before the deploy) is refused; v3 is accepted`, withEnv(async (env) => {
+    env.start();
+    await env.consent();
+    const st = JSON.parse(stateFile(env));
+    assert.equal(st.consent.version, 3);
+    st.consent.version = old; // a player that accepted the older text
+    fs.writeFileSync(env.statePath, JSON.stringify(st));
+    env.start();
+    let s = await env.status();
+    assert.equal(s.consent, false);
+    assert.equal(s.reason, "consent_required");
+    assert.deepEqual(s.radio, { on: false }, "no track until the current text is accepted");
+    assert.equal((await env.send("build", env.buildFields(s.gens))).err, "consent_required");
+    for (const v of [1, 2]) {
+      assert.equal((await env.send("consent", { version: v, expect: { epoch: s.gens.epoch, consentGen: s.gens.consentGen } })).err, "bad_request", `v${v}`);
+    }
+    assert.equal((await env.status()).consent, false, "an old tab's Continue changed nothing");
+    assert.ok((await env.send("consent", { version: 3, expect: { epoch: s.gens.epoch, consentGen: s.gens.consentGen } })).ok);
+    s = await env.status();
+    assert.equal(s.consent, true);
+    assert.equal(env.steps.length + env.v.searches.length, 0, "nothing ran before the v3 accept");
+  }));
+}
 
 // ── consent v2 review (T73ConsentReview): nothing about the track before consent ──
 
@@ -1488,7 +1494,7 @@ test("consent v2 review: status before consent, with a stored v1 consent, and af
   assert.deepEqual(s.radio, { on: false }, "v1 consent");
   assert.deepEqual(leaks(s), []);
   // consent again, then withdraw
-  assert.ok((await env.send("consent", { version: 2, expect: { epoch: s.gens.epoch, consentGen: s.gens.consentGen } })).ok);
+  assert.ok((await env.send("consent", { version: 3, expect: { epoch: s.gens.epoch, consentGen: s.gens.consentGen } })).ok);
   s = await env.status();
   assert.ok((await env.send("consent", { withdraw: true, expect: { epoch: s.gens.epoch, consentGen: s.gens.consentGen, radioGen: s.gens.radioGen } })).ok);
   s = await env.status();

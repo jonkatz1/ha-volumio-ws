@@ -22,9 +22,9 @@
  */
 
 export const PLAY_NOW_ENABLED = false;
-// v2: the full text's "what is kept" wording (per-call records; an unconfirmed outcome's record kept
-// longer without the account or player). The full text is the site page {site}/ai ("Version 2").
-export const CONSENT_VERSION = 2;
+// v3 (2026-12-21): the summary and the full text as they stand now; any change to either bumps it (the
+// plugin then refuses the old version). The full text is the site page {site}/ai ("Version 3").
+export const CONSENT_VERSION = 3;
 export const PROMPT_MAX = 200;
 export const LENGTHS = [10, 25, 50];
 export const DEFAULT_LENGTH = 25;
@@ -32,7 +32,7 @@ export const POLL_MS = 1500;
 
 /**
  * The consent screen (§11.6): a short summary, shown once per pairing before anything runs, with a
- * link to the full text on the site of this environment ({site}/ai, one copy, "Version 2"). Accepting
+ * link to the full text on the site of this environment ({site}/ai, one copy, "Version 3"). Accepting
  * it accepts CONSENT_VERSION.
  */
 export const CONSENT_SUMMARY = {
