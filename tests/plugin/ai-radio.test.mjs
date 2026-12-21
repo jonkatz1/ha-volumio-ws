@@ -1520,3 +1520,32 @@ test("consent v2 review: a title that is only the file name never leaves the pla
   assert.ok(!titles.includes(untagged.title) && !titles.includes(stem.title), JSON.stringify(titles));
   assert.ok(!JSON.stringify(env.steps.map((x) => x.body)).includes("07 - track") && !JSON.stringify(env.steps.map((x) => x.body)).includes("08 - other"));
 }));
+
+test("consent v2 re-review: file-name titles are caught with the same normalization on both sides (leading space in the file name, case, extension, control characters)", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const dir = "music-library/NAS/Some Artist/";
+  const cases = [
+    { title: " 07 - track.flac", file: " 07 - track.flac" }, // a file name that itself starts with a space
+    { title: " 07 - track", file: " 07 - track.flac" },
+    { title: "08 - OTHER.MP3", file: "08 - other.mp3" },
+    { title: "09 - third\u0007", file: "09 - third.ogg" },
+  ];
+  const items = cases.map((c, i) => ({ type: "song", service: "mpd", title: c.title, artist: "Some Artist", album: "", uri: dir + c.file, i }));
+  // each as the playing item: no seed projection
+  for (const it of items) {
+    env.v.queue = [{ uri: it.uri, service: "mpd", title: it.title, artist: it.artist, album: "" }];
+    const s = await env.status();
+    assert.equal(s.radio.current.seed, undefined, JSON.stringify(it.title));
+  }
+  // all as candidates: none reaches the model
+  env.v.queue = [{ uri: "music-library/NAS/now/playing.flac", service: "mpd", title: "Now Playing", artist: "Current Artist", album: "Current Album" }];
+  env.v.results["jazz one"] = { navigation: { lists: [{ items: [...items, ...songs("jazz one").navigation.lists[0].items] }] } };
+  const b = await env.send("build", env.buildFields((await env.status()).gens));
+  assert.ok(b.ok, JSON.stringify(b.err));
+  await env.ai.job.done;
+  const pick = env.steps.find((x) => x.body.stage === "pick");
+  assert.ok(pick, "the pick ran");
+  const sent = JSON.stringify(env.steps.map((x) => x.body)).toLowerCase();
+  for (const n of ["07 - track", "08 - other", "09 - third"]) assert.ok(!sent.includes(n), n);
+}));

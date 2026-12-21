@@ -38,7 +38,7 @@ export const POLL_MS = 1500;
 export const CONSENT_SUMMARY = {
   title: "AI playlists",
   paragraphs: [
-    "To build a playlist, this player sends your request, the title, artist, album, year and length of the tracks being considered, and, if you choose \"Use current track\", that track's title, artist and album, to LitGUI's AI service on Cloudflare. Search words go to your music services under your account. File names and folder paths stay on this player.",
+    "To build a playlist, this player sends your request, the title, artist, album, year and length of the tracks being considered, and, once you agree, the current track's title, artist and album (the AI sees them only if you choose \"Use current track\") to LitGUI's AI service on Cloudflare. Search words go to your music services under your account. AI requests never include file names or folder paths.",
     "LitGUI keeps a record of each AI call this player makes (when, and how much AI it used; no text) for 35 days; a record whose outcome can't be confirmed is kept longer, without your account or player.",
   ],
   linkText: "Full details",

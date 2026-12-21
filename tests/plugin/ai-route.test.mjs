@@ -25,10 +25,10 @@ import { AiSession, COPY } from "../../frontend/src/utils/ai-flow.js";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "..", "..");
 const SITE = process.env.LITGUI_SITE_DIR || path.join(path.dirname(repoRoot), path.basename(repoRoot).replace(/^ha-volumio-ws/, "litgui-site"));
-// Pinned: the litgui-site tip this plugin round was built against (T73 P1 consent review: site da2f1fc, with the
+// Pinned: the litgui-site tip this plugin round was built against (T73 P1 consent re-review: site 90adbf7, with the
 // radio.current.seed allowlist the P26 seeded-build test needs).
 // Override with LITGUI_SITE_REF to run against a newer site commit.
-const PINNED_SITE_REF = "da2f1fca8e6976215848a689c6c4b918a182b76e";
+const PINNED_SITE_REF = "90adbf70a51a02ffdb82fdd808dcd07dca0e9c13";
 const REF = process.env.LITGUI_SITE_REF || PINNED_SITE_REF;
 const DEPS = process.env.LITGUI_SITE_DEPS || SITE;
 if (!fs.existsSync(path.join(SITE, "tunnel-auth-worker", "worker.js"))) throw new Error(`no litgui-site checkout at ${SITE} (set LITGUI_SITE_DIR)`);

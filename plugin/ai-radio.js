@@ -972,13 +972,16 @@ var SEED_FIELD_MAX = 256;
 /**
  * A title that is only the track's file name (Volumio shows the file name when a local file has no
  * title tag). Such a track never leaves the player: not as a candidate, not as a seed (consent text:
- * "File names and folder paths stay on this player").
+ * "AI requests never include file names or folder paths").
  */
 function fileNameTitle(service, uri, title) {
   if (service !== 'mpd' || typeof uri !== 'string' || typeof title !== 'string') return false;
-  var base = uri.slice(uri.lastIndexOf('/') + 1);
-  var t = title.trim();
-  return t !== '' && (t === base || t === base.replace(/\.[^.]*$/, ''));
+  // both sides as they would be sent (control characters stripped, NFC, trimmed) and case-folded
+  var norm = function (s) { return stripControls(s).trim().toLowerCase(); };
+  var t = norm(title);
+  var base = norm(uri.slice(uri.lastIndexOf('/') + 1));
+  var stem = norm(base.replace(/\.[^.]*$/, ''));
+  return t !== '' && (t === base || t === stem);
 }
 
 function seedField(v) {
