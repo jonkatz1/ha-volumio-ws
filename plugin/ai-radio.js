@@ -172,8 +172,10 @@ function constEq(a, b) {
   return crypto.timingSafeEqual(x, y);
 }
 
+// controls first, then NFC: a control between a base character and a combining mark would otherwise
+// keep them from composing, and every user of the text (clip, the file-name check) must see one form
 function stripControls(s) {
-  return String(s).normalize('NFC').replace(/[\u0000-\u001f\u007f-\u009f]/g, '');
+  return String(s).replace(/[\u0000-\u001f\u007f-\u009f]/g, '').normalize('NFC');
 }
 
 function clip(s, n) {

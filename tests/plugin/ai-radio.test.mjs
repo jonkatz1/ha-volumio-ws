@@ -1537,6 +1537,8 @@ test("consent v2 re-review: file-name titles are caught with the same normalizat
     { title: " 07 - track", file: " 07 - track.flac" },
     { title: "08 - OTHER.MP3", file: "08 - other.mp3" },
     { title: "09 - third\u0007", file: "09 - third.ogg" },
+    // a control between a base character and its combining mark: stripped before NFC, it composes
+    { title: "10 - cafe\u0001\u0301", file: "10 - caf\u00e9.flac" },
   ];
   const items = cases.map((c, i) => ({ type: "song", service: "mpd", title: c.title, artist: "Some Artist", album: "", uri: dir + c.file, i }));
   // each as the playing item: no seed projection
@@ -1554,7 +1556,7 @@ test("consent v2 re-review: file-name titles are caught with the same normalizat
   const pick = env.steps.find((x) => x.body.stage === "pick");
   assert.ok(pick, "the pick ran");
   const sent = JSON.stringify(env.steps.map((x) => x.body)).toLowerCase();
-  for (const n of ["07 - track", "08 - other", "09 - third"]) assert.ok(!sent.includes(n), n);
+  for (const n of ["07 - track", "08 - other", "09 - third", "10 - caf"]) assert.ok(!sent.includes(n), n);
 }));
 
 // ── T73 AI-on X-15 (F-24): one clip for the status projection and the Build seed ──
