@@ -92,6 +92,7 @@ class VolumioPanel extends LitElement {
       // Multi-device (issue #38)
       _devices: { type: Array, state: true },
       _activeDeviceId: { type: String, state: true },
+      _offlinePickerOpen: { type: Boolean, state: true },
       // Context menu state
       _ctxOpen: { type: Boolean, state: true },
       _ctxX: { type: Number, state: true },
@@ -535,6 +536,51 @@ class VolumioPanel extends LitElement {
           background: var(--divider-color, rgba(255, 255, 255, 0.08));
         }
 
+        /* ── Active device offline (HA) ───────────── */
+        .device-offline {
+          display: flex;
+          flex-direction: column;
+          align-items: center;
+          justify-content: center;
+          min-height: 100%;
+          box-sizing: border-box;
+          padding: 48px;
+          text-align: center;
+          gap: 16px;
+        }
+        .device-offline litgui-icon {
+          --mdc-icon-size: 48px;
+          color: var(--secondary-text-color);
+          opacity: 0.4;
+        }
+        .device-offline .message {
+          font-size: 16px;
+          color: var(--primary-text-color);
+        }
+        .device-offline .hint {
+          font-size: 13px;
+          color: var(--secondary-text-color);
+        }
+        .device-offline .browse-btn {
+          padding: 10px 24px;
+          border-radius: 20px;
+          border: none;
+          background: var(--primary-color, #03a9f4);
+          color: #fff;
+          font-size: 14px;
+          font-weight: 500;
+          cursor: pointer;
+          transition: opacity 0.2s;
+        }
+        .device-offline .browse-btn:hover {
+          opacity: 0.85;
+        }
+        .device-offline .offline-devices {
+          display: flex;
+          flex-direction: column;
+          gap: 8px;
+        }
+
         /* ── Equalizer animation ──────────────────── */
         @keyframes eq-bar1 { 0%,100%{height:3px} 50%{height:12px} }
         @keyframes eq-bar2 { 0%,100%{height:8px} 50%{height:4px} }
@@ -718,6 +764,7 @@ class VolumioPanel extends LitElement {
     // Multi-device (issue #38)
     this._devices = [];
     this._activeDeviceId = "";
+    this._offlinePickerOpen = false;
     // Context menu state
     this._ctxOpen = false;
     this._ctxX = 0;
@@ -1459,6 +1506,7 @@ class VolumioPanel extends LitElement {
 
     switch (this._activeView) {
       case "now-playing":
+        if (this._isActiveDeviceOffline(s)) return this._renderDeviceOffline();
         return html`
           <volumio-now-playing
             player-state="${s.state}"
@@ -1902,13 +1950,77 @@ class VolumioPanel extends LitElement {
 
   // ── Multi-device (issue #38) ──────────────────────────────
 
+  /**
+   * HA: the active device is known but its entity is unavailable. Shown
+   * instead of now-playing's loading skeleton, which stays for the
+   * moment before the device list arrives.
+   */
+  _isActiveDeviceOffline(s) {
+    return this._mode === "ha" && s.state === "unavailable" && !!this._adapter.getActiveDevice();
+  }
+
+  _renderDeviceOffline() {
+    const name = this._adapter.getActiveDevice().name || "Your Volumio";
+    const others = this._devices.filter((d) => d.config_entry_id !== this._activeDeviceId);
+    return html`
+      <div class="device-offline" role="status">
+        <litgui-icon icon="mdi:speaker-multiple"></litgui-icon>
+        <div class="message">${name} is offline</div>
+        <div class="hint">Home Assistant can't reach it right now.</div>
+        ${others.length > 0 ? html`
+          <button class="browse-btn" @click=${this._onOfflineSwitchDevice}>Switch device</button>
+        ` : ""}
+        ${others.length > 0 && this._offlinePickerOpen ? html`
+          <div class="offline-devices" role="listbox">
+            ${others.map((d) => html`
+              <button
+                class="browse-btn"
+                role="option"
+                aria-selected="false"
+                @click=${() => {
+                  this._offlinePickerOpen = false;
+                  this._onDeviceChange({ detail: { config_entry_id: d.config_entry_id } });
+                }}
+              >${d.name || d.config_entry_id}</button>
+            `)}
+          </div>
+        ` : ""}
+      </div>
+    `;
+  }
+
+  _onOfflineSwitchDevice(e) {
+    // Desktop: open the top bar's device menu. The click must stop here,
+    // or the top bar's outside-click handler closes the menu at once.
+    const toggle = this.shadowRoot
+      ?.querySelector("volumio-top-bar")
+      ?.shadowRoot?.querySelector(".device-selector .icon-btn");
+    if (toggle) {
+      e.stopPropagation();
+      if (toggle.getAttribute("aria-expanded") !== "true") toggle.click();
+      return;
+    }
+    // The mobile top bar has no device menu: list the devices here.
+    this._offlinePickerOpen = !this._offlinePickerOpen;
+  }
+
   async _onDeviceChange(e) {
     const configEntryId = e?.detail?.config_entry_id;
     if (!configEntryId) return;
-    if (configEntryId === this._activeDeviceId) return;
-    // Adapter handles unsubscribe/resubscribe and fires onDevicesChange,
+    // Forwarded even for the active device: the adapter records it as the
+    // user's pick (kept while offline, saved) without resubscribing.
+    // Otherwise it handles unsubscribe/resubscribe and fires onDevicesChange,
     // which our listener picks up to call _onActiveDeviceSwitched().
     await this._adapter.setDevice(configEntryId);
+  }
+
+  /**
+   * Service caller bound to a device (default: the active one now). A
+   * multi-step command uses one for every step, so a device switch
+   * mid-command (HA live fallback) cannot send its later steps elsewhere.
+   */
+  _deviceCaller(deviceId = this._adapter.getActiveDeviceId()) {
+    return (service, data = {}) => this._adapter.call(service, data, deviceId);
   }
 
   /**
@@ -2852,14 +2964,18 @@ class VolumioPanel extends LitElement {
       }
       return;
     }
+    const call = this._deviceCaller();
+    // Captured now: a device switch mid-loop clears _browseContext.
+    const albumService = this._browseContext?.service || "";
+    const albumTitle = this._browseContext?.title || "";
     try {
       for (const t of tracks) {
-        await this._callService("queue_add", {
+        await call("queue_add", {
           uri: t.uri,
           title: t.title || "",
-          service: t.service || this._browseContext?.service || "",
+          service: t.service || albumService,
           artist: t.artist || "",
-          album: t.album || this._browseContext?.title || "",
+          album: t.album || albumTitle,
           albumart: t.albumart || "",
         });
       }
@@ -2887,6 +3003,7 @@ class VolumioPanel extends LitElement {
     this._queueConfirmClear = false;
     const s = this._adapter.getState();
     const wasPlaying = s.state === "playing" || s.state === "paused";
+    const call = this._deviceCaller();
 
     try {
       if (wasPlaying && s.uri) {
@@ -2898,10 +3015,10 @@ class VolumioPanel extends LitElement {
           album: s.album,
           service: s.source,
         };
-        await this._callService("queue_clear", {});
-        await this._callService("replace_and_play", currentTrack);
+        await call("queue_clear", {});
+        await call("replace_and_play", currentTrack);
       } else {
-        await this._callService("queue_clear", {});
+        await call("queue_clear", {});
       }
       this._refreshQueue();
       this._showToast("Queue cleared");
@@ -2931,8 +3048,13 @@ class VolumioPanel extends LitElement {
   /** Fetch queue via service call and force Lit re-render with new reference. */
   async _refreshQueue() {
     if (!this._adapter.ready) return;
+    const deviceId = this._adapter.getActiveDeviceId();
+    const generation = this._adapter.deviceGeneration;
     try {
-      const result = await this._adapter.call("queue_get");
+      const result = await this._adapter.call("queue_get", {}, deviceId);
+      // Another activation meanwhile (switch, even back to this device):
+      // this reply belongs to the earlier one.
+      if (this._adapter.deviceGeneration !== generation) return;
       if (result?.response?.queue) {
         this._queue = result.response.queue.filter(Boolean);
       }
@@ -2946,11 +3068,12 @@ class VolumioPanel extends LitElement {
   async _onQueueRemove(e, index) {
     e.stopPropagation();
     const removed = this._queue[index];
+    const deviceId = this._adapter.getActiveDeviceId();
+    const generation = this._adapter.deviceGeneration;
     try {
-      await this._callService("queue_remove", { index });
+      await this._adapter.call("queue_remove", { index }, deviceId);
       this._refreshQueue();
-      this._showToast("Removed from queue", "undo_queue_remove");
-      this._toastUndoData = { item: removed, index };
+      this._showRemovedToast({ item: removed, index, deviceId }, generation);
     } catch (err) {
       console.error("[volumio-panel] Queue remove failed:", err);
     }
@@ -3140,6 +3263,12 @@ class VolumioPanel extends LitElement {
     const { action, playlist } = e.detail;
     const item = this._ctxTarget;
     if (!item) return;
+    const deviceId = this._adapter.getActiveDeviceId();
+    const generation = this._adapter.deviceGeneration;
+    const call = this._deviceCaller(deviceId);
+    // Captured now: a device switch mid-command clears _browseContext.
+    const albumService = this._browseContext?.service || "";
+    const albumTitle = this._browseContext?.title || "";
 
     try {
       switch (action) {
@@ -3176,12 +3305,12 @@ class VolumioPanel extends LitElement {
           const currentPos = this._adapter.getState().queuePosition ?? -1;
           const startIdx = this._queue.length; // first new track lands here
           for (const t of tracks) {
-            await this._callService("queue_add", {
+            await call("queue_add", {
               uri: t.uri,
               title: t.title || "",
-              service: t.service || this._browseContext?.service || "",
+              service: t.service || albumService,
               artist: t.artist || "",
-              album: t.album || (isAlbum ? this._browseContext?.title : "") || "",
+              album: t.album || (isAlbum ? albumTitle : ""),
               albumart: t.albumart || "",
             });
           }
@@ -3193,7 +3322,7 @@ class VolumioPanel extends LitElement {
             // appends; earlier moves don't change indices >= startIdx + i).
             const from = startIdx + i;
             if (from > target) {
-              await this._callService("queue_move", { from_index: from, to_index: target });
+              await call("queue_move", { from_index: from, to_index: target });
             }
             target += 1;
           }
@@ -3228,8 +3357,8 @@ class VolumioPanel extends LitElement {
           if (playlist === "__new__") {
             const name = prompt("New playlist name:");
             if (name) {
-              await this._callService("playlist_create", { name });
-              await this._callService("playlist_add_track", {
+              await call("playlist_create", { name });
+              await call("playlist_add_track", {
                 name,
                 uri: item.uri,
                 service: item.service || "",
@@ -3334,10 +3463,9 @@ class VolumioPanel extends LitElement {
 
         case "remove":
           if (item.context === "queue" && item.index != null) {
-            await this._callService("queue_remove", { index: item.index });
+            await call("queue_remove", { index: item.index });
             this._refreshQueue();
-            this._showToast("Removed from queue", "undo_queue_remove");
-            this._toastUndoData = { item, index: item.index };
+            this._showRemovedToast({ item, index: item.index, deviceId }, generation);
           }
           break;
 
@@ -3387,10 +3515,29 @@ class VolumioPanel extends LitElement {
     this._toastOpen = true;
   }
 
+  /**
+   * "Removed from queue" toast; offers Undo only while the device
+   * activation the removal started under is still current.
+   */
+  _showRemovedToast(undoData, generation) {
+    if (this._adapter.deviceGeneration === generation) {
+      this._showToast("Removed from queue", "undo_queue_remove");
+      this._toastUndoData = undoData;
+    } else {
+      this._showToast("Removed from queue");
+    }
+  }
+
   async _onToastUndo(e) {
     const { action } = e.detail;
-    if (action === "undo_queue_remove" && this._toastUndoData) {
-      const { item, index } = this._toastUndoData;
+    // Undo goes to the device the item was removed from, and only while its
+    // queue is the one shown (insertIndex below reads it).
+    if (
+      action === "undo_queue_remove" &&
+      this._toastUndoData?.deviceId === this._adapter.getActiveDeviceId()
+    ) {
+      const { item, index, deviceId } = this._toastUndoData;
+      const call = this._deviceCaller(deviceId);
       try {
         // Capture the queue length BEFORE queue_add — this is where the
         // newly added item will land server-side. Reading this._queue.length
@@ -3398,7 +3545,7 @@ class VolumioPanel extends LitElement {
         // service call, which can read N+1 instead of N and cause the move
         // to fail or move the wrong item. (T39 / A6)
         const insertIndex = this._queue.length;
-        await this._callService("queue_add", {
+        await call("queue_add", {
           uri: item.uri,
           title: item.title || item.name || "",
           service: item.service || "",
@@ -3408,7 +3555,7 @@ class VolumioPanel extends LitElement {
         });
         // Move it back to its original position if it isn't already there.
         if (index < insertIndex) {
-          await this._callService("queue_move", { from_index: insertIndex, to_index: index });
+          await call("queue_move", { from_index: insertIndex, to_index: index });
         }
         this._refreshQueue();
       } catch (err) {

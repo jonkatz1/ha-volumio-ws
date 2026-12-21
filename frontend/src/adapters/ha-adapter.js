@@ -9,8 +9,22 @@
  *   Volumio config entries exist. Each device record carries its
  *   config_entry_id, display name, host/port, volumio_url, and the
  *   media_player entity_id. The adapter persists the user's selection
- *   in localStorage ("volumio-selected-device") and falls back to the
- *   first device if none is saved or the saved one is gone.
+ *   in localStorage ("volumio-selected-device").
+ *
+ *   Availability: a device is available when its media_player entity is
+ *   in hass.states with a state other than "unavailable". "unknown"
+ *   counts as available: the integration's entity never reports it
+ *   itself (it reports "off" while disconnected and HA marks it
+ *   "unavailable"), so "unknown" only means HA has the entity loaded
+ *   without a determined state yet.
+ *
+ *   Device choice (initial load, refreshDevices and every hass update):
+ *   keep the preferred device (the active one, or on first load the
+ *   saved one) when it is available or was picked via setDevice this
+ *   session; otherwise use the first available device; with none
+ *   available, keep the preferred device (or the first one). Automatic
+ *   choices never write localStorage, so the saved device is used again
+ *   on a later load once it is back online. Only setDevice writes it.
  *
  *   The panel reads the device list via getDevices() and switches
  *   devices via setDevice(configEntryId). The adapter unsubscribes the
@@ -74,10 +88,11 @@ function normalizeState(entity, sensorBase, hass) {
     };
     for (const [key, suffix] of Object.entries(SENSOR_MAP)) {
       const sensorId = `sensor.${sensorBase}_${suffix}`;
-      const sensor = hass.states?.[sensorId];
+      // Missing sensor (e.g. disabled entity) = no value.
+      const value = hass.states?.[sensorId]?.state;
       sensors[key] =
-        sensor?.state !== "unknown" && sensor?.state !== "unavailable"
-          ? sensor.state
+        value != null && value !== "unknown" && value !== "unavailable"
+          ? value
           : null;
     }
   }
@@ -157,6 +172,13 @@ export class HAAdapter {
     this._queueListeners = new Set();
     this._devicesListeners = new Set();
     this._initInFlight = null;
+    // Device the user picked via setDevice this session; never auto-switched away from.
+    this._explicitDeviceId = null;
+    // Bumped on every queue (un)subscribe: pushes, subscription handles and
+    // queue_get responses from a superseded subscription are dropped.
+    this._queueGen = 0;
+    // Bumped on every device activation (switch or refreshed record).
+    this._deviceGen = 0;
   }
 
   // ── Lifecycle ──────────────────────────────────────────────
@@ -181,6 +203,15 @@ export class HAAdapter {
   updateHass(hass, panel) {
     this._hass = hass;
     if (panel !== undefined) this._panel = panel;
+
+    // Live fallback: the active device went offline and another is available.
+    if (this._activeDevice) {
+      const device = this._chooseDevice(this._activeDevice);
+      if (device !== this._activeDevice) {
+        this._switchDevice(device);
+        return;
+      }
+    }
 
     const next = this._normalize();
     if (stateChanged(this._lastState, next)) {
@@ -242,6 +273,15 @@ export class HAAdapter {
     return this._entityId;
   }
 
+  /**
+   * Changes on every device activation, including a switch back to the
+   * same device and a refreshed device record. A reply to a request made
+   * under another generation belongs to an earlier activation.
+   */
+  get deviceGeneration() {
+    return this._deviceGen;
+  }
+
   // ── Devices ───────────────────────────────────────────────
 
   /**
@@ -267,9 +307,11 @@ export class HAAdapter {
   }
 
   /**
-   * Switch the active device. Persists the selection, tears down the
-   * old queue subscription, applies the new IDs, and notifies state +
-   * device listeners. Re-subscribes the queue against the new device.
+   * Switch the active device (explicit user pick). Persists the
+   * selection and marks it explicit for this session, so it is kept
+   * even while offline. Tears down the old queue subscription, applies
+   * the new IDs, notifies state + device listeners, and re-subscribes
+   * the queue against the new device.
    */
   async setDevice(configEntryId) {
     const device = this._devices.find(
@@ -279,36 +321,21 @@ export class HAAdapter {
       console.warn("[ha-adapter] setDevice: unknown device", configEntryId);
       return;
     }
-    if (device.config_entry_id === this._configEntryId) {
-      return; // no-op
-    }
 
+    this._explicitDeviceId = device.config_entry_id;
     writeSelectedDevice(device.config_entry_id);
 
-    this._unsubscribeQueue();
-    this._applyDevice(device);
-    // Force the next state notification through even if attributes
-    // happen to match — listeners need to know we switched devices.
-    this._lastState = null;
-    this._fireDevices();
-    const next = this._normalize();
-    this._lastState = next;
-    this._fireState(next);
-    await this._subscribeQueue();
+    if (device.config_entry_id === this._configEntryId) return;
+    await this._switchDevice(device);
   }
 
   /**
    * Re-fetch the device list (e.g. after a config entry is added or
-   * removed). Preserves the active selection if still present.
+   * removed). Keeps the active device if it is still listed and either
+   * available or explicitly picked; otherwise re-picks by the same rules.
    */
   async refreshDevices() {
-    const previousId = this._configEntryId;
     await this._initDevices();
-    // If the active device went away or wasn't subscribed yet, the
-    // _initDevices flow already re-subscribed. Otherwise no-op.
-    if (this._configEntryId !== previousId) {
-      // _initDevices already handled subscription via _applyDevice path
-    }
   }
 
   onDevicesChange(callback) {
@@ -325,10 +352,12 @@ export class HAAdapter {
    * Call a volumio_ws service. Handles domain and config_entry_id automatically.
    * @param {string} name - Service name without domain prefix (e.g. "queue_add")
    * @param {object} data - Service data without config_entry_id
+   * @param {string} [configEntryId] - Target device; defaults to the active
+   *   one. Multi-step commands pass the device they started on.
    * @returns {Promise<object>} Service response
    */
-  async call(name, data = {}) {
-    if (!this._hass || !this._configEntryId) {
+  async call(name, data = {}, configEntryId = this._configEntryId) {
+    if (!this._hass || !configEntryId) {
       throw new Error(`Adapter not ready: call(${name})`);
     }
     return await this._hass.connection.sendMessagePromise({
@@ -336,8 +365,8 @@ export class HAAdapter {
       domain: "volumio_ws",
       service: name,
       service_data: {
-        config_entry_id: this._configEntryId,
         ...data,
+        config_entry_id: configEntryId,
       },
       return_response: true,
     });
@@ -583,7 +612,48 @@ export class HAAdapter {
     return normalizeState(entity, this._sensorBase, this._hass);
   }
 
+  _isDeviceAvailable(device) {
+    const entity = device.entity_id
+      ? this._hass?.states?.[device.entity_id]
+      : null;
+    return !!entity && entity.state !== "unavailable";
+  }
+
+  /**
+   * The device to show, given the preferred one (active, or saved on
+   * first load). See "Device choice" in the header.
+   */
+  _chooseDevice(preferred) {
+    if (
+      preferred &&
+      (preferred.config_entry_id === this._explicitDeviceId ||
+        this._isDeviceAvailable(preferred))
+    ) {
+      return preferred;
+    }
+    return (
+      this._devices.find((d) => this._isDeviceAvailable(d)) ||
+      preferred ||
+      this._devices[0] ||
+      null
+    );
+  }
+
+  /** Make `device` active without touching localStorage. */
+  async _switchDevice(device) {
+    this._unsubscribeQueue();
+    this._applyDevice(device);
+    this._fireDevices();
+    // Always notify, even if attributes happen to match: listeners need
+    // to know we switched devices.
+    const next = this._normalize();
+    this._lastState = next;
+    this._fireState(next);
+    await this._subscribeQueue();
+  }
+
   _applyDevice(device) {
+    this._deviceGen++;
     if (!device) {
       this._activeDevice = null;
       this._configEntryId = null;
@@ -611,38 +681,34 @@ export class HAAdapter {
     } catch (err) {
       console.error("[ha-adapter] list_devices failed:", err);
       this._devices = [];
-      this._applyDevice(null);
-      this._fireDevices();
+      await this._switchDevice(null);
       return;
     }
 
     this._devices = devices;
 
-    // Pick active: saved selection if it still exists, else first device.
     const savedId = readSelectedDevice();
-    let active = devices.find((d) => d.config_entry_id === savedId);
-    if (!active && devices.length > 0) {
-      active = devices[0];
-    }
-
+    const saved = devices.find((d) => d.config_entry_id === savedId);
     // If saved selection is gone, clear it so future loads pick fresh.
-    if (savedId && !devices.some((d) => d.config_entry_id === savedId)) {
+    if (savedId && !saved) {
       writeSelectedDevice(null);
     }
 
-    const previousQueueDeviceId = this._configEntryId;
-    this._applyDevice(active || null);
+    // Preferred: the active device while it is still listed, else the saved one.
+    const current = devices.find(
+      (d) => d.config_entry_id === this._configEntryId
+    );
+    const active = this._chooseDevice(current || saved);
 
-    // Re-subscribe queue if the active device changed (or this is the
-    // first time we have one).
-    if (this._configEntryId !== previousQueueDeviceId) {
-      this._unsubscribeQueue();
-      if (this._configEntryId) {
-        await this._subscribeQueue();
-      }
+    // A different device (or the first one): same path as a live switch,
+    // so listeners hear about it before the new queue arrives.
+    if ((active?.config_entry_id ?? null) !== this._configEntryId) {
+      await this._switchDevice(active);
+      return;
     }
 
-    // Notify listeners. State first (entity may now resolve), then devices.
+    // Same device: pick up its refreshed record, then notify.
+    this._applyDevice(active);
     const next = this._normalize();
     this._lastState = next;
     this._fireState(next);
@@ -651,25 +717,34 @@ export class HAAdapter {
 
   async _subscribeQueue() {
     if (this._queueUnsub || !this._hass || !this._configEntryId) return;
+    const gen = ++this._queueGen;
+    const live = () => gen === this._queueGen;
     const cei = this._configEntryId;
     try {
-      this._queueUnsub = await this._hass.connection.subscribeMessage(
+      const unsub = await this._hass.connection.subscribeMessage(
         (msg) => {
-          if (msg.queue) {
+          if (live() && msg.queue) {
             this._notifyQueue([...msg.queue]);
           }
         },
         { type: "volumio_ws/subscribe_queue", config_entry_id: cei }
       );
+      // Superseded while subscribing (device switch, disconnect): drop it.
+      if (!live()) {
+        if (typeof unsub === "function") unsub();
+        return;
+      }
+      this._queueUnsub = unsub;
     } catch (err) {
       console.warn("[ha-adapter] Queue subscription failed:", err);
     }
+    if (!live()) return;
 
     // Belt-and-suspenders: also fetch queue via service call so the
     // panel has data immediately even if the push hasn't fired yet.
     try {
-      const result = await this.call("queue_get");
-      if (result?.response?.queue) {
+      const result = await this.call("queue_get", {}, cei);
+      if (live() && result?.response?.queue) {
         this._notifyQueue([...result.response.queue]);
       }
     } catch {
@@ -678,6 +753,7 @@ export class HAAdapter {
   }
 
   _unsubscribeQueue() {
+    this._queueGen++;
     if (this._queueUnsub) {
       if (typeof this._queueUnsub === "function") {
         this._queueUnsub();
