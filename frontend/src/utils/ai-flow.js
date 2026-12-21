@@ -22,9 +22,9 @@
  */
 
 export const PLAY_NOW_ENABLED = false;
-// v4 (2026-12-21): the summary and the full text as they stand now; any change to either bumps it (the
-// plugin then refuses the old version). The full text is the site page {site}/ai ("Version 4").
-export const CONSENT_VERSION = 4;
+// v5 (2026-12-21): the summary and the full text as they stand now; any change to either bumps it (the
+// plugin then refuses the old version). The full text is the site page {site}/ai ("Version 5").
+export const CONSENT_VERSION = 5;
 export const PROMPT_MAX = 200;
 export const LENGTHS = [10, 25, 50];
 export const DEFAULT_LENGTH = 25;
@@ -32,12 +32,12 @@ export const POLL_MS = 1500;
 
 /**
  * The consent screen (§11.6): a short summary, shown once per pairing before anything runs, with a
- * link to the full text on the site of this environment ({site}/ai, one copy, "Version 4"). Accepting
+ * link to the full text on the site of this environment ({site}/ai, one copy, "Version 5"). Accepting
  * it accepts CONSENT_VERSION. Any change to this text or to /ai is a new version (§11.6).
  */
 export const CONSENT_SUMMARY = {
   paragraphs: [
-    "AI playlists send your request and details of your tracks (like title and artist) to LitGUI's AI service on Cloudflare. File names and folder paths are never sent. LitGUI keeps a usage record, never your text, usually for 35 days.",
+    "AI playlists send your request and details of your tracks (like title and artist) to LitGUI's AI service on Cloudflare. LitGUI keeps a usage record, never your text, usually for 35 days.",
   ],
   linkText: "Full details",
 };

@@ -50,7 +50,7 @@ var TOKEN_FILE = '/run/litgui-ai/token';
 var DATA_DIR = '/data/configuration/user_interface/litgui';
 var STATE_NAME = 'ai-history.json';
 var JOURNAL_NAME = 'ai-nonces.log';
-var CONSENT_VERSION = 4; // v4: the one-paragraph summary of 2026-12-21 (Jon). Any change to the summary or /ai bumps it; older versions are refused.
+var CONSENT_VERSION = 5; // v5: the two-sentence summary and the exact /ai file-location sentence (2026-12-21). Any change to the summary or /ai bumps it; older versions are refused.
 var DATA_MAX = 2048;
 var TOKEN_MAX = 4096;
 var STATE_MAX = 2 * 1024 * 1024;
@@ -971,8 +971,9 @@ var SEED_FIELD_MAX = 256;
 
 /**
  * A title that is only the track's file name (Volumio shows the file name when a local file has no
- * title tag). Such a track never leaves the player: not as a candidate, not as a seed (consent text:
- * "AI requests never include file names or folder paths").
+ * title tag). Such a track never leaves the player: not as a candidate, not as a seed. The file name is
+ * part of the track's file location, which AI requests never carry (/ai: "AI requests don't include a
+ * track's file location"); real tags are sent as they are.
  */
 function fileNameTitle(service, uri, title) {
   if (service !== 'mpd' || typeof uri !== 'string' || typeof title !== 'string') return false;

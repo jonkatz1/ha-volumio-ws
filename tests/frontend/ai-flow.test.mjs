@@ -460,7 +460,7 @@ const metaDoc = (content) => ({ querySelector: (sel) => (sel === 'meta[name="lit
 test("consent v2: the disclosure view renders the summary and 'Full details' -> {trusted site}/ai in a new tab (noopener noreferrer); Continue is required before anything runs", withEnv(async (env) => {
   const { renderConsentSummary } = await import("../../frontend/src/components/ai-consent.js");
   const { CONSENT_SUMMARY, CONSENT_VERSION, siteOrigin, consentDetailsUrl } = await import("../../frontend/src/utils/ai-flow.js");
-  assert.equal(CONSENT_VERSION, 4);
+  assert.equal(CONSENT_VERSION, 5);
   // the origin comes only from the Worker-injected meta, validated
   assert.equal(siteOrigin(metaDoc("https://preview.litgui.com")), "https://preview.litgui.com");
   for (const bad of [undefined, "", "http://preview.litgui.com", "https://evil.example/path", "javascript:alert(1)", "https://x.com\"><script>"]) {
@@ -469,12 +469,12 @@ test("consent v2: the disclosure view renders the summary and 'Full details' -> 
   }
   const page = flat(renderConsentSummary(consentDetailsUrl(siteOrigin(metaDoc("https://preview.litgui.com")))));
   assert.deepEqual(CONSENT_SUMMARY.paragraphs, [
-    "AI playlists send your request and details of your tracks (like title and artist) to LitGUI's AI service on Cloudflare. File names and folder paths are never sent. LitGUI keeps a usage record, never your text, usually for 35 days.",
+    "AI playlists send your request and details of your tracks (like title and artist) to LitGUI's AI service on Cloudflare. LitGUI keeps a usage record, never your text, usually for 35 days.",
   ]);
   for (const p of CONSENT_SUMMARY.paragraphs) assert.ok(page.includes(`<p>${p}</p>`), p);
   assert.ok(page.includes('<a href="https://preview.litgui.com/ai" target="_blank" rel="noopener noreferrer">Full details</a>'), page);
   assert.ok(!flat(renderConsentSummary(null)).includes("<a "), "no trusted origin -> the summary without a link");
-  // nothing runs before Continue: only status reads; a build is refused by the device; Continue sends consent v4
+  // nothing runs before Continue: only status reads; a build is refused by the device; Continue sends consent v5
   env.start();
   const s = sheet(env);
   const ops = [];
@@ -489,5 +489,5 @@ test("consent v2: the disclosure view renders the summary and 'Full details' -> 
   await s.accept();
   assert.ok(ops.includes("consent"));
   assert.equal(s.view, "form");
-  assert.equal(JSON.parse((await import("node:fs")).readFileSync(env.statePath, "utf8")).consent.version, 4);
+  assert.equal(JSON.parse((await import("node:fs")).readFileSync(env.statePath, "utf8")).consent.version, 5);
 }));

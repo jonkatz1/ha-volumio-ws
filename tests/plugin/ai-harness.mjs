@@ -222,7 +222,7 @@ function makeEnv(opts = {}) {
   };
   env.consent = async () => {
     const g = (await env.status()).gens;
-    const r = await env.send("consent", { version: 4, expect: { epoch: g.epoch, consentGen: g.consentGen } });
+    const r = await env.send("consent", { version: 5, expect: { epoch: g.epoch, consentGen: g.consentGen } });
     assert.ok(r.ok, `consent refused: ${JSON.stringify(r.err)}`);
     return r.ok;
   };
