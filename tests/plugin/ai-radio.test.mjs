@@ -846,6 +846,44 @@ test("want.versions: versions of a song stay separate candidates and picks; one 
   }
 }));
 
+test("want.versions: one track (service + URI) under two titles is one candidate; a queued track is skipped under any title, at all three checks", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const song = (n, title) => ({ type: "song", service: "tidal", title, artist: "Queen", album: "A", uri: `tidal://song/${n}` });
+  env.v.results["jazz one"] = { navigation: { lists: [{ items: [song(1, "Radio Ga Ga"), song(1, "Radio Ga Ga (Live)"), song(2, "Innuendo (Live)"), song(3, "Hammer To Fall (Live)"), song(4, "One Vision (Live)")] }] } };
+  env.v.queue.push({ ...song(2, "Innuendo - Wembley"), type: undefined });
+  const queen = (rows) => rows.filter((c) => (c.a ?? c.artist) === "Queen").map((c) => c.t ?? c.title);
+  env.stepScript.plan = { status: 200, body: { ...PLAN, want: { artists: [], versions: true } } };
+  // Queued while the model answers: dropped from the picks.
+  env.stepScript.pick = (body) => {
+    env.v.queue.push(song(3, "Hammer To Fall"));
+    return { status: 200, body: { picks: body.candidates.slice(0, body.count).map((c) => c.id) } };
+  };
+  const { job } = await env.ready();
+  assert.deepEqual(queen(env.steps[1].body.candidates), ["Radio Ga Ga", "Hammer To Fall (Live)", "One Vision (Live)"]);
+  assert.deepEqual(queen(env.ai.job.items), ["Radio Ga Ga", "One Vision (Live)"]);
+  // Queued before placing: dropped there.
+  env.v.queue.push(song(4, "One Vision"));
+  const place = async () => env.send("place", { jobId: job.id, jobToken: job.token, choice: "append", stateToken: (await env.status()).job.ready.stateToken });
+  assert.equal((await place()).err, "state_changed");
+  assert.ok((await place()).ok);
+  assert.deepEqual(queen(env.v.added.at(-1)), ["Radio Ga Ga"]);
+}));
+
+test("without want.versions one track under two different titles behaves as before", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const song = (n, title) => ({ type: "song", service: "tidal", title, artist: "Queen", album: "A", uri: `tidal://song/${n}` });
+  env.v.results["jazz one"] = { navigation: { lists: [{ items: [song(1, "Radio Ga Ga"), song(1, "Radio Ga Ga (Live)"), song(1, "Radio Goo Goo"), song(2, "Innuendo")] }] } };
+  env.v.queue.push(song(2, "Another Title"));
+  for (const want of [undefined, { artists: [], versions: false }]) {
+    env.steps.length = 0;
+    env.stepScript.plan = { status: 200, body: { ...PLAN, ...(want ? { want } : {}) } };
+    await env.ready();
+    assert.deepEqual(env.steps[1].body.candidates.filter((c) => c.a === "Queen").map((c) => c.t), ["Radio Ga Ga", "Radio Goo Goo", "Innuendo"]);
+  }
+}));
+
 test("want counts toward the pick byte cap", withEnv(async (env) => {
   env.start();
   await env.consent();

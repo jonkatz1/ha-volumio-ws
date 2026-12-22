@@ -1338,14 +1338,22 @@ function dedupe(cands, queuedKeys) {
   return out;
 }
 
-/** The queued songs' keys; versions = by recording, as the candidates of a request for versions. */
+/**
+ * The queued songs' keys; versions = by recording, as the candidates of a request for versions, and
+ * by service + URI: one track can carry two titles.
+ */
 function queueKeys(s, versions) {
   var keyOf = versions ? recordingKey : songKey;
   var set = new Set();
   s.queue.forEach(function (q) {
     if (q && typeof q.title === 'string' && typeof q.artist === 'string') set.add(keyOf(keyText(q.artist), keyText(q.title)));
+    if (versions && q) set.add(itemKey(q));
   });
   return set;
+}
+
+function isQueued(c, keys) {
+  return keys.has(c.key) || keys.has(itemKey(c));
 }
 
 function validPlan(b) {
@@ -1404,8 +1412,18 @@ AiRadio.prototype._runJob = function (job) {
     .then(function (all) {
       self._gate(job);
       var s = self._readState();
-      if (job.versions) all.forEach(function (c) { c.key = recordingKey(c.full.artist, c.full.title); });
-      var cands = dedupe(all, queueKeys(s, job.versions)).slice(0, CANDIDATES_MAX);
+      var queued = queueKeys(s, job.versions);
+      if (job.versions) {
+        var tracks = new Set();
+        all = all.filter(function (c) {
+          c.key = recordingKey(c.full.artist, c.full.title);
+          var k = itemKey(c);
+          if (tracks.has(k) || queued.has(k)) return false;
+          tracks.add(k);
+          return true;
+        });
+      }
+      var cands = dedupe(all, queued).slice(0, CANDIDATES_MAX);
       var rows = [];
       var map = new Map();
       var body = Object.assign({ stage: 'pick' }, base, want ? { want: want } : {}, { count: job.count, candidates: rows });
@@ -1440,7 +1458,7 @@ AiRadio.prototype._runJob = function (job) {
       self._gate(job);
       var s = self._readState();
       var qk = queueKeys(s, job.versions);
-      items = items.filter(function (c) { return !qk.has(c.key); });
+      items = items.filter(function (c) { return !isQueued(c, qk); });
       if (items.length < MIN_PICKS) throw new JobStop('not_enough_matches');
       job.items = items;
       // P1: the Ready's stateToken is a fresh random confirmation id; the state it was issued for
@@ -1536,7 +1554,7 @@ AiRadio.prototype._place = function (op) {
     }
     // D4 (queue part): drop picks whose key is queued now
     var qk = queueKeys(s, job.versions);
-    var items = job.items.filter(function (c) { return !qk.has(c.key); });
+    var items = job.items.filter(function (c) { return !isQueued(c, qk); });
     // P13: the queue gets the bounded full metadata (only the model saw clipped text), so later
     // queue comparisons key the same way the candidates did
     var list = items.map(function (c) {
