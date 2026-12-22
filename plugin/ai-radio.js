@@ -70,6 +70,7 @@ var CONFIRM_POLL_MS = 250;
 var SALT_TTL_MS = READY_TTL_MS;
 var SALT_MAX = 32;
 var MIN_PICKS = 5;
+var WANT_MAX = 5; // artists a plan can name
 var PER_QUERY_MAX = 25;
 var CANDIDATES_MAX = 200;
 var ALBUM_SONGS_MAX = 15;
@@ -97,7 +98,7 @@ var SONG_URI = {
 var SERVICE_RANK = { mpd: 0, qobuz: 1, tidal: 2 };
 var ALBUM_URI = [/^albums:\/\/[^\0]{1,512}$/, /^qobuz:\/\/album\/[A-Za-z0-9]{1,40}$/, /^tidal:\/\/album\/[0-9]{1,20}$/];
 // §6.4, re-validated on the device (§11.4).
-var QUERY_RE = /^[\p{L}\p{N} '&.,:!?()/-]{1,60}$/u;
+var QUERY_RE = /^(?!\p{M})[\p{L}\p{M}\p{N} '&.,:!?()/-]{1,60}$/u;
 
 var LIVE = { planning: 1, searching: 1, choosing: 1 };
 
@@ -1355,10 +1356,23 @@ function validPlan(b) {
   return qs.length ? qs : null;
 }
 
+/**
+ * Who and what the request asks for, as the plan answered it (want {artists, versions}); goes back
+ * with the pick step, which refuses any other shape. null = the server doesn't return it.
+ */
+function validWant(b) {
+  if (!plainObject(b) || !plainObject(b.want)) return null;
+  var names = (Array.isArray(b.want.artists) ? b.want.artists : [])
+    .map(function (a) { return clip(a, 60); })
+    .filter(function (a) { return a && !/\p{Cs}/u.test(a); }); // no half characters: the server refuses them
+  return { artists: names.slice(0, WANT_MAX), versions: b.want.versions === true };
+}
+
 AiRadio.prototype._runJob = function (job) {
   var self = this;
   var base = { prompt: job.prompt };
   if (job.seed) base.seed = job.seed;
+  var want = null;
   return this._services(job)
     .then(function (services) {
       return self._step(job, Object.assign({ stage: 'plan' }, base, { services: services }));
@@ -1366,6 +1380,7 @@ AiRadio.prototype._runJob = function (job) {
     .then(function (plan) {
       var qs = validPlan(plan);
       if (!qs) throw new JobStop('ai_unavailable');
+      want = validWant(plan);
       job.phase = 'searching';
       var all = [];
       var i = 0;
@@ -1384,7 +1399,7 @@ AiRadio.prototype._runJob = function (job) {
       var cands = dedupe(all, queueKeys(s)).slice(0, CANDIDATES_MAX);
       var rows = [];
       var map = new Map();
-      var body = Object.assign({ stage: 'pick' }, base, { count: job.count, candidates: rows });
+      var body = Object.assign({ stage: 'pick' }, base, want ? { want: want } : {}, { count: job.count, candidates: rows });
       for (var k = 0; k < cands.length; k++) {
         var c = cands[k];
         var row = { id: 'c' + (k + 1), t: c.title, a: c.artist, al: c.album };

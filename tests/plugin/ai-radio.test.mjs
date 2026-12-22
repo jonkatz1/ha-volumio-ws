@@ -789,6 +789,60 @@ test("builder: allowlists — only songs with an allowlisted service + URI shape
   assert.equal(titles.filter((t) => t.startsWith("album track")).length, 15, "album expansion keeps <= 15 songs");
 }));
 
+test("want: the plan's want goes back with the pick step, checked and clipped; a server without it gets none", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const long = "x".repeat(70);
+  const cases = [
+    [undefined, undefined],
+    [null, undefined],
+    ["Queen", undefined],
+    [[], undefined],
+    [{ artists: ["Kendrick Lamar"], versions: false }, { artists: ["Kendrick Lamar"], versions: false }],
+    [{ artists: [" Björk ", "", 7, null, long, "a\u0007b", "\ud800"], versions: "yes" }, { artists: ["Björk", "x".repeat(60), "ab"], versions: false }],
+    [{ artists: "Queen", versions: true }, { artists: [], versions: true }],
+    [{ artists: ["1", "2", "3", "4", "5", "6"], versions: true, extra: 1 }, { artists: ["1", "2", "3", "4", "5"], versions: true }],
+    [{}, { artists: [], versions: false }],
+  ];
+  for (const [want, sent] of cases) {
+    env.steps.length = 0;
+    env.stepScript.plan = { status: 200, body: want === undefined ? PLAN : { ...PLAN, want } };
+    await env.ready();
+    const [plan, pick] = env.steps;
+    assert.ok(!("want" in plan.body));
+    assert.deepEqual(pick.body.want, sent, JSON.stringify(want));
+    assert.equal("want" in pick.body, sent !== undefined);
+    assert.deepEqual(Object.keys(pick.body).filter((k) => k !== "want"), ["stage", "prompt", "count", "candidates"]);
+  }
+}));
+
+test("want counts toward the pick byte cap", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  for (const q of PLAN.queries) {
+    env.v.results[q.q] = { navigation: { lists: [{ items: Array.from({ length: 25 }, (_, i) => ({ type: "song", service: "mpd", title: `${q.q} ${i} ${"漢".repeat(60)}`.slice(0, 80), artist: `${q.q} ${i}`, album: "漢".repeat(60), uri: `music-library/${q.q}/${i}.flac` })) }] } };
+  }
+  const sizes = [];
+  for (const want of [undefined, { artists: Array.from({ length: 5 }, (_, i) => i + "漢".repeat(59)), versions: true }]) {
+    env.steps.length = 0;
+    env.stepScript.plan = { status: 200, body: { ...PLAN, ...(want ? { want } : {}) } };
+    await env.ready();
+    const { body } = env.steps[1];
+    assert.ok(Buffer.byteLength(JSON.stringify(body)) <= 20480 - 1024);
+    sizes.push(body.candidates.length);
+  }
+  assert.ok(sizes[1] < sizes[0], sizes.join());
+}));
+
+test("plan queries: Hindi and Thai (combining marks) are searched; one that starts with a mark, or is only marks, is not", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const good = ["हिंदी गाने", "เพลงไทยช้าๆ", "jazz one"];
+  env.stepScript.plan = { status: 200, body: { title: "x", queries: [...good, "\u093f\u0902", "\u093fabc"].map((q) => ({ q, kind: "genre" })) } };
+  await env.ready();
+  assert.deepEqual([...env.v.searches].sort(), [...good].sort());
+}));
+
 test("§20.4 1 + D1: the local copy is kept over Tidal for the same song key; queued songs are excluded (D2)", withEnv(async (env) => {
   env.start();
   await env.consent();
