@@ -498,6 +498,37 @@ const NET = "Couldn't reach LitGUI. Try again in a moment.";
 test("AI-on copy: ai_unavailable -> temporarily unavailable", () => {
   assert.equal(errorCopy("ai_unavailable"), "AI playlists are temporarily unavailable.");
 });
+test("U-6 copy: plan_invalid and pick_invalid -> reword the request", () => {
+  for (const code of ["plan_invalid", "pick_invalid"]) assert.equal(errorCopy(code), "Couldn't build this playlist. Try rewording your request.");
+});
+test("U-6: a plan or pick the model got wrong -> its line on the form, the prompt kept and Build ready; an unknown code -> the outage line", withEnv(async (env) => {
+  await import("../../frontend/src/components/ai-sheet.js");
+  const NOT_BUILT = "Couldn't build this playlist. Try rewording your request.";
+  env.start();
+  const s = await consented(env, { title: "Now Playing", uri: env.v.queue[0].uri, position: 0 });
+  const el = new (customElements.get("litgui-ai-sheet"))();
+  el._session = s;
+  el._prompt = "songs >= 120 BPM";
+  for (const [stage, code, line] of [["plan", "plan_invalid", NOT_BUILT], ["pick", "pick_invalid", NOT_BUILT], ["plan", "later_code", "AI playlists are temporarily unavailable."]]) {
+    env.stepScript[stage] = { status: 502, body: { error: "ai_unavailable", code } };
+    await s.build({ prompt: el._prompt, count: 10, useSeed: false });
+    await flush();
+    await s.refresh();
+    delete env.stepScript[stage];
+    assert.equal(s.view, "form", code);
+    assert.equal(s.message, line, code);
+    assert.equal(s.busy, false, code);
+    const page = flat(el._renderForm(s, s.message));
+    assert.ok(page.includes(line) && page.includes("songs >= 120 BPM"), page);
+    assert.match(page, /<button class="primary" \?disabled= @click=[^\n]*>Build<\/button>/, "Build can be pressed (?disabled is false)");
+  }
+  const steps = env.steps.length;
+  await s.build({ prompt: "calm piano", count: 10, useSeed: false });
+  await flush();
+  await s.refresh();
+  assert.ok(env.steps.length > steps, "the next Build runs");
+  assert.equal(s.view, "ready");
+}));
 test("AI-on copy: too_large -> its own line suggesting a shorter or more specific prompt", () => {
   assert.equal(errorCopy("too_large"), "This request is too large for AI playlists. Try a shorter or more specific prompt.");
 });

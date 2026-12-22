@@ -78,6 +78,8 @@ export const COPY = {
   lanCard: "AI playlists and AI Radio are available in the LitGUI cloud player.",
 };
 
+const NOT_BUILT_COPY = "Couldn't build this playlist. Try rewording your request.";
+
 const ERROR_COPY = {
   busy: "An AI playlist is already being built.",
   ai_busy: "An AI playlist is already being built.",
@@ -99,6 +101,8 @@ const ERROR_COPY = {
   job_not_found: COPY.gone,
   state_changed: COPY.queueChanged,
   ai_unavailable: "AI playlists are temporarily unavailable.",
+  plan_invalid: NOT_BUILT_COPY,
+  pick_invalid: NOT_BUILT_COPY,
   too_large: "This request is too large for AI playlists. Try a shorter or more specific prompt.",
   device_error: "Something went wrong on the player. Try again.",
   consent_withdrawn: COPY.off,

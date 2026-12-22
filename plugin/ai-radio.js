@@ -1211,7 +1211,8 @@ AiRadio.prototype._step = function (job, body) {
         throw new JobStop(['ai_busy', 'ai_daily_cap', 'ai_plan_cap', 'ai_global_cap', 'ai_rate'].indexOf(b.error) !== -1 ? b.error : 'ai_rate');
       }
       if (st === 503) { self.reason = 'unavailable'; throw new JobStop('unavailable'); }
-      if (st === 502) throw new JobStop('ai_unavailable');
+      // U-6: the model's plan or picks were unusable (reword the request); any other 502 is an outage
+      if (st === 502) throw new JobStop(['plan_invalid', 'pick_invalid'].indexOf(b.code) !== -1 ? b.code : 'ai_unavailable');
       if (st === 413) throw new JobStop('too_large');
       throw new JobStop('unreachable');
     }, function (e) {

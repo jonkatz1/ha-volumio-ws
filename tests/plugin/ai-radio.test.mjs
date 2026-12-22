@@ -947,6 +947,10 @@ test("AI Worker refusals map to job errors and the status reason (§8.4, §10)",
     [{ status: 429, body: { error: "ai_daily_cap", resetAt: 1 } }, "ai_daily_cap", "payment_grace"],
     [{ status: 503, body: { error: "ai_disabled" } }, "unavailable", "unavailable"],
     [{ status: 502, body: { error: "ai_unavailable" } }, "ai_unavailable", "unavailable"],
+    [{ status: 502, body: { error: "ai_unavailable", code: "plan_invalid" } }, "plan_invalid", "unavailable"],
+    [{ status: 502, body: { error: "ai_unavailable", code: "some_new_code" } }, "ai_unavailable", "unavailable"],
+    [{ status: 502, body: { error: "ai_unavailable", code: ["plan_invalid"] } }, "ai_unavailable", "unavailable"],
+    [{ status: 502, body: null }, "ai_unavailable", "unavailable"],
     [{ status: 200, body: { nope: 1 } }, "ai_unavailable", "unavailable"],
   ];
   for (const [answer, error, reason] of cases) {
@@ -958,6 +962,11 @@ test("AI Worker refusals map to job errors and the status reason (§8.4, §10)",
     assert.equal(s.reason, reason);
   }
   delete env.stepScript.plan;
+  env.stepScript.pick = { status: 502, body: { error: "ai_unavailable", code: "pick_invalid" } };
+  await env.build();
+  await flush();
+  assert.equal((await env.status()).job.error, "pick_invalid", "U-6: the pick step's own code");
+  delete env.stepScript.pick;
   await env.ready();
   assert.equal((await env.status()).reason, undefined, "a successful build clears the reason");
 }));
