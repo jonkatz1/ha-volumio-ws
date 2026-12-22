@@ -26,7 +26,7 @@ export const PLAY_NOW_ENABLED = false;
 // plugin then refuses the old version). The full text is the site page {site}/ai ("Version 5").
 export const CONSENT_VERSION = 5;
 export const PROMPT_MAX = 200;
-export const LENGTHS = [10, 25, 50];
+export const LENGTHS = [10, 25]; // P1: 10 or 25 tracks (50 returns in P2 as two merged 25-track picks)
 export const DEFAULT_LENGTH = 25;
 export const POLL_MS = 1500;
 

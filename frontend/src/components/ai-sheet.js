@@ -4,7 +4,7 @@
  * Cloud shell: the full sheet over the device-host Worker's POST /__litgui/ai (CloudAdapter
  * #aiRequest), driven by AiSession (utils/ai-flow.js): first use shows the disclosure (Continue /
  * Not now; nothing runs before it is accepted); prompt (≤ 200), "Use current track as a starting
- * point" (off by default), length 10 / 25 / 50, Build; progress; the Ready card with Add to queue
+ * point" (off by default), length 10 / 25, Build; progress; the Ready card with Add to queue
  * (Play now only when B-2 + B-16 pass) and Discard; footer menu: Clear AI history, Stop using AI
  * on this player, …and clear AI history.
  * LAN and HA (P1/P2): the static card only ("available in the LitGUI cloud player"), linking to

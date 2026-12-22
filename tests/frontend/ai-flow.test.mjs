@@ -8,7 +8,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { withEnv, flush, fakeWorker } from "../plugin/ai-harness.mjs";
-import { AiSession, COPY, PHASE_COPY, PLAY_NOW_ENABLED, errorCopy, uncertainApplied } from "../../frontend/src/utils/ai-flow.js";
+import { AiSession, COPY, PHASE_COPY, PLAY_NOW_ENABLED, LENGTHS, DEFAULT_LENGTH, errorCopy, uncertainApplied } from "../../frontend/src/utils/ai-flow.js";
 
 /** A session on a manual timer list: pump() fires the due polls and lets everything settle. */
 function sheet(env, track = null) {
@@ -689,4 +689,37 @@ test("X-14 review: an old reply with no current item, held until B's seed is con
   assert.equal(s.seed, seedB, "B's seed survives the old reply");
   assert.equal(s.status.radio.current.seed.title, "Next Song", "B's snapshot isn't overwritten");
   assert.equal(s.seedOffered(b), true);
+}));
+
+// T73 AI-on (Jon, 2026-12-21): P1 builds are 10 or 25 tracks; 50 is neither offered nor accepted.
+test("P1 lengths: the sheet offers 10 and 25 only; the plugin refuses a count-50 build", withEnv(async (env) => {
+  await import("../../frontend/src/components/ai-sheet.js");
+  const Sheet = customElements.get("litgui-ai-sheet");
+  assert.deepEqual(LENGTHS, [10, 25]);
+  assert.ok(LENGTHS.includes(DEFAULT_LENGTH));
+  env.start();
+  const s = await consented(env);
+  const el = Object.create(Sheet.prototype);
+  for (const [k, v] of Object.entries({ track: null, _prompt: "", _count: DEFAULT_LENGTH, _session: s })) {
+    Object.defineProperty(el, k, { value: v, writable: true, configurable: true });
+  }
+  // the length buttons as rendered: each radio button's label
+  const offered = [];
+  const walk = (v) => {
+    if (Array.isArray(v)) return v.forEach(walk);
+    if (!v || !Array.isArray(v.values) || !v.strings) return;
+    if (v.strings.join("").includes('role="radio"')) offered.push(v.values[v.values.length - 1]);
+    v.values.forEach(walk);
+  };
+  walk(el._renderForm(s, ""));
+  assert.deepEqual(offered, [10, 25]);
+  const g = (await env.status()).gens;
+  const r = await env.send("build", env.buildFields(g, { count: 50 }));
+  assert.equal(r.err, "bad_request");
+  assert.equal(env.steps.length, 0, "no model call");
+  for (const count of [10, 25]) {
+    const ok = await env.send("build", env.buildFields((await env.status()).gens, { count }));
+    assert.ok(ok.ok, `count ${count}: ${JSON.stringify(ok.err)}`);
+    await env.ai.job.done;
+  }
 }));

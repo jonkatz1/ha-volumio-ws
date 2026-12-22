@@ -378,7 +378,7 @@ function parseOp(data) {
       if (typeof data.prompt !== 'string' || Array.from(data.prompt).length > 200) return null;
       var prompt = clip(data.prompt, 200);
       if (!prompt) return null;
-      if ([10, 25, 50].indexOf(data.count) === -1) return null;
+      if ([10, 25].indexOf(data.count) === -1) return null; // P1: 10 or 25 tracks
       var seed = own(data, 'seed') ? data.seed : null;
       if (seed !== null && !(exactKeys(seed, ['marker']) && typeof seed.marker === 'string' && HEX12.test(seed.marker))) return null;
       if (!expectOk(data.expect, ['epoch', 'jobSeq', 'consentGen', 'historyGen'])) return null;
