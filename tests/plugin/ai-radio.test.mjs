@@ -816,6 +816,36 @@ test("want: the plan's want goes back with the pick step, checked and clipped; a
   }
 }));
 
+test("want.versions: versions of a song stay separate candidates and picks; one recording on two services is one; only the same recording in the queue is skipped", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const song = (service, n, title) => ({ type: "song", service, title, artist: "Queen", album: "A", uri: service === "mpd" ? `music-library/q/${n}.flac` : `${service}://song/${n}` });
+  env.v.results["jazz one"] = { navigation: { lists: [{ items: [
+    song("tidal", 1, "Radio Ga Ga"), song("tidal", 2, "Radio Ga Ga (Live at Wembley)"), song("qobuz", 3, "Radio Ga Ga - Live At Wembley"), song("tidal", 4, "Radio Ga Ga (Remastered 2011)"),
+    song("tidal", 5, "Innuendo"), song("tidal", 6, "Innuendo (Live)"),
+  ] }] } };
+  env.v.queue.push({ uri: "qobuz://song/77", service: "qobuz", title: "Innuendo", artist: "Queen" });
+  const queen = (rows) => rows.filter((c) => (c.a ?? c.artist) === "Queen").map((c) => c.t ?? c.title);
+  for (const [want, offered] of [
+    [undefined, ["Radio Ga Ga - Live At Wembley"]],
+    [{ artists: ["Queen"], versions: false }, ["Radio Ga Ga - Live At Wembley"]],
+    [{ artists: ["Queen"], versions: true }, ["Radio Ga Ga", "Radio Ga Ga - Live At Wembley", "Radio Ga Ga (Remastered 2011)", "Innuendo (Live)"]],
+  ]) {
+    env.steps.length = 0;
+    env.stepScript.plan = { status: 200, body: { ...PLAN, ...(want ? { want } : {}) } };
+    const { job } = await env.ready();
+    assert.deepEqual(queen(env.steps[1].body.candidates), offered, JSON.stringify(want));
+    assert.deepEqual(queen(env.ai.job.items), offered, "the picks keep what was offered");
+    if (!want?.versions) continue;
+    // Queued between Ready and placing: only that recording is dropped.
+    env.v.queue.push({ uri: "qobuz://song/78", service: "qobuz", title: "Radio Ga Ga", artist: "Queen" });
+    const place = async () => env.send("place", { jobId: job.id, jobToken: job.token, choice: "append", stateToken: (await env.status()).job.ready.stateToken });
+    assert.equal((await place()).err, "state_changed");
+    assert.ok((await place()).ok);
+    assert.deepEqual(queen(env.v.added.at(-1)), offered.slice(1));
+  }
+}));
+
 test("want counts toward the pick byte cap", withEnv(async (env) => {
   env.start();
   await env.consent();

@@ -238,6 +238,11 @@ function songKey(artist, title) {
   return normArtist(artist) + '|' + normTitle(title);
 }
 
+/** One recording: the full title, so a live or remixed version is another song (want.versions). */
+function recordingKey(artist, title) {
+  return normArtist(artist) + '|' + finish(fold(title));
+}
+
 // ── default I/O (real filesystem; tests inject faults through opts.io) ─────────
 
 var realIo = {
@@ -1333,10 +1338,12 @@ function dedupe(cands, queuedKeys) {
   return out;
 }
 
-function queueKeys(s) {
+/** The queued songs' keys; versions = by recording, as the candidates of a request for versions. */
+function queueKeys(s, versions) {
+  var keyOf = versions ? recordingKey : songKey;
   var set = new Set();
   s.queue.forEach(function (q) {
-    if (q && typeof q.title === 'string' && typeof q.artist === 'string') set.add(songKey(keyText(q.artist), keyText(q.title)));
+    if (q && typeof q.title === 'string' && typeof q.artist === 'string') set.add(keyOf(keyText(q.artist), keyText(q.title)));
   });
   return set;
 }
@@ -1381,6 +1388,7 @@ AiRadio.prototype._runJob = function (job) {
       var qs = validPlan(plan);
       if (!qs) throw new JobStop('ai_unavailable');
       want = validWant(plan);
+      job.versions = !!want && want.versions;
       job.phase = 'searching';
       var all = [];
       var i = 0;
@@ -1396,7 +1404,8 @@ AiRadio.prototype._runJob = function (job) {
     .then(function (all) {
       self._gate(job);
       var s = self._readState();
-      var cands = dedupe(all, queueKeys(s)).slice(0, CANDIDATES_MAX);
+      if (job.versions) all.forEach(function (c) { c.key = recordingKey(c.full.artist, c.full.title); });
+      var cands = dedupe(all, queueKeys(s, job.versions)).slice(0, CANDIDATES_MAX);
       var rows = [];
       var map = new Map();
       var body = Object.assign({ stage: 'pick' }, base, want ? { want: want } : {}, { count: job.count, candidates: rows });
@@ -1430,7 +1439,7 @@ AiRadio.prototype._runJob = function (job) {
       });
       self._gate(job);
       var s = self._readState();
-      var qk = queueKeys(s);
+      var qk = queueKeys(s, job.versions);
       items = items.filter(function (c) { return !qk.has(c.key); });
       if (items.length < MIN_PICKS) throw new JobStop('not_enough_matches');
       job.items = items;
@@ -1526,7 +1535,7 @@ AiRadio.prototype._place = function (op) {
       fail('state_changed');
     }
     // D4 (queue part): drop picks whose key is queued now
-    var qk = queueKeys(s);
+    var qk = queueKeys(s, job.versions);
     var items = job.items.filter(function (c) { return !qk.has(c.key); });
     // P13: the queue gets the bounded full metadata (only the model saw clipped text), so later
     // queue comparisons key the same way the candidates did
