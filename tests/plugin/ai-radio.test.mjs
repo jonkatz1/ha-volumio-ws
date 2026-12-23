@@ -73,23 +73,38 @@ test("T-R5: valid MAC + unknown op key or unknown op -> bad_request; malformed o
   assert.equal((await env.send("status", {}, { owner: "not-a-uuid" })).err, "unauthorized");
 }));
 
-test("T-R6: token file missing -> ai_not_ready; bad owner / group / mode / size / expired -> ai_not_ready", withEnv(async (env) => {
+test("T-R6: token missing -> ai_not_ready; bad owner / group, not a link, malformed, expired -> ai_not_ready", withEnv(async (env) => {
   env.start();
   fs.rmSync(env.tokenFile);
   assert.equal((await env.send("status")).err, "ai_not_ready");
   env.writeToken();
   assert.ok((await env.send("status")).ok);
-  for (const bad of [{ uid: 0 }, { gid: 0 }, { mode: 0o644 }, { mode: 0o600 }, { isFile: false }]) {
-    env.tokenStat = { uid: UID, gid: GID, mode: 0o640, ...bad };
+  for (const bad of [{ uid: 0 }, { gid: 0 }, { isLink: false }]) {
+    env.tokenStat = { uid: UID, gid: GID, ...bad };
     assert.equal((await env.send("status")).err, "ai_not_ready", JSON.stringify(bad));
   }
-  env.tokenStat = { uid: UID, gid: GID, mode: 0o640 };
+  env.tokenStat = { uid: UID, gid: GID };
   fs.writeFileSync(env.tokenFile, "x".repeat(5000));
   assert.equal((await env.send("status")).err, "ai_not_ready");
   env.writeToken({ exp: Math.floor(env.t / 1000) - 1 });
   assert.equal((await env.send("status")).err, "ai_not_ready");
   env.writeToken({ key: "zz" });
   assert.equal((await env.send("status")).err, "ai_not_ready");
+}));
+
+test("the wrapper replaces the token between the plugin's two reads -> the text and the time are taken from one link", withEnv(async (env) => {
+  env.start();
+  await env.status();
+  env.t += 840_000;
+  const { lstat } = env.io;
+  env.io.lstat = (p) => {
+    env.io.lstat = lstat;
+    const old = lstat(p);
+    env.writeToken(); // the 840 s refresh lands right here
+    return old;
+  };
+  assert.ok((await env.send("status")).ok, "a new record with the old link's time would shift the clock skew by 840 s");
+  assert.equal(env.ai.skew, 0);
 }));
 
 test("a valid MAC + status -> the minimal status (gens, consent, current marker)", withEnv(async (env) => {

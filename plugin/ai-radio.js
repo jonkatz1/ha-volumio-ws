@@ -6,7 +6,7 @@
  * Volumio's POST /api/v1/pluginEndpoint {endpoint: "litgui-ai", data} reaches aiEndpoint(data)
  * in index.js, which calls AiRadio#handle(data). Only the device-host Worker can mint a request:
  * data = {auth: {ts, nonce, mac}, owner, op, ...op fields}, MACed under the day's route key that
- * the tunnel wrapper writes to /run/litgui-ai/token (§3.2, §4.2-4.3, §22.1). The answer resolves
+ * the tunnel wrapper publishes at /run/litgui-ai/token (§3.2, §4.2-4.3, §22.1). The answer resolves
  * with the minimal status / op answer, or rejects with a code string (Volumio answers
  * {success:false, error:<code>}); stale_gen rejects with {code:"stale_gen", gens} (agreed with
  * the site side, so the Worker's 409 carries the generations).
@@ -14,8 +14,8 @@
  * Checks, in order, before any state is read or changed (§3.2, §22.1):
  *   1. data is a plain object                          else unauthorized
  *   2. serialised data <= 2048 bytes                   else bad_request
- *   3. the token file is valid (O_NOFOLLOW, regular, litgui-tunnel:volumio, 0640, <= 4096 B)
- *                                                      else ai_not_ready
+ *   3. the token file is valid (a symlink owned litgui-tunnel:volumio; the record is its target
+ *      text, see _readTokenFile)                      else ai_not_ready
  *   4. auth: |localNow - skew - ts| <= 120 s; the MAC under today's / tomorrow's key of the current
  *      token file (or the previous file's keys for 10 min, same pairing only), constant time;
  *      owner == aiOwner; then the best-effort nonce journal (ts > horizon else replay_horizon,
@@ -52,7 +52,6 @@ var STATE_NAME = 'ai-history.json';
 var JOURNAL_NAME = 'ai-nonces.log';
 var CONSENT_VERSION = 5; // v5: the two-sentence summary and the exact /ai file-location sentence (2026-12-21). Any change to the summary or /ai bumps it; older versions are refused.
 var DATA_MAX = 2048;
-var TOKEN_MAX = 4096;
 var STATE_MAX = 2 * 1024 * 1024;
 var JOURNAL_READ_MAX = 4 * 1024 * 1024;
 var FRESH_S = 120;
@@ -262,6 +261,8 @@ var realIo = {
   },
   fdatasync: function (fd) { fs.fdatasyncSync(fd); },
   close: function (fd) { fs.closeSync(fd); },
+  lstat: function (p) { return fs.lstatSync(p); },
+  readlink: function (p) { return fs.readlinkSync(p); },
   rename: function (a, b) { fs.renameSync(a, b); },
   unlink: function (p) { fs.unlinkSync(p); },
   fsyncDir: function (dir) {
@@ -289,12 +290,12 @@ function lookupId(file, name) {
 // ── token file (§4.3) ─────────────────────────────────────────────────────────
 
 /**
- * Parse "<exp> <aiToken> <aiRouteKey> <aiRouteKeyNext> <aiOwner> <aiPairEpoch> <aiIat>\n".
+ * Parse "<exp> <aiToken> <aiRouteKey> <aiRouteKeyNext> <aiOwner> <aiPairEpoch> <aiIat>".
  * Returns the fields plus the JWT's sub (signature not checked here), or null.
  */
 function parseToken(text) {
-  if (typeof text !== 'string' || !/^[^\n]+\n?$/.test(text)) return null;
-  var f = text.replace(/\n$/, '').split(' ');
+  if (typeof text !== 'string') return null;
+  var f = text.split(' ');
   if (f.length !== 7) return null;
   if (!INT_RE.test(f[0]) || !INT_RE.test(f[5]) || !INT_RE.test(f[6])) return null;
   var segs = f[1].split('.');
@@ -509,28 +510,31 @@ AiRadio.prototype._poll = function () {
 
 // ── token file ────────────────────────────────────────────────────────────────
 
+/**
+ * The record is the target text of a dangling symlink, never file content: Volumio's web server
+ * (same user as this process) serves any file this process can open, /proc/<pid>/fd included, to
+ * any LAN caller. Nothing here opens the path, so there is no descriptor to read either. An
+ * ordinary file (an older wrapper) is refused.
+ */
 AiRadio.prototype._readTokenFile = function () {
   var io = this.io;
-  var fd;
+  var p = this.tokenFile;
+  var text;
+  var st;
+  if (this.tunnelUid === null || this.volumioGid === null) return null;
   try {
-    fd = io.open(this.tokenFile, C.O_RDONLY | O_NOFOLLOW);
+    // the text and the mtime must belong to the same link (the wrapper replaces it by rename)
+    do {
+      text = io.readlink(p);
+      st = io.lstat(p);
+    } while (io.readlink(p) !== text);
   } catch (e) {
     return null;
   }
-  try {
-    var st = io.fstat(fd);
-    if (!st.isFile() || st.size > TOKEN_MAX) return null;
-    if (this.tunnelUid === null || this.volumioGid === null) return null;
-    if (st.uid !== this.tunnelUid || st.gid !== this.volumioGid || (st.mode & 4095) !== 416) return null; // 0640
-    var t = parseToken(io.read(fd, TOKEN_MAX + 1).toString('utf8'));
-    if (!t) return null;
-    t.mtime = Math.floor(st.mtimeMs / 1000);
-    return t;
-  } catch (e) {
-    return null;
-  } finally {
-    try { io.close(fd); } catch (e) {}
-  }
+  if (st.uid !== this.tunnelUid || st.gid !== this.volumioGid) return null;
+  var t = parseToken(text);
+  if (t) t.mtime = Math.floor(st.mtimeMs / 1000);
+  return t;
 };
 
 /**

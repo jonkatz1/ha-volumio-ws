@@ -49,9 +49,6 @@ var STATUS_FILE = '/run/litgui-tunnel/status.json';
 // A queued code is tagged with it so the service never sends a code to
 // a different API origin than the one it was entered for.
 var API_BASE_FILE = '/etc/litgui-tunnel/api-base';
-// Pairing drop file mode: owner volumio (writer) + group litgui-tunnel
-// (reader, via the setgid PAIR_DIR install.sh creates); nobody else.
-var PAIR_CODE_MODE = 416; // 0640
 
 module.exports = ControllerLitGUI;
 
@@ -90,24 +87,19 @@ function hostAllowed(hostHeader) {
     (self !== '' && (name === self || name === self + '.local'));
 }
 
-// T72: hand the code to the tunnel service atomically and privately: a
-// fresh O_EXCL temp file (never follows or reuses an existing path),
-// mode forced to 0640 regardless of umask, then rename over "code" so
-// the service never reads a partial write.
-// Any failure after the temp file exists (write, fchmod, close, rename)
-// removes it, so a full volume can't accumulate .code.* files.
-// Content: "origin <api-base>\n<code>\n" (the service discards a code
-// whose tag differs from its api-base, and any untagged drop).
+// T72: hand the code to the tunnel service atomically and privately.
+// T73: the drop is the target text of a dangling symlink, not a file:
+// Volumio's web server (same user as this process) serves any file this
+// process can read to any LAN caller, and whoever reads a code first can
+// claim it for a device of their own. Only readlink returns the text, and
+// only group litgui-tunnel reaches PAIR_DIR (2770, install.sh). A fresh
+// temp name, then rename over "code"; a failed rename removes the temp.
+// Text: "origin <api-base>\n<code>" (the service discards a code whose
+// tag differs from its api-base, and any untagged drop).
 function writePairCode(dir, origin, code) {
   var tmp = path.join(dir, '.code.' + process.pid + '.' + crypto.randomBytes(6).toString('hex'));
-  var fd = fs.openSync(tmp, 'wx', PAIR_CODE_MODE);
+  fs.symlinkSync('origin ' + origin + '\n' + code, tmp);
   try {
-    try {
-      fs.writeSync(fd, 'origin ' + origin + '\n' + code + '\n');
-      fs.fchmodSync(fd, PAIR_CODE_MODE);
-    } finally {
-      fs.closeSync(fd);
-    }
     fs.renameSync(tmp, path.join(dir, 'code'));
   } catch (e) {
     try { fs.unlinkSync(tmp); } catch (e2) {}

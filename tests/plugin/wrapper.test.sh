@@ -13,6 +13,16 @@
 # Needs: bash, node, curl, openssl (ed25519), basenc, sha256sum.
 set -u
 
+# Git Bash on Windows creates symlinks (the AI token, the pairing drop)
+# only when MSYS=winsymlinks:sys is set at the ROOT of the process tree:
+# relaunch once through node.
+if [ "$(uname -o 2>/dev/null)" = "Msys" ] && [ -z "${LITGUI_SYMLINK_RELAUNCHED:-}" ]; then
+  exec node -e '
+    const r = require("child_process").spawnSync(process.argv[1], process.argv.slice(2),
+      { stdio: "inherit", env: { ...process.env, MSYS: "winsymlinks:sys", LITGUI_SYMLINK_RELAUNCHED: "1" } });
+    process.exit(r.status === null ? 1 : r.status);' "$BASH" "${BASH_SOURCE[0]}" "$@"
+fi
+
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # WRAPPER_UNDER_TEST: run the cases against another copy (e.g. an older
 # revision, to show a case catches the old behaviour).
@@ -181,13 +191,17 @@ cf_none_running() {
 device_id() { head -n1 "$T/state/device-id" 2>/dev/null | tr -d '[:space:]'; }
 bound_ids() { ctl state | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(Object.keys(JSON.parse(s).bound).join(" ")))'; }
 log_has() { grep -q -- "$1" "$T/wrapper.log"; }
-# As index.js writes it: tagged with the API base it was entered for
-# (default: the current api-base). DROP_UNTAGGED=1: the pre-round-7
-# format, to run cases against an older wrapper (WRAPPER_UNDER_TEST).
+# As index.js writes it: a symlink whose target text is the code, tagged
+# with the API base it was entered for (default: the current api-base).
+# To run cases against an older wrapper (WRAPPER_UNDER_TEST): DROP_FILE=1
+# writes the same text as a file, DROP_UNTAGGED=1 the pre-round-7 format.
 drop_code() {
+  local base="${2:-$(head -n1 "$T/conf/api-base")}"
   if [ "${DROP_UNTAGGED:-0}" = 1 ]; then printf '%s\n' "$1" > "$T/pair/code"
-  else printf 'origin %s\n%s\n' "${2:-$(head -n1 "$T/conf/api-base")}" "$1" > "$T/pair/code"; fi
+  elif [ "${DROP_FILE:-0}" = 1 ]; then printf 'origin %s\n%s\n' "$base" "$1" > "$T/pair/code"
+  else ln -s "origin $base"$'\n'"$1" "$T/pair/.code.tmp" && mv -fT "$T/pair/.code.tmp" "$T/pair/code"; fi
 }
+no_drop() { [ ! -e "$T/pair/code" ] && [ ! -L "$T/pair/code" ]; }
 # Hand-seeded identity/record from a T72 install: its origin is recorded.
 seed_origin() { echo "$BASE" > "$T/state/api-origin"; }
 # A field of a fresh challenge 200 from the stub; the stub's store id now,
@@ -1277,7 +1291,7 @@ case_r5_origin_flip_discards_queued_code() {
   drop_code QUEU1234          # accepted by /api/pair just before the restart
   echo "http://127.0.0.1:$(cat "$T/stub2/port")" > "$T/conf/api-base"
   start_wrapper
-  check "flip discards the queued code and starts idle" wait_for 10 eval 'state_is idle && log_has "Discarded a queued pairing code" && [ ! -e "$T/pair/code" ]'
+  check "flip discards the queued code and starts idle" wait_for 10 eval 'state_is idle && log_has "Discarded a queued pairing code" && no_drop'
   command sleep 1
   check "nothing was sent to the new origin" test "$(wc -l < "$T/stub2/requests.jsonl")" = 0
   kill "$stub2" 2>/dev/null || true; wait "$stub2" 2>/dev/null || true
@@ -1316,6 +1330,15 @@ case_r5_take_code_normalisation() {
   check "33 alphanumerics -> invalid" test "$got" = "[|invalid]"
   got="$(eval "$tk"; { printf 'origin %s\nABCD12' "$BASE"; head -c 500 /dev/zero | tr '\0' -; } > "$PAIR_DIR/code"; take_code; printf '[%s|%s]' "$CODE_IN" "$CODE_DROP")"
   check "drop over 512 bytes -> invalid (no truncation)" test "$got" = "[|invalid]"
+  got="$(eval "$tk"; ln -s "origin $BASE"$'\n ab-cd 12' "$PAIR_DIR/code"; take_code; printf '[%s|%s]' "$CODE_IN" "$CODE_DROP")"
+  check "link drop ' ab-cd 12' -> ABCD12" test "$got" = "[ABCD12|]"
+  got="$(eval "$tk"; ln -s "origin $BASE"$'\n'"$(printf 'A%.0s' {1..600})" "$PAIR_DIR/code"; take_code; printf '[%s|%s]' "$CODE_IN" "$CODE_DROP")"
+  check "link drop over 512 bytes -> invalid (no truncation)" test "$got" = "[|invalid]"
+  # volumio owns the drop dir: a link to another file must not leak that file
+  printf 'origin %s\nSECRET12\n' "$BASE" > "$T/victim"
+  got="$(eval "$tk"; ln -s "$T/victim" "$PAIR_DIR/code"; take_code; printf '[%s|%s]' "$CODE_IN" "$CODE_DROP")"
+  check "a link to a file is never followed (its text has no origin tag)" test "$got" = "[|untagged]"
+  check "each drop consumed" no_drop
   check "same result as index.js / the stub for the same input" \
     test "$(node -e 'const n=s=>{const v=String(s).replace(/[^A-Za-z0-9]/g,"").toUpperCase();return v.length>=1&&v.length<=32?v:""};process.stdout.write(n(" ab-cd 12\n"))')" = ABCD12
 }
@@ -1576,12 +1599,22 @@ case_r7_drop_tag_checked() {
   start_wrapper
   check "idle" wait_for 20 state_is idle
   drop_code TAGG1234 "https://other-origin.invalid"
-  check "tag for another origin: discarded, pairable error" wait_for 20 eval 'log_has "queued for another API origin" && state_is error && [ ! -e "$T/pair/code" ]'
+  check "tag for another origin: discarded, pairable error" wait_for 20 eval 'log_has "queued for another API origin" && state_is error && no_drop'
   printf 'TAGG1234\n' > "$T/pair/code"
   check "untagged drop (older plugin): discarded" wait_for 20 eval 'log_has "untagged pairing code" && [ ! -e "$T/pair/code" ]'
   check "nothing sent for either" test "$(total_reqs)" = 0
   drop_code TAGG1234
   check "tag naming this API base: pairs" wait_for 30 eval 'cf_starts_at_least 1 && state_is running'
+}
+
+# After an update Volumio keeps running the old index.js (which drops an
+# ordinary file) until Volumio restarts: pairing still works.
+case_t73_drop_file_from_running_old_plugin() {
+  ctl code '{"code":"OLDP1234","name":"Den"}' > /dev/null
+  start_wrapper
+  check "idle" wait_for 20 state_is idle
+  DROP_FILE=1 drop_code OLDP1234
+  check "pairs; the file is consumed" wait_for 30 eval 'cf_starts_at_least 1 && state_is running && no_drop'
 }
 
 case_r7_first_start_untagged_queued_code() {
@@ -1605,7 +1638,7 @@ case_r7_publisher_rename_after_origin_reset() {
   start_wrapper
   check "origin reset to the new base" wait_for 20 eval 'log_has "API base changed" && state_is idle'
   drop_code LATE1234 "https://old-origin.invalid"
-  check "late old-origin drop discarded" wait_for 20 eval 'log_has "queued for another API origin" && [ ! -e "$T/pair/code" ]'
+  check "late old-origin drop discarded" wait_for 20 eval 'log_has "queued for another API origin" && no_drop'
   command sleep 1
   check "nothing sent" test "$(total_reqs)" = 0
 }
@@ -2477,11 +2510,13 @@ $STATUS_TRACE"
 }
 
 # ======================================================================
-# -- T73 P1: the AI token file (§4.2) ---------------------------------------
+# -- T73 P1: the AI token link (§4.2) ---------------------------------------
+# The record is the link's target text; no file ever holds it.
 AI_FILE_RE='^[1-9][0-9]* [A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+ [0-9a-f]{64} [0-9a-f]{64} [0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12} [0-9]+ [0-9]+$'
-ai_file_valid() { [ -f "$T/ai/token" ] && [ "$(wc -l < "$T/ai/token")" = 1 ] && grep -Eq "$AI_FILE_RE" "$T/ai/token"; }
-ai_file_absent() { [ ! -e "$T/ai/token" ]; }
-ai_field() { cut -d' ' -f"$1" "$T/ai/token"; }
+ai_token() { readlink -- "$T/ai/token"; }
+ai_file_valid() { [ ! -e "$T/ai/token" ] && [ "$(ai_token | wc -l)" = 1 ] && ai_token | grep -Eq "$AI_FILE_RE"; }
+ai_file_absent() { [ ! -e "$T/ai/token" ] && [ ! -L "$T/ai/token" ]; }
+ai_field() { ai_token | cut -d' ' -f"$1"; }
 no_ai_temp() { ! ls -A "$T/ai" 2>/dev/null | grep -q '^\.token\.'; }
 # The tunnel side is untouched: running with the stub's tunnel token.
 tunnel_ok() { cf_running && state_is running && [ "$(cf_last_token)" = "tok-$(device_id)" ]; }
@@ -2489,15 +2524,12 @@ jwt_sub() { node -e 'try{process.stdout.write(String(JSON.parse(Buffer.from(proc
 
 case_t73_ai_token_written() {
   pair_running || { bad "setup pair"; return; }
-  check "token file written on the token 200" wait_for 10 ai_file_valid
+  check "token link written on the token 200" wait_for 10 ai_file_valid
   check "aiToken's sub = this deviceId" test "$(jwt_sub "$(ai_field 2)")" = "$(device_id)"
   check "exp in (now, now+3600]" eval '[ "$(ai_field 1)" -gt "$(date +%s)" ] && [ "$(ai_field 1)" -le $(( $(date +%s) + 3600 + 600 )) ]'
   check "today's and tomorrow's route keys differ" test "$(ai_field 3)" != "$(ai_field 4)"
   check "aiOwner = the code's owner, aiPairEpoch = bind time" eval '[ "$(ai_field 5)" = "$(ctl state | node -e "let s=\"\";process.stdin.on(\"data\",d=>s+=d).on(\"end\",()=>process.stdout.write(Object.values(JSON.parse(s).bound)[0].owner))")" ]'
-  check "no temp file left" no_ai_temp
-  if [ "$(uname -o 2>/dev/null)" != Msys ]; then
-    check "mode 0640" test "$(stat -c %a "$T/ai/token")" = 640
-  fi
+  check "no temp left, and no file in the AI dir at all" eval 'no_ai_temp && [ -z "$(find "$T/ai" -type f)" ]'
   check "token answers are no-store" eval 'curl -s -D - -o /dev/null -X POST "$BASE/api/devices/token" -H "Content-Type: application/json" -d "{}" | grep -qi "^cache-control: no-store"'
   # the recheck rewrites it (a new aiIat each time)
   local iat; iat="$(ai_field 7)"
@@ -2540,7 +2572,7 @@ t73_unusable_dir() {  # <description> <prepare>
   eval "$2"
   pair_running || { bad "$1: tunnel did not start"; return; }
   check "$1: tunnel runs with its token" tunnel_ok
-  check "$1: no token file" ai_file_absent
+  check "$1: no token" ai_file_absent
   check "$1: logged once" eval '[ "$(grep -c "AI playlists disabled" "$T/wrapper.log")" = 1 ]'
   check "$1: token loop keeps running (recheck 200s)" wait_for 40 reqs_at_least token 3 200
   check "$1: still logged once, tunnel never restarted" eval '[ "$(grep -c "AI playlists disabled" "$T/wrapper.log")" = 1 ] && [ "$(cf_starts)" = 1 ] && tunnel_ok'
@@ -2549,12 +2581,26 @@ t73_unusable_dir() {  # <description> <prepare>
 case_t73_ai_dir_absent() { t73_unusable_dir "absent" 'rm -rf "$T/ai"'; }
 case_t73_ai_dir_is_a_file() { t73_unusable_dir "a file" 'rm -rf "$T/ai"; echo x > "$T/ai"'; }
 case_t73_ai_dir_not_writable() {
-  t73_unusable_dir "not writable" 'WRAPPER_EXTRA='"'"'mktemp() { case "$*" in *"$AI_DIR"/*) return 1 ;; esac; command mktemp "$@"; }'"'"
+  t73_unusable_dir "not writable" 'WRAPPER_EXTRA='"'"'perl() { cat > /dev/null; return 1; }'"'"
 }
-case_t73_ai_dir_full() {
-  # the rename onto "token" fails (ENOSPC-like): the temp file is removed, AI off for the run
-  t73_unusable_dir "full" 'WRAPPER_EXTRA='"'"'mv() { case "$*" in *"$AI_DIR"/*) return 1 ;; esac; command mv "$@"; }'"'"
-  check "full: temp file removed" no_ai_temp
+case_t73_ai_rename_fails() {
+  # the rename onto "token" fails (a directory appeared there): the temp link is removed, AI off for the run
+  WRAPPER_EXTRA='perl() { mkdir -p "$AI_DIR/token/x"; command perl "$@"; }'
+  pair_running || { bad "tunnel did not start"; return; }
+  check "tunnel runs with its token" tunnel_ok
+  check "temp link removed" no_ai_temp
+  check "logged once" eval '[ "$(grep -c "ai-token-write-failed -- AI playlists disabled" "$T/wrapper.log")" = 1 ]'
+}
+
+# Upgrade from a wrapper that kept the keys in an ordinary file: gone at
+# start, before (and without) any answer from the server.
+case_t73_ai_old_file_removed_at_start() {
+  pair_running || { bad "setup pair"; return; }
+  stop_wrapper
+  printf '1 a.b.c %064d %064d 00000000-0000-4000-8000-000000000000 1 1\n' 0 0 | tee "$T/ai/token" > "$T/ai/.token.Ab12Cd"
+  WRAPPER_EXTRA='get_signed_challenge() { HTTP_CODE=000; return 1; }'
+  start_wrapper
+  check "old token file and old temp file removed, no server answer" wait_for 20 eval 'log_has "challenge unavailable" && ai_file_absent && no_ai_temp'
 }
 
 case_t73_ai_exit_trap_before_first_fetch() {
@@ -2739,7 +2785,9 @@ ALL_CASES=(
   t73_ai_dir_absent
   t73_ai_dir_is_a_file
   t73_ai_dir_not_writable
-  t73_ai_dir_full
+  t73_ai_rename_fails
+  t73_ai_old_file_removed_at_start
+  t73_drop_file_from_running_old_plugin
   t73_ai_exit_trap_before_first_fetch
   t73_ai_clear_paths
   t73_ai_origin_change_clears

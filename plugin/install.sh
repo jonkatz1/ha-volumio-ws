@@ -195,8 +195,8 @@ setup_wrapper() {
 }
 
 # -- 4b. Pairing drop dir -----------------------------------------
-# volumio's /api/pair writes the code file here (atomically, mode 0640);
-# the SERVICE consumes and deletes it (claim is signed in service
+# volumio's /api/pair drops the code here (as a symlink's target text,
+# renamed in); the SERVICE consumes and deletes it (claim is signed in service
 # context -- volumio never touches the key). Owner volumio (writes),
 # group litgui-tunnel (reads + deletes); setgid so new files inherit
 # the litgui-tunnel group; no access for anyone else (2770).
@@ -205,8 +205,10 @@ setup_pair_dir() {
 }
 
 # -- 4c. AI runtime dir (T73 P1, design §4.2) ----------------------
-# /run/litgui-ai holds the service's AI token file for the plugin:
-# owner litgui-tunnel (writes), group volumio (reads), setgid so the file
+# /run/litgui-ai holds the service's AI token link for the plugin (the
+# keys are its target text; a link's own mode is always 0777, so this
+# directory's mode is what keeps other users out):
+# owner litgui-tunnel (writes), group volumio (reads), setgid so the link
 # inherits the group, nobody else (2750). tmpfs: recreated at every boot
 # by systemd-tmpfiles from this root-owned rule. Optional to the tunnel:
 # a failure only disables AI and never aborts the install (the unit's

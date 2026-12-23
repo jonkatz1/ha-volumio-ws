@@ -55,12 +55,17 @@ function makeIo(env) {
       fdPath.set(fd, p);
       return fd;
     },
-    fstat(fd) {
-      const st = fs.fstatSync(fd);
-      if (fdPath.get(fd) !== env.tokenFile) return st;
-      const o = env.tokenStat;
-      return { isFile: () => (o.isFile !== undefined ? o.isFile : st.isFile()), size: st.size, uid: o.uid, gid: o.gid, mode: 0o100000 | o.mode, mtimeMs: st.mtimeMs };
+    // The token is a symlink's target text on the device. Here a plain file stands in for the link
+    // (Windows needs a privilege to create one); key-exposure.test.mjs uses the wrapper's real link.
+    readlink(p) {
+      if (env.tokenStat.isLink === false) throw Object.assign(new Error("EINVAL"), { code: "EINVAL" });
+      return fs.readFileSync(p, "utf8");
     },
+    lstat(p) {
+      const { uid, gid } = env.tokenStat;
+      return { uid, gid, mtimeMs: fs.statSync(p).mtimeMs };
+    },
+    fstat(fd) { return fs.fstatSync(fd); },
     read(fd, max) {
       const buf = Buffer.alloc(max);
       let n = 0;
@@ -110,7 +115,7 @@ function makeEnv(opts = {}) {
     faultLog: [],
     stateOpens: 0,
     logs: [],
-    tokenStat: { uid: UID, gid: GID, mode: 0o640 },
+    tokenStat: { uid: UID, gid: GID },
     deviceId: uuid(),
     owner: uuid(),
     pairEpoch: 1765000000,
@@ -165,7 +170,7 @@ function makeEnv(opts = {}) {
     const iat = o.iat ?? Math.floor(env.t / 1000) + env.workerSkew;
     const exp = o.exp ?? iat + 1800;
     const jwt = `${b64u('{"alg":"HS256","typ":"JWT"}')}.${b64u(JSON.stringify({ iss: o.iss ?? env.apiBase, aud: "litgui-device-ai", sub: o.deviceId ?? env.deviceId, iat, exp }))}.${b64u("sig")}`;
-    fs.writeFileSync(env.tokenFile, `${exp} ${jwt} ${o.key ?? env.key} ${o.keyNext ?? env.keyNext} ${o.owner ?? env.owner} ${o.pairEpoch ?? env.pairEpoch} ${iat}\n`);
+    fs.writeFileSync(env.tokenFile, `${exp} ${jwt} ${o.key ?? env.key} ${o.keyNext ?? env.keyNext} ${o.owner ?? env.owner} ${o.pairEpoch ?? env.pairEpoch} ${iat}`);
     const m = (o.mtime ?? env.t) / 1000;
     fs.utimesSync(env.tokenFile, m, m);
   };

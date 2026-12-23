@@ -10,6 +10,7 @@
 //
 //   LITGUI_PLUGIN_DEPS=<dir> node --test tests/plugin/p1-host.test.mjs
 
+import "./posix-links.mjs";
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -82,6 +83,7 @@ function setStatus(state, origin = "https://preview.example") {
   else fs.writeFileSync(statusFile, JSON.stringify({ state, detail: "", deviceId: "", name: "", ...(origin === null ? {} : { origin }) }));
 }
 const pairDirEntries = () => fs.readdirSync(pairDir).sort();
+const droppedText = () => fs.readlinkSync(path.join(pairDir, "code"));
 
 function freePort() {
   return new Promise((resolve, reject) => {
@@ -327,15 +329,12 @@ test("pair: idle service -> 200, code written ONLY to the fixture dir, atomicall
   try {
     const r = await pair("localhost", "application/json", '{"code":"ab-cd 1234"}');
     assert.equal(r.status, 200, r.body);
-    assert.deepEqual(pairDirEntries(), ["code"], "no temp file left behind");
-    assert.equal(fs.readFileSync(path.join(pairDir, "code"), "utf8"), "origin https://preview.example\nABCD1234\n");
-    if (process.platform !== "win32") {
-      assert.equal(fs.statSync(path.join(pairDir, "code")).mode & 0o777, 0o640);
-    }
+    assert.deepEqual(pairDirEntries(), ["code"], "no temp link left behind");
+    assert.equal(droppedText(), "origin https://preview.example\nABCD1234");
     // A second code replaces the first (rename over), never appends.
     const r2 = await pair("localhost", "application/json", '{"code":"ZZZZ9999"}');
     assert.equal(r2.status, 200);
-    assert.equal(fs.readFileSync(path.join(pairDir, "code"), "utf8"), "origin https://preview.example\nZZZZ9999\n");
+    assert.equal(droppedText(), "origin https://preview.example\nZZZZ9999");
   } finally {
     fs.rmSync(path.join(pairDir, "code"), { force: true });
     setStatus(null);
@@ -400,7 +399,7 @@ test("pair: client-sent origin must match the snapshot (stale -> 409; same -> 20
     assert.deepEqual(pairDirEntries(), []);
     const ok = await pair("localhost", "application/json", '{"code":"ABCD1234","origin":"https://preview.example"}');
     assert.equal(ok.status, 200, ok.body);
-    assert.equal(fs.readFileSync(path.join(pairDir, "code"), "utf8"), "origin https://preview.example\nABCD1234\n");
+    assert.equal(droppedText(), "origin https://preview.example\nABCD1234");
   } finally {
     fs.rmSync(path.join(pairDir, "code"), { force: true });
     setStatus(null);

@@ -1,0 +1,9 @@
+{
+  "name": "litgui-test-volumio-http",
+  "private": true,
+  "description": "Test-only: the express that Volumio's web server runs (4.19.2, which pins serve-static 1.15.0 and send 0.18.0), for key-exposure.test.mjs.",
+  "dependencies": {
+    "express": "4.19.2",
+    "kew": "0.7.0"
+  }
+}
