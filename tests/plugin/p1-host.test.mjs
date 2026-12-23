@@ -651,6 +651,17 @@ test("tap (r8): the latch is read inside the synchronous previous() call: anothe
   }
 });
 
+test("AI: a queued local track has its title in `name` (title null, as the mpd plugin queues it) -> the AI's queue read uses it", () => {
+  const sm = fakeVolumio.stateMachine;
+  const uri = "mnt/NAS/NAS/Music/Korn - Korn (Qobuz)/Korn - Clown (Album Version).flac";
+  sm.playQueue = { arrayQueue: [{ uri, service: "mpd", title: null, name: "Clown (Album Version)", artist: "Korn", album: "Korn" }] };
+  try {
+    assert.deepEqual(controller._aiVolumio().readState().queue, [{ uri, service: "mpd", title: "Clown (Album Version)", artist: "Korn", album: "Korn" }]);
+  } finally {
+    delete sm.playQueue;
+  }
+});
+
 test("tap (r9): Previous at queue position 0 while stopped: index.js reads Volumio's branch (stateMachine fields) -> unchanged at once", async () => {
   const sm = fakeVolumio.stateMachine;
   const saved = { ...sm };

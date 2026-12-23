@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import { createRequire } from "node:module";
-import { withEnv, flush, stateFile, PLAN, songs, hexN, uuid, T0, UID, GID } from "./ai-harness.mjs";
+import { withEnv, flush, stateFile, PLAN, songs, queuedAs, hexN, uuid, T0, UID, GID } from "./ai-harness.mjs";
 
 const require = createRequire(import.meta.url);
 const { songKey } = require("../../plugin/ai-radio.js");
@@ -1435,7 +1435,7 @@ test("R3-P13: the queue gets the full metadata — a second build doesn't re-add
   let { job, ready } = await readyJob(env);
   assert.ok(env.ai.job.items.some((c) => c.uri === item.uri), "picked in the first build");
   assert.ok((await env.send("place", { jobId: job.id, jobToken: job.token, choice: "append", stateToken: ready.stateToken })).ok);
-  const queued = env.v.queue.find((q) => q.uri === item.uri);
+  const queued = env.v.queue.find((q) => q.uri === queuedAs(item).uri);
   assert.equal(queued.title, long, "queued with the full title");
   env.steps.length = 0;
   ({ job, ready } = await readyJob(env));
@@ -1729,6 +1729,145 @@ test("X-15: a > 256-unit title is shown clipped in status and sent to the model 
   await flush();
   assert.deepEqual(env.steps[0].body.seed, { title: seed.title, artist: seed.artist, album: seed.album });
 }));
+
+// ── first live session (2026-12-23): local files come back from the queue as mnt/…; spread order ──
+
+const korn = (n, o = {}) => ({ type: "song", service: "mpd", title: `Korn Song ${n}`, artist: "Korn", album: "Korn", uri: `music-library/NAS/NAS/Music/Korn - Korn (Qobuz)/Korn - ${n} (Album Version).flac`, ...o });
+const stream = (n, o = {}) => ({ type: "song", service: "qobuz", title: `Stream Song ${n}`, artist: `Stream Artist ${n}`, album: `Stream Album ${n}`, uri: `qobuz://song/${1000 + n}`, ...o });
+const range = (n, f) => Array.from({ length: n }, (_, i) => f(i + 1));
+
+/** The next builds find exactly these songs, and the model picks them in this order. */
+function onlyFinds(env, items) {
+  env.stepScript.plan = { status: 200, body: { title: "x", queries: [{ q: "only", kind: "genre" }] } };
+  env.v.results.only = { navigation: { lists: [{ items }] } };
+}
+
+const append = (env, job, ready) => env.send("place", { jobId: job.id, jobToken: job.token, choice: "append", stateToken: ready.stateToken });
+
+/** append, with the 5 s confirmation wait run out when the queue doesn't show every track. */
+async function appendAndWait(env, job, ready) {
+  const p = append(env, job, ready);
+  await flush();
+  await env.advance(5000);
+  return p;
+}
+
+for (const [name, items] of [["10 local", range(10, korn)], ["7 streaming + 3 local", [...range(7, stream), ...range(3, korn)]]]) {
+  test(`local URIs: ${name} picks -> added 10; a second Add adds nothing, and the next build finds none of them new`, withEnv(async (env) => {
+    env.start();
+    await env.consent();
+    onlyFinds(env, items);
+    const { job, ready } = await env.ready();
+    const r = await appendAndWait(env, job, ready);
+    assert.equal(r.ok?.job.added, 10, JSON.stringify(r));
+    assert.ok(!env.logs.some((l) => l.includes("unresolved")), env.logs.join("\n"));
+    assert.equal((await append(env, job, ready)).err, "already_placed");
+    await env.build();
+    await flush();
+    assert.equal((await env.status()).job.error, "not_enough_matches");
+    assert.equal(env.v.added.length, 1);
+  }));
+}
+
+test("local URIs: a track Volumio can't load (404) is still not counted -> 9 of 10", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  onlyFinds(env, [...range(7, stream), ...range(3, korn)]);
+  const { job, ready } = await env.ready();
+  env.volumio.addQueueItems = (items) => { env.v.queue.push(...items.filter((it) => it.uri !== stream(4).uri).map(queuedAs)); return Promise.resolve(); };
+  const r = await appendAndWait(env, job, ready);
+  assert.equal(r.ok?.job.added, 9, JSON.stringify(r));
+  assert.ok(env.logs.some((l) => /ai-build unresolved .* n=1$/.test(l)), env.logs.join("\n"));
+}));
+
+test("local URIs: the tracks land after 'Couldn't add the tracks' -> neither a second Add nor a new build adds them again, whatever title the queue shows", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  onlyFinds(env, range(10, korn));
+  const { job, ready } = await env.ready();
+  let late;
+  let calls = 0;
+  env.volumio.addQueueItems = (items) => { calls++; late = items; return Promise.resolve(); };
+  assert.equal((await appendAndWait(env, job, ready)).err, "queue_failed");
+  env.v.queue.push(...late.map((it, i) => ({ ...queuedAs(it), title: `${i + 1} - ${it.title}` })));
+  assert.equal((await append(env, job, ready)).err, "job_not_found");
+  await env.build();
+  await flush();
+  assert.equal((await env.status()).job.error, "not_enough_matches");
+  assert.equal(calls, 1);
+}));
+
+test("local URIs: a file queued as mnt/… is not offered, not picked and not added again; the same title in another folder is another file", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const inQueue = (n) => queuedAs(korn(n, { title: `Queue Title ${n}` }));
+  const uris = (list) => list.map((c) => c.uri);
+  const files = [
+    ...range(8, korn),
+    korn(9, { uri: "music-library/USB/stick/a.flac" }),
+    korn(10, { uri: "music-library/INTERNAL/a.flac" }),
+  ];
+  onlyFinds(env, files);
+  // queued before the search: one of the files, and files that only look like the last two
+  env.v.queue.push(inQueue(1), { ...inQueue(9), uri: "mnt/NAS/stick/a.flac" }, { ...inQueue(10), uri: "mnt/INTERNAL/mnt/a.flac" }, { ...inQueue(10), uri: "mnt/INTERNAL/a.flac", service: "other" });
+  // queued while the model answers
+  env.stepScript.pick = (body) => {
+    env.v.queue.push(inQueue(2));
+    return { status: 200, body: { picks: body.candidates.map((c) => c.id) } };
+  };
+  const { job } = await env.ready();
+  assert.deepEqual(env.steps[1].body.candidates.map((c) => c.t), files.slice(1).map((c) => c.title));
+  assert.deepEqual(uris(env.ai.job.items), uris(files.slice(2)));
+  // queued before Add
+  env.v.queue.push(inQueue(3));
+  const { ready } = (await env.status()).job;
+  assert.equal((await append(env, job, ready)).err, "state_changed");
+  assert.equal((await append(env, job, (await env.status()).job.ready)).ok?.job.added, 7);
+  assert.deepEqual(uris(env.v.added[0]), uris(files.slice(3)));
+}));
+
+test("local URIs: two files with one title in different folders are counted apart", withEnv(async (env) => {
+  env.start();
+  const a = korn(1, { uri: "music-library/NAS/A/song.flac" });
+  const b = korn(1, { uri: "music-library/NAS/B/song.flac" });
+  env.v.queue.push(queuedAs(a));
+  const before = env.v.queue.slice(0, -1);
+  const done = env.ai._confirmPlacement([a, b], before, Promise.resolve());
+  await env.advance(5000);
+  assert.equal((await done).confirmed, 1, "B is not in the queue");
+}));
+
+// a pick is its artist's letter and its album's number (no number: no album tag)
+for (const [name, picks, placed] of [
+  ["an even mix", "A1 A1 A1 B1 B1 B1 C1 C1 C1 D1", "A1 B1 A1 B1 A1 C1 B1 C1 D1 C1"],
+  ["one dominant artist", "A1 A2 A3 A4 A5 A6 A7 B1 C1 D1", "A1 A2 B1 A3 A4 C1 A5 A6 D1 A7"],
+  ["one artist, several albums", "A1 A1 A1 A2 A2 A3", "A1 A2 A1 A2 A1 A3"],
+  ["one artist, one album", "A1 A1 A1 A1 A1 A1", "A1 A1 A1 A1 A1 A1"],
+  ["one artist, no album tags", "A A A A A A", "A A A A A A"],
+  ["already spread", "B1 A1 C1 A2 B2 D1", "B1 A1 C1 A2 B2 D1"],
+]) {
+  test(`spread: ${name}: ${picks} -> ${placed}`, withEnv(async (env) => {
+    env.start();
+    await env.consent();
+    const items = picks.split(" ").map((p, i) => stream(i + 1, { artist: `Artist ${p[0]}`, album: p[1] ? `Album ${p}` : "" }));
+    onlyFinds(env, items);
+    const { job, ready } = await env.ready();
+    const label = (c) => c.artist.slice(-1) + c.album.slice(7);
+    const order = env.ai.job.items.map((c) => c.uri);
+    assert.equal(env.ai.job.items.map(label).join(" "), placed);
+    assert.equal(order[0], items[0].uri, "the first pick stays first");
+    assert.deepEqual([...order].sort(), items.map((c) => c.uri).sort(), "every pick once");
+    for (const l of new Set(picks.split(" "))) {
+      const of = (list) => list.filter((c) => label(c) === l).map((c) => c.uri);
+      assert.deepEqual(of(env.ai.job.items), of(items), `${l} keeps its own order`);
+    }
+    // a refused Add leaves the order alone
+    env.v.queue.push({ uri: "tidal://song/1", service: "tidal", title: "Other", artist: "Else" });
+    assert.equal((await append(env, job, ready)).err, "state_changed");
+    assert.equal((await append(env, job, (await env.status()).job.ready)).ok?.job.added, items.length);
+    assert.deepEqual(env.v.added[0].map((c) => c.uri), order, "placed in the stored order");
+  }));
+}
 
 test("X-15: a title that clips to \"\" (controls and spaces only) -> no seed in status", withEnv(async (env) => {
   env.start();

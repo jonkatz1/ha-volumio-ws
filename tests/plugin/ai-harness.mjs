@@ -98,6 +98,9 @@ function hash(s) { let h = 0; for (const c of s) h = (h * 31 + c.charCodeAt(0)) 
 
 const PLAN = { title: "Dinner jazz", queries: [{ q: "jazz one", kind: "genre" }, { q: "jazz two", kind: "genre" }, { q: "jazz three", kind: "mood" }, { q: "jazz four", kind: "artist" }] };
 
+/** How Volumio queues a sent item: a local file's music-library/ URI comes back as mnt/ (mpd plugin, explodeUri). */
+const queuedAs = (it) => ({ ...it, uri: it.service === "mpd" ? it.uri.replace(/^music-library\//, "mnt/") : it.uri });
+
 function makeEnv(opts = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "t73ai-"));
   const env = {
@@ -142,10 +145,10 @@ function makeEnv(opts = {}) {
     readState: () => ({ queue: v.queue.map((q) => ({ ...q })), position: v.position, status: v.status, service: v.queue[v.position]?.service }),
     addQueueItems(items) {
       v.added.push(items);
-      v.queue.push(...items);
+      v.queue.push(...items.map(queuedAs));
       return v.addHold || Promise.resolve();
     },
-    replaceAndPlay(arg) { v.replaced.push(arg); v.queue = arg.list.slice(); v.position = 0; return Promise.resolve(); },
+    replaceAndPlay(arg) { v.replaced.push(arg); v.queue = arg.list.map(queuedAs); v.position = 0; return Promise.resolve(); },
     search(q) {
       v.searches.push(q);
       if (v.onSearch) v.onSearch(q);
@@ -309,4 +312,4 @@ export function fakeWorker(env) {
   };
 }
 
-export { makeEnv, withEnv, flush, stateFile, PLAN, songs, hexN, uuid, nonce, specMac, T0, UID, GID };
+export { makeEnv, withEnv, flush, stateFile, PLAN, songs, queuedAs, hexN, uuid, nonce, specMac, T0, UID, GID };

@@ -1360,6 +1360,61 @@ function isQueued(c, keys) {
   return keys.has(c.key) || keys.has(itemKey(c));
 }
 
+/**
+ * What putting `key` next leads to, with `left` rows after it and `counts` (rows per key, this one
+ * included): how many neighbours must share a key from here on, and how long one key's run gets.
+ */
+function spreadCost(counts, left, prev, run, key) {
+  var same = key !== '' && key === prev;
+  var runNow = same ? run + 1 : 1;
+  var pairs = 0;
+  var longest = runNow;
+  counts.forEach(function (n, k) {
+    var mine = k === key;
+    if (mine) n--;
+    var others = left - n;
+    pairs = Math.max(pairs, n - others - (mine ? 0 : 1));
+    longest = Math.max(longest, Math.ceil((n + (mine ? runNow : 0)) / (others + 1)));
+  });
+  return { pairs: pairs + (same ? 1 : 0), run: longest, runNow: runNow };
+}
+
+/**
+ * The picks in the order they are placed: as few neighbours by one artist as the list allows, then as
+ * few from one album, then the shortest runs. The first pick stays first and otherwise the earliest
+ * pick that fits goes next, so a list that is already spread keeps its order.
+ */
+function spread(items) {
+  var rows = items.map(function (c) {
+    // a name of symbols only ("!!!", "÷") has no normalised form; '' = no album tag, like no other
+    return { c: c, keys: [normArtist(c.full.artist) || fold(c.full.artist), normTitle(c.full.album) || fold(c.full.album)] };
+  });
+  var counts = [0, 1].map(function (i) {
+    var m = new Map();
+    rows.forEach(function (r) { if (r.keys[i] !== '') m.set(r.keys[i], (m.get(r.keys[i]) || 0) + 1); });
+    return m;
+  });
+  var prev = ['', ''];
+  var runs = [0, 0];
+  var out = [];
+  while (rows.length) {
+    var best = null;
+    for (var at = 0; at < (out.length ? rows.length : 1); at++) {
+      var cost = [0, 1].map(function (i) { return spreadCost(counts[i], rows.length - 1, prev[i], runs[i], rows[at].keys[i]); });
+      var rank = [cost[0].pairs, cost[1].pairs, cost[0].run, cost[1].run];
+      var d = 0;
+      for (var j = 0; best && !d && j < rank.length; j++) d = rank[j] - best.rank[j];
+      if (!best || d < 0) best = { at: at, rank: rank, runs: [cost[0].runNow, cost[1].runNow] };
+    }
+    var row = rows.splice(best.at, 1)[0];
+    out.push(row.c);
+    prev = row.keys;
+    runs = best.runs;
+    counts.forEach(function (m, i) { if (row.keys[i] !== '') m.set(row.keys[i], m.get(row.keys[i]) - 1); });
+  }
+  return out;
+}
+
 function validPlan(b) {
   if (!plainObject(b) || !Array.isArray(b.queries)) return null;
   var seen = new Set();
@@ -1462,7 +1517,7 @@ AiRadio.prototype._runJob = function (job) {
       var qk = queueKeys(s, job.versions);
       items = items.filter(function (c) { return !isQueued(c, qk); });
       if (items.length < MIN_PICKS) throw new JobStop('not_enough_matches');
-      job.items = items;
+      job.items = spread(items); // the order they are placed in, whenever that happens
       // P1: the Ready's stateToken is a fresh random confirmation id; the state it was issued for
       // is kept beside it (readyHash) and compared at placement.
       job.ready = { count: items.length, stateToken: hex(8), rev: self.rev };
@@ -1596,8 +1651,16 @@ AiRadio.prototype._place = function (op) {
   return p;
 };
 
+/**
+ * One track, by service + URI. Volumio's search and browse name a local file
+ * music-library/<path in MPD's /mnt>, and its queue mostly names the same file mnt/<path> (mpd plugin:
+ * explodeUri -> scanFolder -> fromPathToUri); NAS, USB and INTERNAL are folders of that path. Only that
+ * one leading prefix is equated: the rest of the path is the file's identity.
+ */
 function itemKey(q) {
-  return String(q && q.service) + '\u0000' + String(q && q.uri);
+  var uri = String(q && q.uri);
+  if (q && q.service === 'mpd') uri = uri.replace(/^music-library\//, 'mnt/');
+  return String(q && q.service) + '\u0000' + uri;
 }
 
 function multiset(items) {
