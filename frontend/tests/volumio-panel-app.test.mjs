@@ -38,6 +38,52 @@ test("back uses the panel's own trail first", () => {
   assert.deepEqual([p._activeView, p._browseStack], ["browse", []]);
 });
 
+test("back closes the player picker, the mini player's popovers and the full-size art first", () => {
+  const el = (tag, fields) => bare(customElements.get(tag), { updateComplete: Promise.resolve(), ...fields });
+  const bar = el("volumio-top-bar", { _deviceMenuOpen: true });
+  const mini = el("volumio-player-bar", { _miniVolOpen: false, _miniMenuOpen: true });
+  const playing = el("volumio-now-playing", { _showLightbox: true });
+  const p = panel({ shadowRoot: { querySelectorAll: () => [bar, mini, playing] } });
+  const open = () => [bar._deviceMenuOpen, mini._miniMenuOpen, playing._showLightbox];
+  assert.equal(p.handleBack(), true);
+  assert.deepEqual(open(), [false, true, true]);
+  assert.equal(p.handleBack(), true);
+  assert.deepEqual(open(), [false, false, true]);
+  assert.equal(p.handleBack(), true);
+  assert.deepEqual(open(), [false, false, false]);
+  assert.equal(p.handleBack(), false);
+});
+
+test("search results opened from Now Playing can be refreshed like any page", () => {
+  const p = panel({ _activeView: "now-playing", _searchQuery: "blues" });
+  assert.deepEqual(p._shownPage(), { service: "search", data: { query: "blues" } });
+  p._applyPage({ service: "search", data: { query: "blues" }, response: page({ title: "X" }) });
+  assert.deepEqual(p._searchResults, page({ title: "X" }));
+  p._activeView = "album-detail"; // opened from the results
+  p._browseContext = { uri: "albums://x" };
+  assert.deepEqual(p._shownPage(), { service: "browse", data: { uri: "albums://x" } });
+});
+
+test("a refresh without an answer leaves the page as it is", async () => {
+  const p = panel({ _activeView: "favorites", _favoritesItems: [{ uri: "f" }], _favoritesCache: [], _isFavorite: false });
+  p._adapter.refreshPage = async () => ({ response: { items: [] }, missed: true });
+  await p._reloadPage(p._shownPage(), true);
+  assert.deepEqual(p._favoritesItems, [{ uri: "f" }]);
+});
+
+test("offline: saving the queue as a playlist keeps saying why", async () => {
+  const p = panel({ _queueSaveName: "Mix", _queueSaveOpen: true });
+  p._adapter.call = async () => {
+    p._showToast("Player offline"); // the adapter's onOfflineAction
+    throw Object.assign(new Error("player offline"), { code: "offline" });
+  };
+  await p._onQueueSaveConfirm();
+  assert.equal(p._toastMessage, "Player offline");
+  p._adapter.call = async () => { throw new Error("other"); };
+  await p._onQueueSaveConfirm();
+  assert.equal(p._toastMessage, "Failed to save playlist");
+});
+
 test("a refreshed page is shown only while it is the one on screen", () => {
   const p = panel({ _activeView: "browse", _browseStack: [{ uri: "a" }, { uri: "b" }] });
   p._applyPage({ service: "browse", data: { uri: "a" }, response: page({ title: "A" }) });
@@ -72,6 +118,36 @@ test("offline: a control says so and is not sent; its seek bar is told", async (
   await p._onCommand({ detail: { command: "play_pause" } });
   await p._onCommand({ detail: { command: "seek", value: 5, onOutcome: (o) => { outcome = o; } } });
   assert.deepEqual([sent, p._toastMessage, outcome], [[], "Player offline", "failed"]);
+});
+
+test("the stock interface switch: not offered in the app, and never leaves its page", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const text = (v) => (v?.strings ? v.strings.reduce((s, x, i) => s + x + text(v.values[i]), "") : Array.isArray(v) ? v.map(text).join("") : typeof v === "string" ? v : "");
+  const calls = [];
+  const settings = (mode) => {
+    const p = panel({ _mode: mode, _cloudStatus: null, _settingBrowseViewMode: "grid" });
+    p._adapter = { ...p._adapter, getVolumioUrl: () => "", getActiveDevice: () => null, callMethod: async (...a) => calls.push(a) };
+    const view = p._renderSettings();
+    // What the template binds: standalone shows the switch (settings-panel.js).
+    const at = view.strings.findIndex((s) => s.trimEnd().endsWith(".standalone="));
+    const S = customElements.get("volumio-settings-panel");
+    const el = bare(S, { standalone: view.values[at], app: mode === "app", aboutInfo: {}, cloudStatus: null, siteOrigin: "", haCloud: null, uiPort: "", clickAction: "", queueThumbnails: true, browseViewMode: "grid", cloudPairPending: false, cloudPairError: "", _pairDraft: { needsConfirmation: () => false, canSubmit: () => false, code: "" } });
+    return [p, text(el.render())];
+  };
+  assert.match(settings("volumio")[1], /Switch active interface/);
+  const [p, shown] = settings("app");
+  assert.doesNotMatch(shown, /Switch active interface/);
+
+  const left = [];
+  const before = globalThis.window;
+  globalThis.window = { location: { hostname: "localhost", set href(v) { left.push(v); } } };
+  try {
+    await p._onSetUi({ detail: { value: "classic" } });
+    t.mock.timers.tick(5000);
+  } finally {
+    globalThis.window = before;
+  }
+  assert.deepEqual([calls, left], [[], []]);
 });
 
 test("album art goes through the HA proxy in HA only", () => {

@@ -18,7 +18,7 @@ globalThis.document = { visibilityState: "visible", addEventListener() {}, remov
 for (const level of ["info", "warn", "error"]) mock.method(console, level, () => {});
 
 const { AppAdapter, createAdapter } = await import("../../frontend/src/adapters/index.js");
-const { AppCache, PAGE_TTL_MS } = await import("../../frontend/src/utils/app-cache.js");
+const { AppCache, LAST_MAX_BYTES, PAGE_TTL_MS } = await import("../../frontend/src/utils/app-cache.js");
 const { loadArt } = await import("../../frontend/src/utils/art-loader.js");
 const { playerStatus } = await import("../../frontend/src/components/app-players.js");
 
@@ -29,9 +29,9 @@ const flush = async () => { for (let i = 0; i < 20; i++) await Promise.resolve()
 class MemoryStore {
   constructor() { this.m = new Map(); this.t = new Map(); }
   async metas() { return [...this.m.values()].map((m) => ({ ...m })); }
-  async text(k) { return this.t.get(k); }
+  async bytes(k) { return this.t.get(k); }
   async touch(m) { this.m.set(m.k, { ...m }); }
-  async put(m, json) { this.m.set(m.k, { ...m }); this.t.set(m.k, json); }
+  async put(m, bytes) { this.m.set(m.k, { ...m }); this.t.set(m.k, bytes); }
   async delete(keys) { for (const k of keys) { this.m.delete(k); this.t.delete(k); } }
 }
 
@@ -265,29 +265,46 @@ test("the same page asked for again before its answer is one request", async () 
   assert.equal(net.pipe.asked("browseLibrary"), 1);
 });
 
-test("after an answer went missing nothing is cached until the next connection", async () => {
+test("an answer that comes too late is never shown or cached as the next page's", async () => {
   const { a, net, cache } = await connected();
-  const lost = a.call("browse", { uri: "slow" });
-  await flush();
-  mock.timers.tick(10_000);
-  await lost;
+  const first = net.pipe;
+  const slow = a.call("browse", { uri: "slow" });
   const next = a.call("browse", { uri: "next" });
   await flush();
-  net.pipe.event("pushBrowseLibrary", page("slow, late"));
-  await next;
+  mock.timers.tick(10_000);
   await flush();
+  first.event("pushBrowseLibrary", page("slow, late"));
+  assert.equal(titleOf(await slow), undefined);
+  assert.equal(titleOf(await next), undefined);
   assert.equal(await cache.page(ME.id, "browse:next"), null);
 
-  net.pipe.drop();
-  mock.timers.tick(5000);
-  await flush();
+  assert.notEqual(net.pipe, first, "a new socket: the old one's answers can't come any more");
+  assert.equal(a.wentUnanswered({ service: "browse", data: { uri: "slow" } }), true);
+  assert.equal(a.wentUnanswered({ service: "browse", data: { uri: "next" } }), false);
   net.pipe.accept();
   const again = a.call("browse", { uri: "next" });
   await flush();
   net.pipe.event("pushBrowseLibrary", page("next"));
-  await again;
+  assert.equal(titleOf(await again), "next");
   await flush();
   assert.equal(titleOf((await cache.page(ME.id, "browse:next")).value), "next");
+});
+
+test("clear cache: an answer asked for before it is not kept, one asked for after it is", async () => {
+  const { a, net, cache } = await connected();
+  const before = a.call("browse", { uri: "x" });
+  await flush();
+  await a.clearCache();
+  net.pipe.event("pushBrowseLibrary", page("X"));
+  assert.equal(titleOf(await before), "X");
+  await flush();
+  assert.equal(await cache.page(ME.id, "browse:x"), null);
+  const after = a.call("browse", { uri: "x" });
+  await flush();
+  net.pipe.event("pushBrowseLibrary", page("X"));
+  await after;
+  await flush();
+  assert.ok(await cache.page(ME.id, "browse:x"));
 });
 
 test("a change to the favourites drops their cached page; an older answer doesn't bring it back", async () => {
@@ -327,7 +344,7 @@ test("offline from the start: the last state and queue, cached pages, no changes
   assert.equal((await a.call("queue_get")).response.queue.length, 2);
   assert.equal(titleOf(await a.call("browse", { uri: "albums://" })), "one");
   assert.deepEqual((await a.call("browse", { uri: "never seen" })).response, {});
-  await assert.rejects(a.call("queue_add", { uri: "u" }));
+  await assert.rejects(a.call("queue_add", { uri: "u" }), { code: "offline" });
   assert.equal(refused, 1);
   assert.equal(a.getActiveDevice().available, false);
 
@@ -338,17 +355,14 @@ test("offline from the start: the last state and queue, cached pages, no changes
   assert.deepEqual([a.offline, a.stale, a.getState().title], [false, false, "New"]);
 });
 
-test("offline: the native side reaching the player again reconnects at once", async () => {
-  const net = fakeLitNet();
-  net.players = [{ ...ME, online: false }];
-  await start({ net });
+test("the native side finding the player again reconnects at once, before any backoff ends", async () => {
+  const { net } = await connected();
+  const tell = (p) => { for (const cb of net.watchers) cb([{ ...ME, ...p }]); };
   net.pipe.drop();
-  await flush();
-  const tell = (online) => { for (const cb of net.watchers) cb([{ ...ME, online }]); };
-  tell(false);
+  tell({ online: false });
   assert.equal(net.pipes.length, 1);
-  tell(true);
-  tell(true);
+  tell({ online: true, address: "192.168.1.99" });
+  tell({ online: true, address: "192.168.1.99" });
   assert.equal(net.pipes.length, 2);
 });
 
@@ -361,15 +375,41 @@ test("offline with nothing cached: unavailable, not a made-up state", async () =
   assert.equal(a.getState().state, "unavailable");
 });
 
-test("a last state read late never replaces the player's own", async () => {
+/** A cache whose contents take 500 ms to read, holding an old state and queue. */
+async function slowCache() {
   const store = new MemoryStore();
   const cache = new AppCache(store);
   await cache.putLast(ME.id, "state", { status: "stop", title: "Old" });
-  const slow = new AppCache({ ...store, metas: () => store.metas(), text: (k) => new Promise((r) => setTimeout(() => r(store.t.get(k)), 500)), put: async () => {}, touch: async () => {}, delete: async () => {} });
-  const { a } = await connected({ cache: slow });
+  await cache.putLast(ME.id, "queue", [{ title: "old" }]);
+  return new AppCache({ metas: () => store.metas(), bytes: (k) => new Promise((r) => setTimeout(() => r(store.t.get(k)), 500)), put: async () => {}, touch: async () => {}, delete: async () => {} });
+}
+
+test("a last state read late never replaces the player's own", async () => {
+  const { a } = await connected({ cache: await slowCache() });
   mock.timers.tick(500);
   await flush();
   assert.equal(a.getState().title, "Blues Deluxe");
+});
+
+test("a last queue read late never replaces the player's own, even an empty one", async () => {
+  const { a, net } = await start({ cache: await slowCache() });
+  let queue;
+  a.onQueueChange((q) => { queue = q; });
+  net.pipe.accept();
+  net.pipe.event("pushQueue", []); // before any state
+  mock.timers.tick(500);
+  await flush();
+  assert.deepEqual(queue, []);
+  assert.equal(a.getState().title, "Old", "the state is still the cached one");
+});
+
+test("a last state read late never replaces the one a tap brought", async () => {
+  const { a, net } = await start({ cache: await slowCache() });
+  net.onTap = async (b) => ({ status: 200, body: { id: b.id, outcome: "ok", state: { status: "play", title: "Now" } } });
+  await a._tap("play");
+  mock.timers.tick(500);
+  await flush();
+  assert.equal(a.getState().title, "Now");
 });
 
 test("cache: pages expire after 7 days, the last state doesn't", async () => {
@@ -394,6 +434,24 @@ test("cache: over the limit the least recently used pages go, never the last sta
   assert.deepEqual(await left(cache), [true, false, true]);
   assert.ok(await cache.last("p", "state"));
   assert.deepEqual(await left(new AppCache(store)), [true, false, true], "the same after a restart");
+});
+
+test("cache: the limit counts bytes, not characters", async () => {
+  const cache = new AppCache(new MemoryStore(), { maxBytes: 250 });
+  const text = "日".repeat(33); // 101 bytes of JSON, 35 characters
+  for (const k of ["a", "b", "c"]) { await cache.putPage("p", k, text); mock.timers.tick(1); }
+  assert.deepEqual((await Promise.all(["a", "b", "c"].map((k) => cache.page("p", k)))).map((h) => h?.value), [undefined, text, text]);
+});
+
+test("cache: a last state or queue over 2 MB is not kept, nor is the one before it", async () => {
+  const store = new MemoryStore();
+  const cache = new AppCache(store);
+  const fits = "x".repeat(LAST_MAX_BYTES - 2);
+  await cache.putLast("p", "queue", fits);
+  assert.equal((await cache.last("p", "queue")).value.length, fits.length);
+  await cache.putLast("p", "queue", `${fits}x`);
+  assert.equal(await cache.last("p", "queue"), null);
+  assert.equal(store.t.size, 0);
 });
 
 test("cache: removing a player leaves the others", async () => {

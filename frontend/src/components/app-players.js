@@ -28,8 +28,8 @@ const ADD_ERRORS = {
 
 /** The line under a player's name. */
 export function playerStatus(p) {
-  if (p.plugin === "none") return "LitGUI plugin not found on this player";
-  if (p.plugin === "outdated") return "The LitGUI plugin on this player is too old for this app";
+  if (p.plugin === "none") return "Install LitGUI on this player";
+  if (p.plugin === "outdated") return "Update LitGUI on this player";
   if (!p.online) return p.lastSeen ? `Offline since ${formatClock(p.lastSeen)}` : "Offline";
   return p.plugin === "current" ? "Ready" : "Checking…";
 }

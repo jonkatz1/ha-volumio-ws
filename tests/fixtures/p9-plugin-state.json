@@ -1,9 +1,9 @@
 {
-  "about": "What a player's plugin port answers (null: no answer) to GET /cloud-config.json, GET /api/cloud and POST /api/tap {}, the plugin state that means, and what the player list says for an online player in that state.",
+  "about": "What a player's plugin port answers (\"refused\": nothing listens there; null: no answer in time) to GET /cloud-config.json, GET /api/cloud and POST /api/tap {}, the plugin state that means, and what the player list says for an online player in that state.",
   "cases": [
     {
       "name": "port closed",
-      "config": null,
+      "config": "refused",
       "cloud": null,
       "tap": null,
       "state": "none"
@@ -123,15 +123,105 @@
       },
       "tap": null,
       "state": "unknown"
+    },
+    {
+      "name": "no answer in time",
+      "config": null,
+      "cloud": null,
+      "tap": null,
+      "state": "unknown"
+    },
+    {
+      "name": "the port's answer is a passing fault",
+      "config": {
+        "status": 503,
+        "type": "text/html",
+        "body": "busy"
+      },
+      "cloud": null,
+      "tap": null,
+      "state": "unknown"
+    },
+    {
+      "name": "/api/cloud has a passing fault",
+      "config": {
+        "status": 200,
+        "type": "application/json",
+        "body": "{\"port\":7777}"
+      },
+      "cloud": {
+        "status": 503,
+        "type": "text/html",
+        "body": "busy"
+      },
+      "tap": {
+        "status": 400,
+        "type": "application/json",
+        "body": "{\"error\":\"bad_command\"}"
+      },
+      "state": "unknown"
+    },
+    {
+      "name": "/api/tap has a passing fault",
+      "config": {
+        "status": 200,
+        "type": "application/json",
+        "body": "{\"port\":7777}"
+      },
+      "cloud": {
+        "status": 200,
+        "type": "application/json",
+        "body": "{\"state\":\"unavailable\",\"detail\":\"cloud service not running\",\"deviceId\":\"\"}"
+      },
+      "tap": {
+        "status": 500,
+        "type": "text/html",
+        "body": "busy"
+      },
+      "state": "unknown"
+    },
+    {
+      "name": "/api/tap is rate limited",
+      "config": {
+        "status": 200,
+        "type": "application/json",
+        "body": "{\"port\":7777}"
+      },
+      "cloud": {
+        "status": 200,
+        "type": "application/json",
+        "body": "{\"state\":\"unavailable\",\"detail\":\"cloud service not running\",\"deviceId\":\"\"}"
+      },
+      "tap": {
+        "status": 429,
+        "type": "text/html",
+        "body": "busy"
+      },
+      "state": "unknown"
+    },
+    {
+      "name": "/api/tap refused half way",
+      "config": {
+        "status": 200,
+        "type": "application/json",
+        "body": "{\"port\":7777}"
+      },
+      "cloud": {
+        "status": 200,
+        "type": "application/json",
+        "body": "{\"state\":\"unavailable\",\"detail\":\"cloud service not running\",\"deviceId\":\"\"}"
+      },
+      "tap": "refused",
+      "state": "unknown"
     }
   ],
   "labels": {
     "none": {
-      "text": "LitGUI plugin not found on this player",
+      "text": "Install LitGUI on this player",
       "opens": false
     },
     "outdated": {
-      "text": "The LitGUI plugin on this player is too old for this app",
+      "text": "Update LitGUI on this player",
       "opens": false
     },
     "unknown": {

@@ -934,6 +934,14 @@ class VolumioPlayerBar extends LitElement {
 
   // ── Handlers ───────────────────────────────────────────────
 
+  /** Close the mini player's volume or More popover; false when neither was open. */
+  closeOpen() {
+    if (!this._miniVolOpen && !this._miniMenuOpen) return false;
+    this._miniVolOpen = false;
+    this._miniMenuOpen = false;
+    return true;
+  }
+
   _command(command, value) {
     this.dispatchEvent(new CustomEvent("volumio-command", {
       detail: { command, value },

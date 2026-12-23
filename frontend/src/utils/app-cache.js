@@ -3,16 +3,20 @@
  * while it can't be reached. Per player (Volumio UUID):
  *   - pages (browse, playlists, favourites, search, sources): 7-day TTL, 20 MB together, the least
  *     recently used go first;
- *   - the last state and the last queue: overwritten on every push, no TTL, outside the 20 MB.
+ *   - the last state and the last queue: overwritten on every push, no TTL, outside the 20 MB, at
+ *     most 2 MB each (a larger one is not kept).
  * Everything here is best effort: a storage failure reads as "not cached".
  *
  * The store (IndexedDB in the app, a Map in tests) keeps two records per entry: its meta
- * { k, player, key, at, used, size, last } and its JSON text.
+ * { k, player, key, at, used, size, last } and its JSON as UTF-8 bytes (what `size` counts).
  */
 
 export const PAGE_TTL_MS = 7 * 24 * 3600 * 1000;
 export const PAGES_MAX_BYTES = 20 * 1024 * 1024;
+export const LAST_MAX_BYTES = 2 * 1024 * 1024;
 
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
 const id = (player, key) => `${player}\n${key}`;
 
 export class AppCache {
@@ -63,13 +67,13 @@ export class AppCache {
     try {
       const meta = (await this._metas()).get(k);
       if (!meta) return null;
-      const json = await this._store.text(k);
-      if (json === undefined) return null;
+      const bytes = await this._store.bytes(k);
+      if (bytes === undefined) return null;
       if (!meta.last) {
         meta.used = Date.now();
         this._store.touch(meta).catch(() => {});
       }
-      return { value: JSON.parse(json), at: meta.at };
+      return { value: JSON.parse(decoder.decode(bytes)), at: meta.at };
     } catch {
       return null;
     }
@@ -78,12 +82,16 @@ export class AppCache {
   async _write(player, key, value, last) {
     try {
       const metas = await this._metas();
-      const json = JSON.stringify(value);
+      const bytes = encoder.encode(JSON.stringify(value));
       const at = Date.now();
-      const meta = { k: id(player, key), player, key, at, used: at, size: json.length, last };
-      if (!last && meta.size > this._maxBytes) return;
+      const meta = { k: id(player, key), player, key, at, used: at, size: bytes.length, last };
+      if (meta.size > (last ? LAST_MAX_BYTES : this._maxBytes)) {
+        // Nor is the older copy: it would pass for the latest.
+        if (metas.delete(meta.k)) await this._store.delete([meta.k]);
+        return;
+      }
       metas.set(meta.k, meta);
-      await this._store.put(meta, json);
+      await this._store.put(meta, bytes);
       if (!last) await this._evict(metas);
     } catch {
       // best effort
@@ -117,14 +125,14 @@ export class AppCache {
   }
 }
 
-/** The app's store: one IndexedDB database, metas and texts side by side. */
+/** The app's store: one IndexedDB database, metas and contents side by side. */
 export class IdbStore {
   _db() {
     this._opening ??= new Promise((resolve, reject) => {
       const req = indexedDB.open("litgui-cache", 1);
       req.onupgradeneeded = () => {
         req.result.createObjectStore("meta", { keyPath: "k" });
-        req.result.createObjectStore("text");
+        req.result.createObjectStore("bytes");
       };
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error);
@@ -132,12 +140,12 @@ export class IdbStore {
     return this._opening;
   }
 
-  /** Run `fn(meta, text)` in one transaction; resolves its request's result once committed. */
+  /** Run `fn(meta, bytes)` in one transaction; resolves its request's result once committed. */
   async _tx(mode, fn) {
     const db = await this._db();
     return new Promise((resolve, reject) => {
-      const tx = db.transaction(["meta", "text"], mode);
-      const req = fn(tx.objectStore("meta"), tx.objectStore("text"));
+      const tx = db.transaction(["meta", "bytes"], mode);
+      const req = fn(tx.objectStore("meta"), tx.objectStore("bytes"));
       tx.oncomplete = () => resolve(req?.result);
       tx.onabort = tx.onerror = () => reject(tx.error);
     });
@@ -147,26 +155,26 @@ export class IdbStore {
     return this._tx("readonly", (meta) => meta.getAll());
   }
 
-  text(k) {
-    return this._tx("readonly", (_meta, text) => text.get(k));
+  bytes(k) {
+    return this._tx("readonly", (_meta, bytes) => bytes.get(k));
   }
 
   touch(m) {
     return this._tx("readwrite", (meta) => meta.put(m));
   }
 
-  put(m, json) {
-    return this._tx("readwrite", (meta, text) => {
+  put(m, content) {
+    return this._tx("readwrite", (meta, bytes) => {
       meta.put(m);
-      return text.put(json, m.k);
+      return bytes.put(content, m.k);
     });
   }
 
   delete(keys) {
-    return this._tx("readwrite", (meta, text) => {
+    return this._tx("readwrite", (meta, bytes) => {
       for (const k of keys) {
         meta.delete(k);
-        text.delete(k);
+        bytes.delete(k);
       }
     });
   }

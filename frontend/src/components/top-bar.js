@@ -845,6 +845,13 @@ class VolumioTopBar extends LitElement {
     return true;
   }
 
+  /** Close the player menu; false when it wasn't open. */
+  closeOpen() {
+    if (!this._deviceMenuOpen) return false;
+    this._setDeviceMenu(false);
+    return true;
+  }
+
   _pickerOptions() {
     return [...(this.shadowRoot?.querySelectorAll(".device-menu-item") || [])];
   }

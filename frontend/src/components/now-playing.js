@@ -536,6 +536,13 @@ class VolumioNowPlaying extends LitElement {
     `;
   }
 
+  /** Close the full-size art; false when it wasn't open. */
+  closeOpen() {
+    if (!this._showLightbox) return false;
+    this._showLightbox = false;
+    return true;
+  }
+
   // ── UltraBlur: dominant color extraction ───────────────────
 
   async _extractDominantColor(url) {

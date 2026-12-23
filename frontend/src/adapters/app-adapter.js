@@ -16,6 +16,8 @@
  *   artBase(id)               -> URL prefix the native layer serves this player's /albumart under
  *   art(id, ref, { signal })  -> Response for a player-relative art ref ("/albumart?…")
  *   clearArt()                -> forget every cached picture
+ *                                Every operation first checks that the device is this player; when it
+ *                                isn't, the socket closes and a tap is "not_sent"
  *   onPlayers(cb)             -> unsubscribe; cb([{ id, name, address, online, plugin, … }]) now and
  *                                on every change
  *
@@ -81,8 +83,11 @@ export class AppAdapter extends VolumioAdapter {
     this._lanes = new Map();        // lane -> promise of its last request
     this._asked = new Map();        // page request not answered yet -> its promise
     this._connection = 0;           // handshakes so far
-    this._unmatched = new Map();    // lane -> connection on which an answer went missing
-    this._changes = 0;              // OUTDATES commands so far
+    this._missed = new Set();       // lanes whose latest request got no answer
+    this._unanswered = "";          // key of the page the socket was last replaced for
+    this._changes = 0;              // OUTDATES commands and cache clears so far
+    this._stateReceived = false;    // the player's own state / queue arrived: the cached one is late
+    this._queueReceived = false;
     // Hooks set by the panel (null: nothing is reported).
     this.onPageRefreshed = null;    // ({ service, data, response }): a page returned from the cache changed
     this.onOfflineAction = null;    // (): a change was refused, the player isn't connected
@@ -98,10 +103,11 @@ export class AppAdapter extends VolumioAdapter {
       url.startsWith(`${base}/`) ? litnet.art(playerId, url.slice(base.length), init) : fetch(url, init)
     );
     this._offPlayers = litnet.onPlayers((players) => {
+      const was = this._players.find((p) => p.id === playerId);
       this._players = players;
       this._fireDevices();
-      // The native side just reached the player again: don't wait for the reconnect backoff.
-      if (this._offline && players.some((p) => p.id === playerId && p.online)) this.reconnectNow();
+      // The native side just found the player again (maybe elsewhere): don't wait for the backoff.
+      if (was && !was.online && players.some((p) => p.id === playerId && p.online)) this.reconnectNow();
     });
     this._showLast();
     return super.connect({ host: playerId });
@@ -203,12 +209,12 @@ export class AppAdapter extends VolumioAdapter {
       this._cache.last(this._playerId, "state"),
       this._cache.last(this._playerId, "queue"),
     ]);
-    if (this._shuttingDown || this._firstPushStateReceived) return;
-    if (queue && this._queue.length === 0) {
+    if (this._shuttingDown) return;
+    if (queue && !this._queueReceived) {
       this._queue = queue.value;
       this._notifyQueue(this._queue);
     }
-    if (!state) return;
+    if (!state || this._stateReceived) return;
     this._state = state.value;
     this._unavailable = false;
     this._shownLast = true;
@@ -251,6 +257,7 @@ export class AppAdapter extends VolumioAdapter {
     this._connection += 1;
     this._setOffline(false);
     super._onHandshakeAck();
+    this._unanswered = "";
   }
 
   _onPushState(data) {
@@ -266,17 +273,20 @@ export class AppAdapter extends VolumioAdapter {
 
   _keepState(data) {
     if (!data || typeof data !== "object") return;
+    this._stateReceived = true;
     const { _receivedAt, ...state } = data;
     this._cache.putLast(this._playerId, "state", state);
   }
 
   _onPushQueue(data) {
+    this._queueReceived = true;
     super._onPushQueue(data);
     this._cache.putLast(this._playerId, "queue", this._queue);
   }
 
   /** Forget every cached page, state and picture (all players). */
   async clearCache() {
+    this._changes += 1; // an answer still on its way belongs to before
     await Promise.all([this._cache.clear(), this._litnet.clearArt()]);
   }
 
@@ -290,7 +300,7 @@ export class AppAdapter extends VolumioAdapter {
     }
     if (!this._handshakeComplete) {
       this.onOfflineAction?.();
-      throw new Error("player offline");
+      throw Object.assign(new Error("player offline"), { code: "offline" });
     }
     // Components pass on the art as they show it, under this phone's own prefix: the player gets its
     // own path back.
@@ -334,24 +344,39 @@ export class AppAdapter extends VolumioAdapter {
     return run;
   }
 
-  /** Resolves { response, stored }: `stored` is the cached JSON, undefined when not cacheable. */
+  /**
+   * Resolves { response, stored?, missed? }: `stored` is the cached JSON (absent when not cacheable),
+   * `missed` = no answer came, `response` says nothing about the page.
+   */
   async _fetchInLane(name, data, lane) {
     const connection = this._connection;
     const changes = this._changes;
+    this._missed.delete(lane);
     const result = await super.call(name, data);
-    // After an answer went missing, a late one would be taken for the next request's: store nothing
-    // more from this lane until the next connection.
-    const sure =
-      this._connection === connection && this._unmatched.get(lane) !== connection && this._changes === changes;
-    if (!sure) return result;
+    if (this._missed.has(lane)) {
+      // Its answer may still come, and would be taken for the next request's: drop this socket.
+      if (this._connection === connection && this._handshakeComplete && lane.startsWith("browseLibrary")) {
+        this._unanswered = PAGES[name](data);
+        this._reconnectFresh();
+      }
+      return { ...result, missed: true };
+    }
+    if (this._changes !== changes) return result;
     this._cache.putPage(this._playerId, PAGES[name](data), result);
     return { ...result, stored: JSON.stringify(result) };
   }
 
+  /**
+   * For onConnected: this page never answered and that is why the socket was replaced. Asking for it
+   * again unprompted would only repeat that.
+   */
+  wentUnanswered({ service, data }) {
+    return PAGES[service](data) === this._unanswered;
+  }
+
   async _emitAndWait(event, data, responseKey, timeoutMs) {
-    const connection = this._connection;
     const answer = await super._emitAndWait(event, data, responseKey, timeoutMs);
-    if (answer === null) this._unmatched.set(responseKey, connection);
+    if (answer === null) this._missed.add(responseKey);
     return answer;
   }
 }

@@ -961,7 +961,8 @@ class VolumioPanel extends LitElement {
     // Every (re)connect: what is on screen may be the cached copy.
     this._adapter.onConnected = () => {
       this._reloadPage({ service: "get_browse_sources", data: {} });
-      this._reloadPage(this._shownPage());
+      const shown = this._shownPage();
+      if (shown && !this._adapter.wentUnanswered(shown)) this._reloadPage(shown);
       this._adapter.call("queue_get");
     };
     this._detachPull = attachPullToRefresh(this, {
@@ -978,6 +979,7 @@ class VolumioPanel extends LitElement {
 
   /** The cacheable page now on screen, { service, data }, or null (now playing, settings, …). */
   _shownPage() {
+    if (this._searchShown) return { service: "search", data: { query: this._searchQuery } };
     switch (this._activeView) {
       case "playlists":
         return { service: "browse", data: { uri: "playlists" } };
@@ -991,7 +993,6 @@ class VolumioPanel extends LitElement {
       case "artist-detail":
         return this._browseContext?.uri ? { service: "browse", data: { uri: this._browseContext.uri } } : null;
       case "browse": {
-        if (this._searchQuery) return { service: "search", data: { query: this._searchQuery } };
         const top = this._browseStack[this._browseStack.length - 1];
         return top ? { service: "browse", data: { uri: top.uri } } : { service: "get_browse_sources", data: {} };
       }
@@ -1005,7 +1006,7 @@ class VolumioPanel extends LitElement {
     if (!page) return;
     const { service, data } = page;
     const result = await (fresh ? this._adapter.refreshPage(service, data) : this._adapter.call(service, data));
-    this._applyPage({ service, data, response: result.response });
+    if (!result.missed) this._applyPage({ service, data, response: result.response });
   }
 
   /** Show a page that arrived outside its view's own loader, if that page is still on screen. */
@@ -1042,7 +1043,11 @@ class VolumioPanel extends LitElement {
    * false = nothing left to go back to in this panel.
    */
   handleBack() {
+    // Menus the components keep themselves: the player picker, the mini player's popovers, the
+    // full-size art.
+    const children = this.shadowRoot?.querySelectorAll("volumio-top-bar, volumio-player-bar, volumio-now-playing") || [];
     if (this._ctxOpen) this._ctxOpen = false;
+    else if ([...children].some((c) => c.closeOpen())) return true;
     else if (this._showNavFlyout) this._showNavFlyout = false;
     else if (this._isMobile && this._showQueue) this._showQueue = false;
     else if (this._canGoBack) this._onBack();
@@ -1652,9 +1657,14 @@ class VolumioPanel extends LitElement {
     `;
   }
 
+  /** Search results cover every view but the details opened from them. */
+  get _searchShown() {
+    return !!this._searchQuery && this._activeView !== "album-detail" && this._activeView !== "artist-detail";
+  }
+
   _renderCenterContent(s, qualityInfo, artUrl) {
     const volumioUrl = this._adapter.getVolumioUrl();
-    if (this._activeView !== "album-detail" && this._activeView !== "artist-detail" && this._searchQuery) {
+    if (this._searchShown) {
       return this._renderSearchView(s, volumioUrl);
     }
 
@@ -2698,7 +2708,7 @@ class VolumioPanel extends LitElement {
       this._loadPlaylists();
     } catch (err) {
       console.error("[volumio-panel] Create playlist failed:", err);
-      this._showToast("Failed to create playlist");
+      this._showFailure(err, "Failed to create playlist");
     }
   }
 
@@ -2735,7 +2745,7 @@ class VolumioPanel extends LitElement {
       this._loadPlaylists();
     } catch (err) {
       console.error("[volumio-panel] Delete playlist failed:", err);
-      this._showToast("Failed to delete playlist");
+      this._showFailure(err, "Failed to delete playlist");
     }
   }
 
@@ -2754,7 +2764,7 @@ class VolumioPanel extends LitElement {
       }
     } catch (err) {
       console.error("[volumio-panel] Remove track from playlist failed:", err);
-      this._showToast("Failed to remove track");
+      this._showFailure(err, "Failed to remove track");
     }
   }
 
@@ -2855,7 +2865,8 @@ class VolumioPanel extends LitElement {
    */
   async _onSetUi(e) {
     const { value, label } = e.detail || {};
-    if (!value) return;
+    // Not from the phone app: there is no such page to go to, and its own page must never be left.
+    if (!value || this._mode === "app") return;
     try {
       await this._adapter.callMethod(
         "controller",
@@ -3140,7 +3151,7 @@ class VolumioPanel extends LitElement {
         this._showToast("Added to queue");
       } catch (err) {
         console.error("[volumio-panel] Album queue add failed:", err);
-        this._showToast("Failed to add album");
+        this._showFailure(err, "Failed to add album");
       }
       return;
     }
@@ -3163,7 +3174,7 @@ class VolumioPanel extends LitElement {
       this._showToast(`Added ${tracks.length} track${tracks.length === 1 ? "" : "s"} to queue`);
     } catch (err) {
       console.error("[volumio-panel] Album queue add failed:", err);
-      this._showToast("Failed to add album");
+      this._showFailure(err, "Failed to add album");
     }
   }
 
@@ -3289,7 +3300,7 @@ class VolumioPanel extends LitElement {
       this._showToast(`Saved as playlist "${name}"`);
     } catch (err) {
       console.error("[volumio-panel] Save playlist failed:", err);
-      this._showToast("Failed to save playlist");
+      this._showFailure(err, "Failed to save playlist");
     }
   }
 
@@ -3683,11 +3694,16 @@ class VolumioPanel extends LitElement {
       }
     } catch (err) {
       console.error("[volumio-panel] Context action failed:", err);
-      this._showToast("Action failed");
+      this._showFailure(err, "Action failed");
     }
   }
 
   // ── Toast ───────────────────────────────────────────────────
+
+  /** A failed action's toast; "Player offline" (phone app) is on screen already and says why. */
+  _showFailure(err, message) {
+    if (err?.code !== "offline") this._showToast(message);
+  }
 
   _showToast(message, undoAction = null) {
     this._toastMessage = message;
