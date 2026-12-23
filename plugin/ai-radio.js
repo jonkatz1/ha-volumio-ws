@@ -1339,15 +1339,15 @@ function dedupe(cands, queuedKeys) {
 }
 
 /**
- * The queued songs' keys; versions = by recording, as the candidates of a request for versions, and
- * by service + URI: one track can carry two titles.
+ * What is queued, by service + URI (one track can carry two titles) and by song; versions = by
+ * recording instead of by song, as the candidates of a request for versions.
  */
 function queueKeys(s, versions) {
   var keyOf = versions ? recordingKey : songKey;
   var set = new Set();
   s.queue.forEach(function (q) {
     if (q && typeof q.title === 'string' && typeof q.artist === 'string') set.add(keyOf(keyText(q.artist), keyText(q.title)));
-    if (versions && q) set.add(itemKey(q));
+    if (q) set.add(itemKey(q));
   });
   return set;
 }
@@ -1413,16 +1413,14 @@ AiRadio.prototype._runJob = function (job) {
       self._gate(job);
       var s = self._readState();
       var queued = queueKeys(s, job.versions);
-      if (job.versions) {
-        var tracks = new Set();
-        all = all.filter(function (c) {
-          c.key = recordingKey(c.full.artist, c.full.title);
-          var k = itemKey(c);
-          if (tracks.has(k) || queued.has(k)) return false;
-          tracks.add(k);
-          return true;
-        });
-      }
+      var tracks = new Set();
+      all = all.filter(function (c) {
+        if (job.versions) c.key = recordingKey(c.full.artist, c.full.title);
+        var k = itemKey(c);
+        if (tracks.has(k) || queued.has(k)) return false;
+        tracks.add(k);
+        return true;
+      });
       var cands = dedupe(all, queued).slice(0, CANDIDATES_MAX);
       var rows = [];
       var map = new Map();

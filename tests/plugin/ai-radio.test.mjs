@@ -870,17 +870,29 @@ test("want.versions: one track (service + URI) under two titles is one candidate
   assert.deepEqual(queen(env.v.added.at(-1)), ["Radio Ga Ga"]);
 }));
 
-test("without want.versions one track under two different titles behaves as before", withEnv(async (env) => {
+test("without want.versions too, one track under two different titles is one candidate, and a queued track is skipped under any title, at all three checks", withEnv(async (env) => {
   env.start();
   await env.consent();
   const song = (n, title) => ({ type: "song", service: "tidal", title, artist: "Queen", album: "A", uri: `tidal://song/${n}` });
-  env.v.results["jazz one"] = { navigation: { lists: [{ items: [song(1, "Radio Ga Ga"), song(1, "Radio Ga Ga (Live)"), song(1, "Radio Goo Goo"), song(2, "Innuendo")] }] } };
-  env.v.queue.push(song(2, "Another Title"));
+  env.v.results["jazz one"] = { navigation: { lists: [{ items: [song(1, "Radio Ga Ga"), song(1, "Radio Goo Goo"), song(2, "Innuendo"), song(3, "Hammer To Fall"), song(4, "One Vision"), song(5, "One Vision (Live)")] }] } };
+  const queen = (rows) => rows.filter((c) => (c.a ?? c.artist) === "Queen").map((c) => c.t ?? c.title);
+  const playing = env.v.queue.slice();
   for (const want of [undefined, { artists: [], versions: false }]) {
     env.steps.length = 0;
+    env.v.queue = [...playing, song(2, "Other Title 2")];
     env.stepScript.plan = { status: 200, body: { ...PLAN, ...(want ? { want } : {}) } };
-    await env.ready();
-    assert.deepEqual(env.steps[1].body.candidates.filter((c) => c.a === "Queen").map((c) => c.t), ["Radio Ga Ga", "Radio Goo Goo", "Innuendo"]);
+    env.stepScript.pick = (body) => {
+      env.v.queue.push(song(3, "Other Title 3"));
+      return { status: 200, body: { picks: body.candidates.slice(0, body.count).map((c) => c.id) } };
+    };
+    const { job } = await env.ready();
+    assert.deepEqual(queen(env.steps[1].body.candidates), ["Radio Ga Ga", "Hammer To Fall", "One Vision"], "versions of a song are still one");
+    assert.deepEqual(queen(env.ai.job.items), ["Radio Ga Ga", "One Vision"]);
+    env.v.queue.push(song(4, "Other Title 4"));
+    const place = async () => env.send("place", { jobId: job.id, jobToken: job.token, choice: "append", stateToken: (await env.status()).job.ready.stateToken });
+    assert.equal((await place()).err, "state_changed");
+    assert.ok((await place()).ok);
+    assert.deepEqual(queen(env.v.added.at(-1)), ["Radio Ga Ga"]);
   }
 }));
 
@@ -1375,19 +1387,14 @@ for (const [name, drop] of [["first", 0], ["middle", 4]]) {
 test("R3-P11: an item already in the queue before the call (same service + URI) is not counted as this placement's addition", withEnv(async (env) => {
   env.start();
   await env.consent();
-  // the first pick's URI is already queued under other metadata (so the song key differs)
-  const first = songs("jazz one").navigation.lists[0].items[0];
+  // a Build never places a queued track (it is dropped by service + URI), so the count is asked directly
+  const [first, second] = songs("jazz one").navigation.lists[0].items;
   env.v.queue.push({ uri: first.uri, service: first.service, title: "Different Title", artist: "Other" });
-  const { job, ready } = await readyJob(env);
-  const picks = env.ai.job.items.map((c) => c.uri);
-  assert.ok(picks.includes(first.uri));
-  const called = barrier();
-  env.volumio.addQueueItems = (items) => { env.v.queue.push(...items.filter((it) => it.uri !== first.uri)); called.open(); return Promise.resolve(); };
-  const p = env.send("place", { jobId: job.id, jobToken: job.token, choice: "append", stateToken: ready.stateToken });
-  const done = p.then((r) => r);
-  await called.promise;
+  const before = env.v.queue.slice();
+  env.v.queue.push(second); // the call added only the second
+  const done = env.ai._confirmPlacement([first, second], before, Promise.resolve());
   await env.advance(5000);
-  assert.equal((await done).ok.job.added, picks.length - 1, "the pre-existing copy is not an addition");
+  assert.equal((await done).confirmed, 1, "the pre-existing copy is not an addition");
 }));
 
 test("R3-P12: the placement wait is bounded by monotonic time — a backward wall-clock step doesn't stretch it", withEnv(async (env) => {
