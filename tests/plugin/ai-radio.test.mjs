@@ -1837,7 +1837,21 @@ test("local URIs: two files with one title in different folders are counted apar
   assert.equal((await done).confirmed, 1, "B is not in the queue");
 }));
 
-// a pick is its artist's letter and its album's number (no number: no album tag)
+test("local URIs: with music-library/ or mnt/ again further down the path, the queue's mnt/ form is another file", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const nested = ["music-library/a.flac", "mnt/a.flac", "NAS/music-library/a.flac", "NAS/mnt/a.flac", "NAS/old-mnt/a.flac"];
+  const files = nested.map((rest, i) => korn(i + 1, { uri: `music-library/${rest}` }));
+  onlyFinds(env, [...files, ...range(5, stream)]);
+  // the same rest of the path under mnt/, and a file queued under exactly its own URI
+  env.v.queue.push(...files.map((f, i) => ({ ...queuedAs(f), title: `Queue Title ${i}` })), { ...files[4], title: "Queue Title" });
+  await env.ready();
+  assert.deepEqual(env.ai.job.items.filter((c) => c.service === "mpd").map((c) => c.uri), files.slice(0, 4).map((f) => f.uri));
+}));
+
+// a pick is its artist's letter and its album title's number (no number: no album tag)
+const lettered = (picks) => picks.split(" ").map((p, i) => stream(i + 1, { artist: `Artist ${p[0]}`, album: p[1] ? `Album ${p[1]}` : "" }));
+const label = (c) => c.artist.slice(-1) + c.album.slice(6);
 for (const [name, picks, placed] of [
   ["an even mix", "A1 A1 A1 B1 B1 B1 C1 C1 C1 D1", "A1 B1 A1 B1 A1 C1 B1 C1 D1 C1"],
   ["one dominant artist", "A1 A2 A3 A4 A5 A6 A7 B1 C1 D1", "A1 A2 B1 A3 A4 C1 A5 A6 D1 A7"],
@@ -1845,29 +1859,43 @@ for (const [name, picks, placed] of [
   ["one artist, one album", "A1 A1 A1 A1 A1 A1", "A1 A1 A1 A1 A1 A1"],
   ["one artist, no album tags", "A A A A A A", "A A A A A A"],
   ["already spread", "B1 A1 C1 A2 B2 D1", "B1 A1 C1 A2 B2 D1"],
+  ["already spread, starting with two artists' albums of one title", "A1 B1 C2 A3 D4 B5", "A1 B1 C2 A3 D4 B5"],
+  ["a compilation: one album title, different artists", "A1 B1 C1 D2 E3 F4", "A1 B1 C1 D2 E3 F4"],
+  ["album titles shared across artists", "A1 C3 B2 A2 B1", "A1 C3 B2 A2 B1"],
 ]) {
   test(`spread: ${name}: ${picks} -> ${placed}`, withEnv(async (env) => {
     env.start();
     await env.consent();
-    const items = picks.split(" ").map((p, i) => stream(i + 1, { artist: `Artist ${p[0]}`, album: p[1] ? `Album ${p}` : "" }));
+    const items = lettered(picks);
     onlyFinds(env, items);
     const { job, ready } = await env.ready();
-    const label = (c) => c.artist.slice(-1) + c.album.slice(7);
-    const order = env.ai.job.items.map((c) => c.uri);
-    assert.equal(env.ai.job.items.map(label).join(" "), placed);
-    assert.equal(order[0], items[0].uri, "the first pick stays first");
-    assert.deepEqual([...order].sort(), items.map((c) => c.uri).sort(), "every pick once");
-    for (const l of new Set(picks.split(" "))) {
-      const of = (list) => list.filter((c) => label(c) === l).map((c) => c.uri);
-      assert.deepEqual(of(env.ai.job.items), of(items), `${l} keeps its own order`);
-    }
     // a refused Add leaves the order alone
     env.v.queue.push({ uri: "tidal://song/1", service: "tidal", title: "Other", artist: "Else" });
     assert.equal((await append(env, job, ready)).err, "state_changed");
     assert.equal((await append(env, job, (await env.status()).job.ready)).ok?.job.added, items.length);
-    assert.deepEqual(env.v.added[0].map((c) => c.uri), order, "placed in the stored order");
+    const added = env.v.added[0];
+    const order = added.map((c) => c.uri);
+    assert.equal(added.map(label).join(" "), placed);
+    assert.equal(order[0], items[0].uri, "the first pick stays first");
+    assert.deepEqual([...order].sort(), items.map((c) => c.uri).sort(), "every pick once");
+    for (const l of new Set(picks.split(" "))) {
+      const of = (list) => list.filter((c) => label(c) === l).map((c) => c.uri);
+      assert.deepEqual(of(added), of(items), `${l} keeps its own order`);
+    }
   }));
 }
+
+test("spread: a pick queued by someone else after Ready -> the picks left are spread: A B A C A D without B -> A C A D A", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const items = lettered("A B A C A D");
+  onlyFinds(env, items);
+  const { job, ready } = await env.ready();
+  env.v.queue.push(items[1]);
+  assert.equal((await append(env, job, ready)).err, "state_changed");
+  assert.equal((await append(env, job, (await env.status()).job.ready)).ok?.job.added, 5);
+  assert.equal(env.v.added[0].map(label).join(" "), "A C A D A");
+}));
 
 test("X-15: a title that clips to \"\" (controls and spaces only) -> no seed in status", withEnv(async (env) => {
   env.start();

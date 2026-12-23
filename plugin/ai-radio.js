@@ -1381,13 +1381,16 @@ function spreadCost(counts, left, prev, run, key) {
 
 /**
  * The picks in the order they are placed: as few neighbours by one artist as the list allows, then as
- * few from one album, then the shortest runs. The first pick stays first and otherwise the earliest
- * pick that fits goes next, so a list that is already spread keeps its order.
+ * few from one album of that artist (two artists' "Greatest Hits" are two albums), then the shortest
+ * runs. The first pick stays first and otherwise the earliest pick that fits goes next, so a list that
+ * is already spread keeps its order.
  */
 function spread(items) {
   var rows = items.map(function (c) {
     // a name of symbols only ("!!!", "÷") has no normalised form; '' = no album tag, like no other
-    return { c: c, keys: [normArtist(c.full.artist) || fold(c.full.artist), normTitle(c.full.album) || fold(c.full.album)] };
+    var artist = normArtist(c.full.artist) || fold(c.full.artist);
+    var album = normTitle(c.full.album) || fold(c.full.album);
+    return { c: c, keys: [artist, album && artist + '\u0000' + album] };
   });
   var counts = [0, 1].map(function (i) {
     var m = new Map();
@@ -1517,7 +1520,7 @@ AiRadio.prototype._runJob = function (job) {
       var qk = queueKeys(s, job.versions);
       items = items.filter(function (c) { return !isQueued(c, qk); });
       if (items.length < MIN_PICKS) throw new JobStop('not_enough_matches');
-      job.items = spread(items); // the order they are placed in, whenever that happens
+      job.items = items; // in the model's order; _place spreads what is left of them
       // P1: the Ready's stateToken is a fresh random confirmation id; the state it was issued for
       // is kept beside it (readyHash) and compared at placement.
       job.ready = { count: items.length, stateToken: hex(8), rev: self.rev };
@@ -1611,7 +1614,7 @@ AiRadio.prototype._place = function (op) {
     }
     // D4 (queue part): drop picks whose key is queued now
     var qk = queueKeys(s, job.versions);
-    var items = job.items.filter(function (c) { return !isQueued(c, qk); });
+    var items = spread(job.items.filter(function (c) { return !isQueued(c, qk); }));
     // P13: the queue gets the bounded full metadata (only the model saw clipped text), so later
     // queue comparisons key the same way the candidates did
     var list = items.map(function (c) {
@@ -1655,11 +1658,12 @@ AiRadio.prototype._place = function (op) {
  * One track, by service + URI. Volumio's search and browse name a local file
  * music-library/<path in MPD's /mnt>, and its queue mostly names the same file mnt/<path> (mpd plugin:
  * explodeUri -> scanFolder -> fromPathToUri); NAS, USB and INTERNAL are folders of that path. Only that
- * one leading prefix is equated: the rest of the path is the file's identity.
+ * one leading prefix is equated, and only when neither text occurs again in the path: Volumio's
+ * sanitizeUri removes the first of each wherever it is, so those can name different files.
  */
 function itemKey(q) {
   var uri = String(q && q.uri);
-  if (q && q.service === 'mpd') uri = uri.replace(/^music-library\//, 'mnt/');
+  if (q && q.service === 'mpd') uri = uri.replace(/^music-library\/(?![^]*(?:music-library|mnt)\/)/, 'mnt/');
   return String(q && q.service) + '\u0000' + uri;
 }
 
