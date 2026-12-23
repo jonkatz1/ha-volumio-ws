@@ -69,7 +69,7 @@ var CONFIRM_POLL_MS = 250;
 var SALT_TTL_MS = READY_TTL_MS;
 var SALT_MAX = 32;
 var MIN_PICKS = 5;
-var WANT_MAX = 5; // artists a plan can name
+var WANT_MAX = 5; // artists a plan can name, to hear and to compare to
 var PER_QUERY_MAX = 25;
 var CANDIDATES_MAX = 200;
 var ALBUM_SONGS_MAX = 15;
@@ -1434,15 +1434,21 @@ function validPlan(b) {
 }
 
 /**
- * Who and what the request asks for, as the plan answered it (want {artists, versions}); goes back
- * with the pick step, which refuses any other shape. null = the server doesn't return it.
+ * Who and what the request asks for, as the plan answered it (want {artists, versions, like}; like =
+ * the artists it only compares to); goes back with the pick step, which refuses any other shape.
+ * null = the server doesn't return it. A server that returns no like refuses one.
  */
 function validWant(b) {
   if (!plainObject(b) || !plainObject(b.want)) return null;
-  var names = (Array.isArray(b.want.artists) ? b.want.artists : [])
-    .map(function (a) { return clip(a, 60); })
-    .filter(function (a) { return a && !/\p{Cs}/u.test(a); }); // no half characters: the server refuses them
-  return { artists: names.slice(0, WANT_MAX), versions: b.want.versions === true };
+  var names = function (list) {
+    return (Array.isArray(list) ? list : [])
+      .map(function (a) { return clip(a, 60); })
+      .filter(function (a) { return a && !/\p{Cs}/u.test(a); }) // no half characters: the server refuses them
+      .slice(0, WANT_MAX);
+  };
+  var want = { artists: names(b.want.artists), versions: b.want.versions === true };
+  if (Array.isArray(b.want.like)) want.like = names(b.want.like);
+  return want;
 }
 
 AiRadio.prototype._runJob = function (job) {

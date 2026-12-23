@@ -818,6 +818,11 @@ test("want: the plan's want goes back with the pick step, checked and clipped; a
     [{ artists: "Queen", versions: true }, { artists: [], versions: true }],
     [{ artists: ["1", "2", "3", "4", "5", "6"], versions: true, extra: 1 }, { artists: ["1", "2", "3", "4", "5"], versions: true }],
     [{}, { artists: [], versions: false }],
+    // like only when the server returned it: one from before it refuses it
+    [{ artists: [], versions: false, like: [] }, { artists: [], versions: false, like: [] }],
+    [{ artists: [], versions: false, like: ["Queen"] }, { artists: [], versions: false, like: ["Queen"] }],
+    [{ artists: ["ABBA"], versions: false, like: [" Björk ", "", 7, null, long, "\ud800", "1", "2", "3", "4"] }, { artists: ["ABBA"], versions: false, like: ["Björk", "x".repeat(60), "1", "2", "3"] }],
+    [{ artists: [], versions: false, like: "Queen" }, { artists: [], versions: false }],
   ];
   for (const [want, sent] of cases) {
     env.steps.length = 0;
@@ -828,6 +833,20 @@ test("want: the plan's want goes back with the pick step, checked and clipped; a
     assert.deepEqual(pick.body.want, sent, JSON.stringify(want));
     assert.equal("want" in pick.body, sent !== undefined);
     assert.deepEqual(Object.keys(pick.body).filter((k) => k !== "want"), ["stage", "prompt", "count", "candidates"]);
+  }
+}));
+
+test("compatibility: a server from before want.like gets the two keys it accepts, a newer one gets like back", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  for (const [want, keys] of [
+    [{ artists: ["Queen"], versions: false }, ["artists", "versions"]], // litgui-site e4dd9de: any other key is a 400
+    [{ artists: [], versions: false, like: ["Queen"] }, ["artists", "like", "versions"]],
+  ]) {
+    env.stepScript.plan = { status: 200, body: { ...PLAN, want } };
+    env.stepScript.pick = (body) => (JSON.stringify(Object.keys(body.want).sort()) === JSON.stringify(keys)
+      ? { status: 200, body: { picks: body.candidates.slice(0, body.count).map((c) => c.id) } } : { status: 400, body: { error: "bad_request" } });
+    await env.ready();
   }
 }));
 
