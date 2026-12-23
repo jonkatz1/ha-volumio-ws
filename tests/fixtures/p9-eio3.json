@@ -1,0 +1,120 @@
+{
+  "about": "socket.io (EIO3) conversations with a player, frame by frame: \"player\" frames arrive, \"app\" frames must be sent, in this order. `shows` is the panel's state (and queue length) at the end. The adapter runs them as the protocol; litgui-app's SocketPipesTest.kt passes them through the native pipe unchanged.",
+  "transcripts": [
+    {
+      "name": "connect and first state",
+      "frames": [
+        [
+          "player",
+          "0{\"sid\":\"s1\",\"upgrades\":[],\"pingInterval\":25000,\"pingTimeout\":5000}"
+        ],
+        [
+          "player",
+          "40"
+        ],
+        [
+          "app",
+          "42[\"getState\"]"
+        ],
+        [
+          "app",
+          "42[\"getBrowseSources\"]"
+        ],
+        [
+          "player",
+          "42[\"pushState\",{\"status\":\"play\",\"title\":\"Blues Deluxe\",\"artist\":\"Joe Bonamassa\",\"album\":\"Blues Deluxe\",\"albumart\":\"/albumart?cacheid=12&web=Joe%20Bonamassa/Blues%20Deluxe/extralarge\",\"uri\":\"qobuz://song/1\",\"position\":3,\"seek\":12000,\"duration\":300,\"volume\":40,\"mute\":false,\"random\":false,\"repeat\":false,\"service\":\"qobuz\"}]"
+        ]
+      ],
+      "shows": {
+        "state": "playing",
+        "title": "Blues Deluxe",
+        "artist": "Joe Bonamassa",
+        "position": 12,
+        "duration": 300,
+        "volume": 40,
+        "queuePosition": 3
+      }
+    },
+    {
+      "name": "unsolicited events and a server ping",
+      "frames": [
+        [
+          "player",
+          "0{\"sid\":\"s1\",\"upgrades\":[],\"pingInterval\":25000,\"pingTimeout\":5000}"
+        ],
+        [
+          "player",
+          "40"
+        ],
+        [
+          "app",
+          "42[\"getState\"]"
+        ],
+        [
+          "app",
+          "42[\"getBrowseSources\"]"
+        ],
+        [
+          "player",
+          "42[\"closeAllModals\",\"\"]"
+        ],
+        [
+          "player",
+          "42[\"pushMultiRoomDevices\",{\"misc\":{\"debug\":true},\"list\":[]}]"
+        ],
+        [
+          "player",
+          "2"
+        ],
+        [
+          "app",
+          "3"
+        ],
+        [
+          "player",
+          "42[\"pushState\",{\"status\":\"pause\",\"title\":\"Zwölf Töne 🎵 \\\"quoted\\\" \\\\ back\",\"artist\":\"Joe Bonamassa\",\"album\":\"Blues Deluxe\",\"albumart\":\"/albumart?cacheid=12&web=Joe%20Bonamassa/Blues%20Deluxe/extralarge\",\"uri\":\"qobuz://song/1\",\"position\":3,\"seek\":0,\"duration\":300,\"volume\":40,\"mute\":false,\"random\":false,\"repeat\":false,\"service\":\"qobuz\"}]"
+        ]
+      ],
+      "shows": {
+        "state": "paused",
+        "title": "Zwölf Töne 🎵 \"quoted\" \\ back",
+        "position": 0
+      }
+    },
+    {
+      "name": "queue push",
+      "frames": [
+        [
+          "player",
+          "0{\"sid\":\"s1\",\"upgrades\":[],\"pingInterval\":25000,\"pingTimeout\":5000}"
+        ],
+        [
+          "player",
+          "40"
+        ],
+        [
+          "app",
+          "42[\"getState\"]"
+        ],
+        [
+          "app",
+          "42[\"getBrowseSources\"]"
+        ],
+        [
+          "player",
+          "42[\"pushQueue\",[{\"uri\":\"qobuz://song/0\",\"title\":\"Track 0 – “été” 日本\",\"artist\":\"Artist\",\"album\":\"Album\",\"service\":\"qobuz\",\"albumart\":\"/albumart?web=Artist/Album%200/large\"},{\"uri\":\"qobuz://song/1\",\"title\":\"Track 1 – “été” 日本\",\"artist\":\"Artist\",\"album\":\"Album\",\"service\":\"qobuz\",\"albumart\":\"/albumart?web=Artist/Album%201/large\"},{\"uri\":\"qobuz://song/2\",\"title\":\"Track 2 – “été” 日本\",\"artist\":\"Artist\",\"album\":\"Album\",\"service\":\"qobuz\",\"albumart\":\"/albumart?web=Artist/Album%202/large\"},{\"uri\":\"qobuz://song/3\",\"title\":\"Track 3 – “été” 日本\",\"artist\":\"Artist\",\"album\":\"Album\",\"service\":\"qobuz\",\"albumart\":\"/albumart?web=Artist/Album%203/large\"},{\"uri\":\"qobuz://song/4\",\"title\":\"Track 4 – “été” 日本\",\"artist\":\"Artist\",\"album\":\"Album\",\"service\":\"qobuz\",\"albumart\":\"/albumart?web=Artist/Album%204/large\"},{\"uri\":\"qobuz://song/5\",\"title\":\"Track 5 – “été” 日本\",\"artist\":\"Artist\",\"album\":\"Album\",\"service\":\"qobuz\",\"albumart\":\"/albumart?web=Artist/Album%205/large\"},{\"uri\":\"qobuz://song/6\",\"title\":\"Track 6 – “été” 日本\",\"artist\":\"Artist\",\"album\":\"Album\",\"service\":\"qobuz\",\"albumart\":\"/albumart?web=Artist/Album%206/large\"},{\"uri\":\"qobuz://song/7\",\"title\":\"Track 7 – “été” 日本\",\"artist\":\"Artist\",\"album\":\"Album\",\"service\":\"qobuz\",\"albumart\":\"/albumart?web=Artist/Album%207/large\"},{\"uri\":\"qobuz://song/8\",\"title\":\"Track 8 – “été” 日本\",\"artist\":\"Artist\",\"album\":\"Album\",\"service\":\"qobuz\",\"albumart\":\"/albumart?web=Artist/Album%208/large\"},{\"uri\":\"qobuz://song/9\",\"title\":\"Track 9 – “été” 日本\",\"artist\":\"Artist\",\"album\":\"Album\",\"service\":\"qobuz\",\"albumart\":\"/albumart?web=Artist/Album%209/large\"},{\"uri\":\"qobuz://song/10\",\"title\":\"Track 10 – “été” 日本\",\"artist\":\"Artist\",\"album\":\"Album\",\"service\":\"qobuz\",\"albumart\":\"/albumart?web=Artist/Album%2010/large\"},{\"uri\":\"qobuz://song/11\",\"title\":\"Track 11 – “été” 日本\",\"artist\":\"Artist\",\"album\":\"Album\",\"service\":\"qobuz\",\"albumart\":\"/albumart?web=Artist/Album%2011/large\"},{\"uri\":\"qobuz://song/12\",\"title\":\"Track 12 – “été” 日本\",\"artist\":\"Artist\",\"album\":\"Album\",\"service\":\"qobuz\",\"albumart\":\"/albumart?web=Artist/Album%2012/large\"},{\"uri\":\"qobuz://song/13\",\"title\":\"Track 13 – “été” 日本\",\"artist\":\"Artist\",\"album\":\"Album\",\"service\":\"qobuz\",\"albumart\":\"/albumart?web=Artist/Album%2013/large\"},{\"uri\":\"qobuz://song/14\",\"title\":\"Track 14 – “été” 日本\",\"artist\":\"Artist\",\"album\":\"Album\",\"service\":\"qobuz\",\"albumart\":\"/albumart?web=Artist/Album%2014/large\"},{\"uri\":\"qobuz://song/15\",\"title\":\"Track 15 – “été” 日本\",\"artist\":\"Artist\",\"album\":\"Album\",\"service\":\"qobuz\",\"albumart\":\"/albumart?web=Artist/Album%2015/large\"},{\"uri\":\"qobuz://song/16\",\"title\":\"Track 16 – “été” 日本\",\"artist\":\"Artist\",\"album\":\"Album\",\"service\":\"qobuz\",\"albumart\":\"/albumart?web=Artist/Album%2016/large\"},{\"uri\":\"qobuz://song/17\",\"title\":\"Track 17 – “été” 日本\",\"artist\":\"Artist\",\"album\":\"Album\",\"service\":\"qobuz\",\"albumart\":\"/albumart?web=Artist/Album%2017/large\"},{\"uri\":\"qobuz://song/18\",\"title\":\"Track 18 – “été” 日本\",\"artist\":\"Artist\",\"album\":\"Album\",\"service\":\"qobuz\",\"albumart\":\"/albumart?web=Artist/Album%2018/large\"},{\"uri\":\"qobuz://song/19\",\"title\":\"Track 19 – “été” 日本\",\"artist\":\"Artist\",\"album\":\"Album\",\"service\":\"qobuz\",\"albumart\":\"/albumart?web=Artist/Album%2019/large\"},{\"uri\":\"qobuz://song/20\",\"title\":\"Track 20 – “été” 日本\",\"artist\":\"Artist\",\"album\":\"Album\",\"service\":\"qobuz\",\"albumart\":\"/albumart?web=Artist/Album%2020/large\"},{\"uri\":\"qobuz://song/21\",\"title\":\"Track 21 – “été” 日本\",\"artist\":\"Artist\",\"album\":\"Album\",\"service\":\"qobuz\",\"albumart\":\"/albumart?web=Artist/Album%2021/large\"},{\"uri\":\"qobuz://song/22\",\"title\":\"Track 22 – “été” 日本\",\"artist\":\"Artist\",\"album\":\"Album\",\"service\":\"qobuz\",\"albumart\":\"/albumart?web=Artist/Album%2022/large\"},{\"uri\":\"qobuz://song/23\",\"title\":\"Track 23 – “été” 日本\",\"artist\":\"Artist\",\"album\":\"Album\",\"service\":\"qobuz\",\"albumart\":\"/albumart?web=Artist/Album%2023/large\"},{\"uri\":\"qobuz://song/24\",\"title\":\"Track 24 – “été” 日本\",\"artist\":\"Artist\",\"album\":\"Album\",\"service\":\"qobuz\",\"albumart\":\"/albumart?web=Artist/Album%2024/large\"},{\"uri\":\"qobuz://song/25\",\"title\":\"Track 25 – “été” 日本\",\"artist\":\"Artist\",\"album\":\"Album\",\"service\":\"qobuz\",\"albumart\":\"/albumart?web=Artist/Album%2025/large\"},{\"uri\":\"qobuz://song/26\",\"title\":\"Track 26 – “été” 日本\",\"artist\":\"Artist\",\"album\":\"Album\",\"service\":\"qobuz\",\"albumart\":\"/albumart?web=Artist/Album%2026/large\"},{\"uri\":\"qobuz://song/27\",\"title\":\"Track 27 – “été” 日本\",\"artist\":\"Artist\",\"album\":\"Album\",\"service\":\"qobuz\",\"albumart\":\"/albumart?web=Artist/Album%2027/large\"},{\"uri\":\"qobuz://song/28\",\"title\":\"Track 28 – “été” 日本\",\"artist\":\"Artist\",\"album\":\"Album\",\"service\":\"qobuz\",\"albumart\":\"/albumart?web=Artist/Album%2028/large\"},{\"uri\":\"qobuz://song/29\",\"title\":\"Track 29 – “été” 日本\",\"artist\":\"Artist\",\"album\":\"Album\",\"service\":\"qobuz\",\"albumart\":\"/albumart?web=Artist/Album%2029/large\"},{\"uri\":\"qobuz://song/30\",\"title\":\"Track 30 – “été” 日本\",\"artist\":\"Artist\",\"album\":\"Album\",\"service\":\"qobuz\",\"albumart\":\"/albumart?web=Artist/Album%2030/large\"},{\"uri\":\"qobuz://song/31\",\"title\":\"Track 31 – “été” 日本\",\"artist\":\"Artist\",\"album\":\"Album\",\"service\":\"qobuz\",\"albumart\":\"/albumart?web=Artist/Album%2031/large\"},{\"uri\":\"qobuz://song/32\",\"title\":\"Track 32 – “été” 日本\",\"artist\":\"Artist\",\"album\":\"Album\",\"service\":\"qobuz\",\"albumart\":\"/albumart?web=Artist/Album%2032/large\"},{\"uri\":\"qobuz://song/33\",\"title\":\"Track 33 – “été” 日本\",\"artist\":\"Artist\",\"album\":\"Album\",\"service\":\"qobuz\",\"albumart\":\"/albumart?web=Artist/Album%2033/large\"},{\"uri\":\"qobuz://song/34\",\"title\":\"Track 34 – “été” 日本\",\"artist\":\"Artist\",\"album\":\"Album\",\"service\":\"qobuz\",\"albumart\":\"/albumart?web=Artist/Album%2034/large\"},{\"uri\":\"qobuz://song/35\",\"title\":\"Track 35 – “été” 日本\",\"artist\":\"Artist\",\"album\":\"Album\",\"service\":\"qobuz\",\"albumart\":\"/albumart?web=Artist/Album%2035/large\"},{\"uri\":\"qobuz://song/36\",\"title\":\"Track 36 – “été” 日本\",\"artist\":\"Artist\",\"album\":\"Album\",\"service\":\"qobuz\",\"albumart\":\"/albumart?web=Artist/Album%2036/large\"},{\"uri\":\"qobuz://song/37\",\"title\":\"Track 37 – “été” 日本\",\"artist\":\"Artist\",\"album\":\"Album\",\"service\":\"qobuz\",\"albumart\":\"/albumart?web=Artist/Album%2037/large\"},{\"uri\":\"qobuz://song/38\",\"title\":\"Track 38 – “été” 日本\",\"artist\":\"Artist\",\"album\":\"Album\",\"service\":\"qobuz\",\"albumart\":\"/albumart?web=Artist/Album%2038/large\"},{\"uri\":\"qobuz://song/39\",\"title\":\"Track 39 – “été” 日本\",\"artist\":\"Artist\",\"album\":\"Album\",\"service\":\"qobuz\",\"albumart\":\"/albumart?web=Artist/Album%2039/large\"}]]"
+        ],
+        [
+          "player",
+          "42[\"pushState\",{\"status\":\"stop\",\"title\":\"Blues Deluxe\",\"artist\":\"Joe Bonamassa\",\"album\":\"Blues Deluxe\",\"albumart\":\"/albumart?cacheid=12&web=Joe%20Bonamassa/Blues%20Deluxe/extralarge\",\"uri\":\"qobuz://song/1\",\"position\":3,\"seek\":12000,\"duration\":300,\"volume\":0,\"mute\":true,\"random\":false,\"repeat\":false,\"service\":\"qobuz\",\"disableVolumeControl\":true}]"
+        ]
+      ],
+      "shows": {
+        "state": "idle",
+        "muted": true,
+        "volumeEnabled": false,
+        "queue": 40
+      }
+    }
+  ]
+}

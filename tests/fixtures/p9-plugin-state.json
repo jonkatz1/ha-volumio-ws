@@ -1,0 +1,146 @@
+{
+  "about": "What a player's plugin port answers (null: no answer) to GET /cloud-config.json, GET /api/cloud and POST /api/tap {}, the plugin state that means, and what the player list says for an online player in that state.",
+  "cases": [
+    {
+      "name": "port closed",
+      "config": null,
+      "cloud": null,
+      "tap": null,
+      "state": "none"
+    },
+    {
+      "name": "something else on the port",
+      "config": {
+        "status": 200,
+        "type": "text/html",
+        "body": "<html>router</html>"
+      },
+      "cloud": null,
+      "tap": null,
+      "state": "none"
+    },
+    {
+      "name": "nothing at that path",
+      "config": {
+        "status": 404,
+        "type": "text/html",
+        "body": ""
+      },
+      "cloud": null,
+      "tap": null,
+      "state": "none"
+    },
+    {
+      "name": "0.1.1: every GET is its own page",
+      "config": {
+        "status": 200,
+        "type": "text/html",
+        "body": "<!doctype html><html><body><volumio-panel standalone></volumio-panel></body></html>"
+      },
+      "cloud": null,
+      "tap": null,
+      "state": "outdated"
+    },
+    {
+      "name": "a plugin without /api/tap",
+      "config": {
+        "status": 200,
+        "type": "application/json",
+        "body": "{\"port\":7777}"
+      },
+      "cloud": {
+        "status": 200,
+        "type": "application/json",
+        "body": "{\"state\":\"unavailable\",\"detail\":\"cloud service not running\",\"deviceId\":\"\"}"
+      },
+      "tap": {
+        "status": 404,
+        "type": "text/html",
+        "body": "Cannot POST /api/tap"
+      },
+      "state": "outdated"
+    },
+    {
+      "name": "a plugin without /api/cloud",
+      "config": {
+        "status": 200,
+        "type": "application/json",
+        "body": "{\"port\":7777}"
+      },
+      "cloud": {
+        "status": 200,
+        "type": "text/html",
+        "body": "<!doctype html><html><body><volumio-panel standalone></volumio-panel></body></html>"
+      },
+      "tap": {
+        "status": 400,
+        "type": "application/json",
+        "body": "{\"error\":\"bad_command\"}"
+      },
+      "state": "outdated"
+    },
+    {
+      "name": "both answer",
+      "config": {
+        "status": 200,
+        "type": "application/json",
+        "body": "{\"port\":7777}"
+      },
+      "cloud": {
+        "status": 200,
+        "type": "application/json",
+        "body": "{\"state\":\"unavailable\",\"detail\":\"cloud service not running\",\"deviceId\":\"\"}"
+      },
+      "tap": {
+        "status": 400,
+        "type": "application/json",
+        "body": "{\"error\":\"bad_command\"}"
+      },
+      "state": "current"
+    },
+    {
+      "name": "a port that isn't one",
+      "config": {
+        "status": 200,
+        "type": "application/json",
+        "body": "{\"port\":70000}"
+      },
+      "cloud": null,
+      "tap": null,
+      "state": "none"
+    },
+    {
+      "name": "stopped answering half way",
+      "config": {
+        "status": 200,
+        "type": "application/json",
+        "body": "{\"port\":7777}"
+      },
+      "cloud": {
+        "status": 200,
+        "type": "application/json",
+        "body": "{\"state\":\"unavailable\",\"detail\":\"cloud service not running\",\"deviceId\":\"\"}"
+      },
+      "tap": null,
+      "state": "unknown"
+    }
+  ],
+  "labels": {
+    "none": {
+      "text": "LitGUI plugin not found on this player",
+      "opens": false
+    },
+    "outdated": {
+      "text": "The LitGUI plugin on this player is too old for this app",
+      "opens": false
+    },
+    "unknown": {
+      "text": "Checking…",
+      "opens": false
+    },
+    "current": {
+      "text": "Ready",
+      "opens": true
+    }
+  }
+}

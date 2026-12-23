@@ -1,0 +1,366 @@
+/**
+ * App Adapter — VolumioAdapter for the LitGUI phone app (P9-DESIGN.md §1.3, §6).
+ *
+ * Same EIO3 protocol and public contract as volumio-adapter.js; only the transport differs: the
+ * page is https://localhost inside the app, so nothing goes over fetch / WebSocket to the player.
+ * Every call is an operation on a player id, done by the app's native layer ("LitNet"), which alone
+ * knows the player's address and enforces what may be reached. One adapter serves ONE player for
+ * its whole life: switching players mounts a new panel, so a multi-step command can't cross over.
+ *
+ * LitNet (built by the app from its native plugin; a fake in the tests):
+ *   openSocket(id)            -> { readyState, send(text), close(), addEventListener(type, fn) }:
+ *                                the player's socket.io WebSocket, frames as they are
+ *   tap(id, body)             -> { status, body }; rejects with code "not_sent" when nothing left
+ *                                the phone, with anything else when no answer came
+ *   rest(id, endpoint, data)  -> { status, body } of Volumio's pluginEndpoint
+ *   artBase(id)               -> URL prefix the native layer serves this player's /albumart under
+ *   art(id, ref, { signal })  -> Response for a player-relative art ref ("/albumart?…")
+ *   clearArt()                -> forget every cached picture
+ *   onPlayers(cb)             -> unsubscribe; cb([{ id, name, address, online, plugin, … }]) now and
+ *                                on every change
+ *
+ * Offline (§6): the last state, queue and every page seen are cached per player. A cached page is
+ * returned at once and refreshed from the player behind it (onPageRefreshed); while the player can't
+ * be reached the last state stays on screen (stale) and changes are refused (onOfflineAction).
+ *
+ * Usage:
+ *   const adapter = new AppAdapter();
+ *   await adapter.connect({ litnet, playerId, cache });
+ */
+
+import { VolumioAdapter } from "./volumio-adapter.js";
+import { setArtFetch } from "../utils/art-loader.js";
+
+// Read services whose answers are cached, and their cache key.
+const PAGES = {
+  get_browse_sources: () => "sources",
+  browse: (d) => `browse:${d.uri || ""}`,
+  search: (d) => `search:${d.query}`,
+  playlist_list: () => "playlists",
+  favorites_list: () => "favorites",
+};
+
+// Volumio's answers carry no request id, so a page may only be stored when its request was the only
+// one out for that answer: one request at a time per lane.
+const LANES = {
+  get_browse_sources: "getBrowseSources",
+  browse: "browseLibrary:browse",
+  favorites_list: "browseLibrary:browse",
+  search: "browseLibrary:search",
+  playlist_list: "listPlaylist",
+};
+
+// Changes made here that outdate cached pages (key prefixes).
+const FAVORITE_PAGES = ["favorites", "browse:favourites"];
+const PLAYLIST_PAGES = ["playlists", "browse:playlists"];
+const OUTDATES = {
+  favorites_add: FAVORITE_PAGES,
+  favorites_remove: FAVORITE_PAGES,
+  playlist_create: PLAYLIST_PAGES,
+  playlist_delete: PLAYLIST_PAGES,
+  playlist_add_track: PLAYLIST_PAGES,
+  playlist_remove_track: PLAYLIST_PAGES,
+  save_queue_to_playlist: PLAYLIST_PAGES,
+};
+
+// LAN and cloud panels put items in the queue with this player's art under their own address
+// ("http://192.168.1.20:3000/albumart?…"): here it is the player-relative "/albumart?…" again.
+const HOSTED_ART = /"https?:\/\/[^"/]+(\/albumart["?])/g;
+
+export class AppAdapter extends VolumioAdapter {
+  constructor() {
+    super();
+    this._litnet = null;
+    this._playerId = "";
+    this._cache = null;
+    this._players = [];
+    this._offPlayers = null;
+    this._offline = false;
+    this._lastSeen = 0;             // Date.now() of the player's last frame in this session
+    this._shownLast = false;        // a cached state is available (ready before the first push)
+    this._lanes = new Map();        // lane -> promise of its last request
+    this._asked = new Map();        // page request not answered yet -> its promise
+    this._connection = 0;           // handshakes so far
+    this._unmatched = new Map();    // lane -> connection on which an answer went missing
+    this._changes = 0;              // OUTDATES commands so far
+    // Hooks set by the panel (null: nothing is reported).
+    this.onPageRefreshed = null;    // ({ service, data, response }): a page returned from the cache changed
+    this.onOfflineAction = null;    // (): a change was refused, the player isn't connected
+    this.onPlayerSelect = null;     // (id): another player was picked
+  }
+
+  async connect({ litnet, playerId, cache }) {
+    this._litnet = litnet;
+    this._playerId = playerId;
+    this._cache = cache;
+    const base = litnet.artBase(playerId);
+    setArtFetch((url, init) =>
+      url.startsWith(`${base}/`) ? litnet.art(playerId, url.slice(base.length), init) : fetch(url, init)
+    );
+    this._offPlayers = litnet.onPlayers((players) => {
+      this._players = players;
+      this._fireDevices();
+      // The native side just reached the player again: don't wait for the reconnect backoff.
+      if (this._offline && players.some((p) => p.id === playerId && p.online)) this.reconnectNow();
+    });
+    this._showLast();
+    return super.connect({ host: playerId });
+  }
+
+  async disconnect() {
+    this._offPlayers?.();
+    this._offPlayers = null;
+    return super.disconnect();
+  }
+
+  // ── Transport ─────────────────────────────────────────────
+
+  /** Prefix of this player's art: the only player URLs the page itself ever loads. */
+  _httpBase() {
+    return this._litnet.artBase(this._playerId);
+  }
+
+  _newSocket() {
+    return this._litnet.openSocket(this._playerId);
+  }
+
+  async _tapSend(body, signal) {
+    try {
+      const { status, body: answer } = await abortable(this._litnet.tap(this._playerId, body), signal);
+      return { status, answer };
+    } catch (err) {
+      if (err?.code === "not_sent") return null;
+      throw err;
+    }
+  }
+
+  async _rest(endpoint, data) {
+    const { status, body } = await this._litnet.rest(this._playerId, endpoint, data);
+    return { ok: status >= 200 && status < 300, status, json: async () => body };
+  }
+
+  /** Pairing the player with the cloud is done on the player's own page. */
+  async fetchCloudStatus() {
+    return null;
+  }
+
+  async submitPairCode() {
+    return null;
+  }
+
+  // ── Players (the panel's picker) ──────────────────────────
+
+  /** This player, plus the others the app can control. */
+  getDevices() {
+    return this._players
+      .filter((p) => p.id === this._playerId || p.plugin === "current")
+      .map((p) => ({
+        config_entry_id: p.id,
+        name: p.name,
+        host: p.address,
+        available: p.id === this._playerId ? !this._offline : p.online,
+        last_seen: p.lastSeen,
+      }));
+  }
+
+  getActiveDeviceId() {
+    return this._playerId;
+  }
+
+  getActiveDevice() {
+    return this.getDevices().find((d) => d.config_entry_id === this._playerId) || null;
+  }
+
+  async setDevice(id) {
+    if (id !== this._playerId) this.onPlayerSelect?.(id);
+  }
+
+  _fireDevices() {
+    const devices = this.getDevices();
+    for (const cb of this._devicesListeners) cb({ devices, activeId: this._playerId });
+  }
+
+  // ── Offline ───────────────────────────────────────────────
+
+  /** True while the player can't be reached (the base adapter's connection trouble). */
+  get offline() {
+    return this._offline;
+  }
+
+  /** When the player was last heard from (ms), or 0. */
+  get lastSeen() {
+    return Math.max(this._lastSeen, this.getActiveDevice()?.last_seen || 0);
+  }
+
+  /** Pages can be read from the cache as soon as there is a last state to show. */
+  get ready() {
+    return super.ready || this._shownLast;
+  }
+
+  /** Cached last state and queue, until the player answers. */
+  async _showLast() {
+    const [state, queue] = await Promise.all([
+      this._cache.last(this._playerId, "state"),
+      this._cache.last(this._playerId, "queue"),
+    ]);
+    if (this._shuttingDown || this._firstPushStateReceived) return;
+    if (queue && this._queue.length === 0) {
+      this._queue = queue.value;
+      this._notifyQueue(this._queue);
+    }
+    if (!state) return;
+    this._state = state.value;
+    this._unavailable = false;
+    this._shownLast = true;
+    this._setStale(true);
+    this._lastState = this.getState();
+    this._fireState(this._lastState);
+  }
+
+  /** Connection trouble: with a state to show, it stays (stale) instead of "unavailable". */
+  _setUnavailable(on) {
+    this._setOffline(on);
+    if (!on || !this._state) super._setUnavailable(on);
+  }
+
+  _setOffline(on) {
+    if (this._offline === on) return;
+    this._offline = on;
+    this._fireDevices();
+    this._fireState(this.getState());
+  }
+
+  _onMessage(raw) {
+    this._lastSeen = Date.now();
+    super._onMessage(raw);
+  }
+
+  _dispatchEvent(raw) {
+    super._dispatchEvent(raw.replace(HOSTED_ART, '"$1'));
+  }
+
+  _onHandshakeAck() {
+    // Requests out on the previous socket will never be answered.
+    for (const entries of this._pendingResponses.values()) {
+      for (const entry of entries) {
+        clearTimeout(entry.timer);
+        entry.resolve(null);
+      }
+    }
+    this._pendingResponses.clear();
+    this._connection += 1;
+    this._setOffline(false);
+    super._onHandshakeAck();
+  }
+
+  _onPushState(data) {
+    super._onPushState(data);
+    this._keepState(data);
+  }
+
+  _onDeviceState(data) {
+    const state = JSON.parse(JSON.stringify(data).replace(HOSTED_ART, '"$1'));
+    super._onDeviceState(state);
+    this._keepState(state);
+  }
+
+  _keepState(data) {
+    if (!data || typeof data !== "object") return;
+    const { _receivedAt, ...state } = data;
+    this._cache.putLast(this._playerId, "state", state);
+  }
+
+  _onPushQueue(data) {
+    super._onPushQueue(data);
+    this._cache.putLast(this._playerId, "queue", this._queue);
+  }
+
+  /** Forget every cached page, state and picture (all players). */
+  async clearCache() {
+    await Promise.all([this._cache.clear(), this._litnet.clearArt()]);
+  }
+
+  // ── Service calls ─────────────────────────────────────────
+
+  async call(name, data = {}) {
+    if (PAGES[name]) return this._page(name, data);
+    if (name === "plugin_endpoint") return super.call(name, data);
+    if (name === "queue_get") {
+      return this._handshakeComplete ? super.call(name, data) : { response: { queue: this._queue } };
+    }
+    if (!this._handshakeComplete) {
+      this.onOfflineAction?.();
+      throw new Error("player offline");
+    }
+    // Components pass on the art as they show it, under this phone's own prefix: the player gets its
+    // own path back.
+    const art = `${this._baseUrl}/`;
+    if (data.albumart?.startsWith(art)) data = { ...data, albumart: data.albumart.slice(art.length - 1) };
+    const result = await super.call(name, data);
+    if (OUTDATES[name]) {
+      this._changes += 1;
+      await this._cache.dropPages(this._playerId, OUTDATES[name]);
+    }
+    return result;
+  }
+
+  async _page(name, data) {
+    const cached = await this._cache.page(this._playerId, PAGES[name](data));
+    if (!this._handshakeComplete) return cached ? cached.value : super.call(name, data);
+    if (!cached) return this._fetchPage(name, data);
+    this._fetchPage(name, data).then((fresh) => {
+      if (fresh.stored && fresh.stored !== JSON.stringify(cached.value)) {
+        this.onPageRefreshed?.({ service: name, data, response: fresh.response });
+      }
+    });
+    return cached.value;
+  }
+
+  /** The page from the player itself, never from the cache (pull to refresh). */
+  refreshPage(name, data = {}) {
+    return this._handshakeComplete ? this._fetchPage(name, data) : this._page(name, data);
+  }
+
+  _fetchPage(name, data) {
+    // The same page asked for again meanwhile (nothing changed since) gets the same answer.
+    const request = `${this._connection} ${this._changes} ${PAGES[name](data)}`;
+    const asked = this._asked.get(request);
+    if (asked) return asked;
+    const lane = LANES[name];
+    const before = this._lanes.get(lane) || Promise.resolve();
+    const run = before.then(() => this._fetchInLane(name, data, lane)).finally(() => this._asked.delete(request));
+    this._lanes.set(lane, run);
+    this._asked.set(request, run);
+    return run;
+  }
+
+  /** Resolves { response, stored }: `stored` is the cached JSON, undefined when not cacheable. */
+  async _fetchInLane(name, data, lane) {
+    const connection = this._connection;
+    const changes = this._changes;
+    const result = await super.call(name, data);
+    // After an answer went missing, a late one would be taken for the next request's: store nothing
+    // more from this lane until the next connection.
+    const sure =
+      this._connection === connection && this._unmatched.get(lane) !== connection && this._changes === changes;
+    if (!sure) return result;
+    this._cache.putPage(this._playerId, PAGES[name](data), result);
+    return { ...result, stored: JSON.stringify(result) };
+  }
+
+  async _emitAndWait(event, data, responseKey, timeoutMs) {
+    const connection = this._connection;
+    const answer = await super._emitAndWait(event, data, responseKey, timeoutMs);
+    if (answer === null) this._unmatched.set(responseKey, connection);
+    return answer;
+  }
+}
+
+/** `promise`, rejected as soon as `signal` aborts. */
+function abortable(promise, signal) {
+  if (!signal) return promise;
+  return new Promise((resolve, reject) => {
+    signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+    promise.then(resolve, reject);
+  });
+}

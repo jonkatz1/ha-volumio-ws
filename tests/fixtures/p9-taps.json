@@ -1,0 +1,655 @@
+{
+  "about": "T70-T player taps: what the panel's adapter sends for each control (without the id), which bodies the plugin and the app's native layer accept, and what an answer means. Run by tests/frontend/app-adapter.test.mjs (adapter and plugin parser) and litgui-app's LanClientTest.kt.",
+  "actions": [
+    {
+      "name": "play",
+      "state": {
+        "status": "pause",
+        "title": "Blues Deluxe",
+        "artist": "Joe Bonamassa",
+        "album": "Blues Deluxe",
+        "albumart": "/albumart?cacheid=12&web=Joe%20Bonamassa/Blues%20Deluxe/extralarge",
+        "uri": "qobuz://song/1",
+        "position": 3,
+        "seek": 12000,
+        "duration": 300,
+        "volume": 40,
+        "mute": false,
+        "random": false,
+        "repeat": false,
+        "service": "qobuz"
+      },
+      "call": "play",
+      "request": {
+        "cmd": "play"
+      }
+    },
+    {
+      "name": "pause",
+      "state": {
+        "status": "play",
+        "title": "Blues Deluxe",
+        "artist": "Joe Bonamassa",
+        "album": "Blues Deluxe",
+        "albumart": "/albumart?cacheid=12&web=Joe%20Bonamassa/Blues%20Deluxe/extralarge",
+        "uri": "qobuz://song/1",
+        "position": 3,
+        "seek": 12000,
+        "duration": 300,
+        "volume": 40,
+        "mute": false,
+        "random": false,
+        "repeat": false,
+        "service": "qobuz"
+      },
+      "call": "pause",
+      "request": {
+        "cmd": "pause"
+      }
+    },
+    {
+      "name": "play / pause while playing",
+      "state": {
+        "status": "play",
+        "title": "Blues Deluxe",
+        "artist": "Joe Bonamassa",
+        "album": "Blues Deluxe",
+        "albumart": "/albumart?cacheid=12&web=Joe%20Bonamassa/Blues%20Deluxe/extralarge",
+        "uri": "qobuz://song/1",
+        "position": 3,
+        "seek": 12000,
+        "duration": 300,
+        "volume": 40,
+        "mute": false,
+        "random": false,
+        "repeat": false,
+        "service": "qobuz"
+      },
+      "call": "playPause",
+      "request": {
+        "cmd": "pause"
+      }
+    },
+    {
+      "name": "next",
+      "state": {
+        "status": "play",
+        "title": "Blues Deluxe",
+        "artist": "Joe Bonamassa",
+        "album": "Blues Deluxe",
+        "albumart": "/albumart?cacheid=12&web=Joe%20Bonamassa/Blues%20Deluxe/extralarge",
+        "uri": "qobuz://song/1",
+        "position": 3,
+        "seek": 12000,
+        "duration": 300,
+        "volume": 40,
+        "mute": false,
+        "random": false,
+        "repeat": false,
+        "service": "qobuz"
+      },
+      "call": "next",
+      "request": {
+        "cmd": "next"
+      }
+    },
+    {
+      "name": "previous",
+      "state": {
+        "status": "play",
+        "title": "Blues Deluxe",
+        "artist": "Joe Bonamassa",
+        "album": "Blues Deluxe",
+        "albumart": "/albumart?cacheid=12&web=Joe%20Bonamassa/Blues%20Deluxe/extralarge",
+        "uri": "qobuz://song/1",
+        "position": 3,
+        "seek": 12000,
+        "duration": 300,
+        "volume": 40,
+        "mute": false,
+        "random": false,
+        "repeat": false,
+        "service": "qobuz"
+      },
+      "call": "prev",
+      "request": {
+        "cmd": "prev"
+      }
+    },
+    {
+      "name": "seek carries the track it was made on",
+      "state": {
+        "status": "play",
+        "title": "Blues Deluxe",
+        "artist": "Joe Bonamassa",
+        "album": "Blues Deluxe",
+        "albumart": "/albumart?cacheid=12&web=Joe%20Bonamassa/Blues%20Deluxe/extralarge",
+        "uri": "qobuz://song/1",
+        "position": 3,
+        "seek": 12000,
+        "duration": 300,
+        "volume": 40,
+        "mute": false,
+        "random": false,
+        "repeat": false,
+        "service": "qobuz"
+      },
+      "call": [
+        "seek",
+        61.7
+      ],
+      "request": {
+        "cmd": "seek",
+        "args": {
+          "value": 61
+        },
+        "at": {
+          "uri": "qobuz://song/1",
+          "position": 3
+        }
+      }
+    },
+    {
+      "name": "seek past the end stops at the end",
+      "state": {
+        "status": "play",
+        "title": "Blues Deluxe",
+        "artist": "Joe Bonamassa",
+        "album": "Blues Deluxe",
+        "albumart": "/albumart?cacheid=12&web=Joe%20Bonamassa/Blues%20Deluxe/extralarge",
+        "uri": "qobuz://song/1",
+        "position": 3,
+        "seek": 12000,
+        "duration": 300,
+        "volume": 40,
+        "mute": false,
+        "random": false,
+        "repeat": false,
+        "service": "qobuz"
+      },
+      "call": [
+        "seek",
+        999
+      ],
+      "request": {
+        "cmd": "seek",
+        "args": {
+          "value": 300
+        },
+        "at": {
+          "uri": "qobuz://song/1",
+          "position": 3
+        }
+      }
+    },
+    {
+      "name": "seek on a track without a queue position",
+      "state": {
+        "status": "play",
+        "title": "Blues Deluxe",
+        "artist": "Joe Bonamassa",
+        "album": "Blues Deluxe",
+        "albumart": "/albumart?cacheid=12&web=Joe%20Bonamassa/Blues%20Deluxe/extralarge",
+        "uri": "http://radio/stream",
+        "position": null,
+        "seek": 12000,
+        "duration": 300,
+        "volume": 40,
+        "mute": false,
+        "random": false,
+        "repeat": false,
+        "service": "qobuz"
+      },
+      "call": [
+        "seek",
+        5
+      ],
+      "request": {
+        "cmd": "seek",
+        "args": {
+          "value": 5
+        },
+        "at": {
+          "uri": "http://radio/stream",
+          "position": null
+        }
+      }
+    },
+    {
+      "name": "volume",
+      "state": {
+        "status": "play",
+        "title": "Blues Deluxe",
+        "artist": "Joe Bonamassa",
+        "album": "Blues Deluxe",
+        "albumart": "/albumart?cacheid=12&web=Joe%20Bonamassa/Blues%20Deluxe/extralarge",
+        "uri": "qobuz://song/1",
+        "position": 3,
+        "seek": 12000,
+        "duration": 300,
+        "volume": 40,
+        "mute": false,
+        "random": false,
+        "repeat": false,
+        "service": "qobuz"
+      },
+      "call": [
+        "setVolume",
+        55.4
+      ],
+      "request": {
+        "cmd": "volume",
+        "args": {
+          "value": 55
+        }
+      }
+    },
+    {
+      "name": "mute",
+      "state": {
+        "status": "play",
+        "title": "Blues Deluxe",
+        "artist": "Joe Bonamassa",
+        "album": "Blues Deluxe",
+        "albumart": "/albumart?cacheid=12&web=Joe%20Bonamassa/Blues%20Deluxe/extralarge",
+        "uri": "qobuz://song/1",
+        "position": 3,
+        "seek": 12000,
+        "duration": 300,
+        "volume": 40,
+        "mute": false,
+        "random": false,
+        "repeat": false,
+        "service": "qobuz"
+      },
+      "call": [
+        "mute",
+        true
+      ],
+      "request": {
+        "cmd": "mute"
+      }
+    },
+    {
+      "name": "unmute",
+      "state": {
+        "status": "play",
+        "title": "Blues Deluxe",
+        "artist": "Joe Bonamassa",
+        "album": "Blues Deluxe",
+        "albumart": "/albumart?cacheid=12&web=Joe%20Bonamassa/Blues%20Deluxe/extralarge",
+        "uri": "qobuz://song/1",
+        "position": 3,
+        "seek": 12000,
+        "duration": 300,
+        "volume": 40,
+        "mute": true,
+        "random": false,
+        "repeat": false,
+        "service": "qobuz"
+      },
+      "call": [
+        "mute",
+        false
+      ],
+      "request": {
+        "cmd": "unmute"
+      }
+    },
+    {
+      "name": "shuffle on",
+      "state": {
+        "status": "play",
+        "title": "Blues Deluxe",
+        "artist": "Joe Bonamassa",
+        "album": "Blues Deluxe",
+        "albumart": "/albumart?cacheid=12&web=Joe%20Bonamassa/Blues%20Deluxe/extralarge",
+        "uri": "qobuz://song/1",
+        "position": 3,
+        "seek": 12000,
+        "duration": 300,
+        "volume": 40,
+        "mute": false,
+        "random": false,
+        "repeat": false,
+        "service": "qobuz"
+      },
+      "call": [
+        "setShuffle",
+        true
+      ],
+      "request": {
+        "cmd": "random",
+        "args": {
+          "value": true
+        }
+      }
+    },
+    {
+      "name": "repeat off",
+      "state": {
+        "status": "play",
+        "title": "Blues Deluxe",
+        "artist": "Joe Bonamassa",
+        "album": "Blues Deluxe",
+        "albumart": "/albumart?cacheid=12&web=Joe%20Bonamassa/Blues%20Deluxe/extralarge",
+        "uri": "qobuz://song/1",
+        "position": 3,
+        "seek": 12000,
+        "duration": 300,
+        "volume": 40,
+        "mute": false,
+        "random": false,
+        "repeat": false,
+        "service": "qobuz"
+      },
+      "call": [
+        "setRepeat",
+        "off"
+      ],
+      "request": {
+        "cmd": "repeat",
+        "args": {
+          "value": false
+        }
+      }
+    },
+    {
+      "name": "volume on a player without volume control: nothing",
+      "state": {
+        "status": "play",
+        "title": "Blues Deluxe",
+        "artist": "Joe Bonamassa",
+        "album": "Blues Deluxe",
+        "albumart": "/albumart?cacheid=12&web=Joe%20Bonamassa/Blues%20Deluxe/extralarge",
+        "uri": "qobuz://song/1",
+        "position": 3,
+        "seek": 12000,
+        "duration": 300,
+        "volume": 40,
+        "mute": false,
+        "random": false,
+        "repeat": false,
+        "service": "qobuz",
+        "disableVolumeControl": true
+      },
+      "call": [
+        "setVolume",
+        55
+      ],
+      "request": null
+    }
+  ],
+  "refused": [
+    {
+      "name": "empty",
+      "body": {}
+    },
+    {
+      "name": "no id",
+      "body": {
+        "cmd": "play"
+      }
+    },
+    {
+      "name": "short id",
+      "body": {
+        "id": "abc",
+        "cmd": "play"
+      }
+    },
+    {
+      "name": "id with other characters",
+      "body": {
+        "id": "AAAAAAAAAAAAAAAAAAAAA/",
+        "cmd": "play"
+      }
+    },
+    {
+      "name": "no cmd",
+      "body": {
+        "id": "AAAAAAAAAAAAAAAAAAAAAA"
+      }
+    },
+    {
+      "name": "unknown cmd",
+      "body": {
+        "id": "AAAAAAAAAAAAAAAAAAAAAA",
+        "cmd": "reboot"
+      }
+    },
+    {
+      "name": "cmd from the prototype",
+      "body": {
+        "id": "AAAAAAAAAAAAAAAAAAAAAA",
+        "cmd": "toString"
+      }
+    },
+    {
+      "name": "extra field",
+      "body": {
+        "id": "AAAAAAAAAAAAAAAAAAAAAA",
+        "cmd": "play",
+        "url": "http://192.168.1.2/"
+      }
+    },
+    {
+      "name": "args where none belong",
+      "body": {
+        "id": "AAAAAAAAAAAAAAAAAAAAAA",
+        "cmd": "play",
+        "args": {
+          "value": 1
+        }
+      }
+    },
+    {
+      "name": "volume without args",
+      "body": {
+        "id": "AAAAAAAAAAAAAAAAAAAAAA",
+        "cmd": "volume"
+      }
+    },
+    {
+      "name": "volume too high",
+      "body": {
+        "id": "AAAAAAAAAAAAAAAAAAAAAA",
+        "cmd": "volume",
+        "args": {
+          "value": 101
+        }
+      }
+    },
+    {
+      "name": "volume below zero",
+      "body": {
+        "id": "AAAAAAAAAAAAAAAAAAAAAA",
+        "cmd": "volume",
+        "args": {
+          "value": -1
+        }
+      }
+    },
+    {
+      "name": "volume not whole",
+      "body": {
+        "id": "AAAAAAAAAAAAAAAAAAAAAA",
+        "cmd": "volume",
+        "args": {
+          "value": 5.5
+        }
+      }
+    },
+    {
+      "name": "volume as text",
+      "body": {
+        "id": "AAAAAAAAAAAAAAAAAAAAAA",
+        "cmd": "volume",
+        "args": {
+          "value": "5"
+        }
+      }
+    },
+    {
+      "name": "extra arg",
+      "body": {
+        "id": "AAAAAAAAAAAAAAAAAAAAAA",
+        "cmd": "volume",
+        "args": {
+          "value": 5,
+          "x": 1
+        }
+      }
+    },
+    {
+      "name": "shuffle not a boolean",
+      "body": {
+        "id": "AAAAAAAAAAAAAAAAAAAAAA",
+        "cmd": "random",
+        "args": {
+          "value": 1
+        }
+      }
+    },
+    {
+      "name": "seek without its track",
+      "body": {
+        "id": "AAAAAAAAAAAAAAAAAAAAAA",
+        "cmd": "seek",
+        "args": {
+          "value": 5
+        }
+      }
+    },
+    {
+      "name": "seek past a day",
+      "body": {
+        "id": "AAAAAAAAAAAAAAAAAAAAAA",
+        "cmd": "seek",
+        "args": {
+          "value": 86401
+        },
+        "at": {
+          "uri": "u",
+          "position": 0
+        }
+      }
+    },
+    {
+      "name": "seek with an empty uri",
+      "body": {
+        "id": "AAAAAAAAAAAAAAAAAAAAAA",
+        "cmd": "seek",
+        "args": {
+          "value": 5
+        },
+        "at": {
+          "uri": "",
+          "position": 0
+        }
+      }
+    },
+    {
+      "name": "seek without a position",
+      "body": {
+        "id": "AAAAAAAAAAAAAAAAAAAAAA",
+        "cmd": "seek",
+        "args": {
+          "value": 5
+        },
+        "at": {
+          "uri": "u"
+        }
+      }
+    },
+    {
+      "name": "seek with a negative position",
+      "body": {
+        "id": "AAAAAAAAAAAAAAAAAAAAAA",
+        "cmd": "seek",
+        "args": {
+          "value": 5
+        },
+        "at": {
+          "uri": "u",
+          "position": -1
+        }
+      }
+    },
+    {
+      "name": "at on another command",
+      "body": {
+        "id": "AAAAAAAAAAAAAAAAAAAAAA",
+        "cmd": "next",
+        "at": {
+          "uri": "u",
+          "position": 0
+        }
+      }
+    }
+  ],
+  "answers": [
+    {
+      "name": "done",
+      "status": 200,
+      "body": {
+        "outcome": "ok",
+        "state": {
+          "status": "pause",
+          "title": "Blues Deluxe"
+        }
+      },
+      "outcome": "ok"
+    },
+    {
+      "name": "already so",
+      "status": 200,
+      "body": {
+        "outcome": "unchanged",
+        "state": null
+      },
+      "outcome": "unchanged"
+    },
+    {
+      "name": "the track had changed",
+      "status": 200,
+      "body": {
+        "outcome": "stale",
+        "state": null
+      },
+      "outcome": "stale"
+    },
+    {
+      "name": "refused by the plugin",
+      "status": 200,
+      "body": {
+        "outcome": "refused",
+        "reason": "overloaded",
+        "state": null
+      },
+      "outcome": "refused"
+    },
+    {
+      "name": "a plugin without the tap route",
+      "status": 404,
+      "body": null,
+      "outcome": "plugin_outdated"
+    },
+    {
+      "name": "a body the plugin refuses",
+      "status": 400,
+      "body": {
+        "error": "bad_command"
+      },
+      "outcome": "not_delivered"
+    },
+    {
+      "name": "host refused",
+      "status": 403,
+      "body": {
+        "error": "forbidden host"
+      },
+      "outcome": "not_delivered"
+    }
+  ]
+}

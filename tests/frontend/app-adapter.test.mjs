@@ -1,0 +1,406 @@
+// P9-A: the phone app's adapter over a fake LitNet, and the vectors shared with the app's Kotlin
+// tests (tests/fixtures/p9-*.json; litgui-app runs copies of the same files).
+// Run: node --test tests/frontend/app-adapter.test.mjs   (npm ci in frontend/ first)
+import { test, beforeEach, afterEach, mock } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+
+const fixture = (name) => JSON.parse(readFileSync(new URL(`../fixtures/${name}`, import.meta.url), "utf8"));
+const taps = fixture("p9-taps.json");
+const eio3 = fixture("p9-eio3.json");
+const artRefs = fixture("p9-art-refs.json");
+const pluginStates = fixture("p9-plugin-state.json");
+const { parseTap } = createRequire(import.meta.url)("../../plugin/tap-command.js");
+
+globalThis.window = { addEventListener() {}, removeEventListener() {}, location: { hostname: "localhost" } };
+globalThis.document = { visibilityState: "visible", addEventListener() {}, removeEventListener() {}, createTreeWalker: () => ({}) };
+for (const level of ["info", "warn", "error"]) mock.method(console, level, () => {});
+
+const { AppAdapter, createAdapter } = await import("../../frontend/src/adapters/index.js");
+const { AppCache, PAGE_TTL_MS } = await import("../../frontend/src/utils/app-cache.js");
+const { loadArt } = await import("../../frontend/src/utils/art-loader.js");
+const { playerStatus } = await import("../../frontend/src/components/app-players.js");
+
+const ME = { id: "uuid-1", name: "Office", address: "192.168.1.20", online: true, plugin: "current", manual: false, lastSeen: 1000 };
+const OPEN = '0{"sid":"s","pingInterval":25000,"pingTimeout":5000}';
+const flush = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
+
+class MemoryStore {
+  constructor() { this.m = new Map(); this.t = new Map(); }
+  async metas() { return [...this.m.values()].map((m) => ({ ...m })); }
+  async text(k) { return this.t.get(k); }
+  async touch(m) { this.m.set(m.k, { ...m }); }
+  async put(m, json) { this.m.set(m.k, { ...m }); this.t.set(m.k, json); }
+  async delete(keys) { for (const k of keys) { this.m.delete(k); this.t.delete(k); } }
+}
+
+class FakePipe extends EventTarget {
+  readyState = 0;
+  sent = [];
+  send(d) { this.sent.push(d); }
+  close() {
+    if (this.readyState >= 2) return;
+    this.drop(1005);
+  }
+  drop(code = 1006) { this.readyState = 3; this.dispatchEvent(Object.assign(new Event("close"), { code })); }
+  frame(data) { this.dispatchEvent(new MessageEvent("message", { data })); }
+  event(name, data) { this.frame(`42${JSON.stringify([name, data])}`); }
+  open() { this.readyState = 1; this.dispatchEvent(new Event("open")); }
+  accept() { this.open(); this.frame(OPEN); this.frame("40"); }
+  asked(name) { return this.sent.filter((s) => s.startsWith(`42["${name}"`)).length; }
+}
+
+function fakeLitNet() {
+  const net = {
+    pipes: [], taps: [], rests: [], arts: [], artCleared: 0, watchers: new Set(), players: [ME],
+    onTap: async (body) => ({ status: 200, body: { id: body.id, outcome: "ok", state: null } }),
+    openSocket(id) { assert.equal(id, ME.id); const p = new FakePipe(); net.pipes.push(p); return p; },
+    tap(id, body) { assert.equal(id, ME.id); net.taps.push(body); return net.onTap(body); },
+    async rest(id, endpoint, data) { net.rests.push([id, endpoint, data]); return { status: 200, body: { success: true, data: { success: true, value: "bio" } } }; },
+    artBase: (id) => `https://localhost/_litnet/art/${id}`,
+    async art(id, ref) { net.arts.push([id, ref]); return new Response("img"); },
+    async clearArt() { net.artCleared++; },
+    onPlayers(cb) { net.watchers.add(cb); cb(net.players); return () => net.watchers.delete(cb); },
+    get pipe() { return net.pipes.at(-1); },
+  };
+  return net;
+}
+
+let adapters = [];
+beforeEach(() => mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1_800_000_000_000 }));
+afterEach(async () => {
+  for (const a of adapters) await a.disconnect();
+  adapters = [];
+  mock.timers.reset();
+});
+
+async function start({ net = fakeLitNet(), cache = new AppCache(new MemoryStore()) } = {}) {
+  const a = createAdapter("app");
+  adapters.push(a);
+  a.connect({ litnet: net, playerId: ME.id, cache }).catch(() => {});
+  await flush();
+  return { a, net, cache };
+}
+
+async function connected(opts, state = taps.actions[0].state) {
+  const s = await start(opts);
+  s.net.pipe.accept();
+  s.net.pipe.event("pushState", { ...state });
+  await flush();
+  return s;
+}
+
+// ── Shared vectors ──────────────────────────────────────────
+
+for (const c of taps.actions) {
+  test(`tap: ${c.name}`, async () => {
+    const { a, net } = await connected({}, c.state);
+    const [method, ...args] = [c.call].flat();
+    await a[method](...args);
+    if (!c.request) return assert.deepEqual(net.taps, []);
+    assert.equal(net.taps.length, 1);
+    const { id, ...rest } = net.taps[0];
+    assert.deepEqual(rest, c.request);
+    assert.ok(parseTap(net.taps[0]), "the plugin accepts it");
+    assert.equal(net.pipe.asked("play") + net.pipe.asked("pause"), 0, "never on the socket");
+  });
+}
+
+test("tap: bodies the plugin refuses", () => {
+  for (const c of taps.refused) assert.equal(parseTap(c.body), null, c.name);
+});
+
+for (const c of taps.answers) {
+  test(`tap answer: ${c.name}`, async () => {
+    const { a, net } = await connected();
+    net.onTap = async (body) => ({ status: c.status, body: c.body && { id: body.id, ...c.body } });
+    assert.equal(await a._tap("pause"), c.outcome);
+    if (c.body?.state) assert.equal(a.getState().state, "paused");
+  });
+}
+
+for (const t of eio3.transcripts) {
+  test(`socket: ${t.name}`, async () => {
+    const { a, net } = await start();
+    let queue = [];
+    a.onQueueChange((q) => { queue = q; });
+    net.pipe.open();
+    const expected = [];
+    for (const [from, frame] of t.frames) {
+      if (from === "player") net.pipe.frame(frame);
+      else expected.push(frame);
+      await flush();
+    }
+    assert.deepEqual(net.pipe.sent, expected);
+    const { queue: length, ...state } = t.shows;
+    const shown = a.getState();
+    for (const [k, v] of Object.entries(state)) assert.deepEqual(shown[k], v, k);
+    if (length !== undefined) assert.equal(queue.length, length);
+  });
+}
+
+test("art: player art goes through LitNet, web art through the page", async () => {
+  const { a, net } = await start();
+  URL.createObjectURL = () => "blob:x";
+  const fetched = [];
+  mock.method(globalThis, "fetch", async (url) => { fetched.push(url); return new Response("img"); });
+  for (const ref of artRefs.player) await loadArt(`${a.getVolumioUrl()}${ref}`);
+  for (const url of artRefs.web) await loadArt(url);
+  assert.deepEqual(net.arts, artRefs.player.map((ref) => [ME.id, ref]));
+  assert.deepEqual(fetched, artRefs.web);
+});
+
+test("art keeps to the player's own path: out to the queue, and back from other panels", async () => {
+  const { a, net } = await connected();
+  await a.call("queue_add", { uri: "u", albumart: `${a.getVolumioUrl()}/albumart?web=x` });
+  await a.call("queue_add", { uri: "u", albumart: "https://static.qobuz.com/1.jpg" });
+  assert.deepEqual(net.pipe.sent.filter((s) => s.includes("addToQueue")).map((s) => JSON.parse(s.slice(2))[1].albumart), ["/albumart?web=x", "https://static.qobuz.com/1.jpg"]);
+
+  let queue;
+  a.onQueueChange((q) => { queue = q; });
+  net.pipe.event("pushQueue", ["http://192.168.1.20:3000/albumart?web=x", "https://0a1b.litgui.app/albumart", "https://static.qobuz.com/1.jpg", "/albumart?web=y"].map((albumart) => ({ albumart })));
+  assert.deepEqual(queue.map((i) => i.albumart), ["/albumart?web=x", "/albumart", "https://static.qobuz.com/1.jpg", "/albumart?web=y"]);
+  const shown = `${a.getVolumioUrl()}/albumart?web=x`;
+  net.pipe.event("pushState", { status: "play", albumart: "http://volumio.local:3000/albumart?web=x" });
+  assert.equal(a.getState().albumArt, shown);
+  net.onTap = async (b) => ({ status: 200, body: { id: b.id, outcome: "ok", state: { status: "pause", albumart: "http://192.168.1.20:3000/albumart?web=x" } } });
+  await a.pause();
+  assert.equal(a.getState().albumArt, shown);
+});
+
+test("player list: what each plugin state says", () => {
+  for (const [plugin, { text }] of Object.entries(pluginStates.labels)) {
+    assert.equal(playerStatus({ ...ME, plugin }), text);
+  }
+  assert.match(playerStatus({ ...ME, online: false }), /^Offline since /);
+});
+
+// ── Transport ───────────────────────────────────────────────
+
+test("a tap that never left the phone is not_delivered after its retries; the id is the same", async () => {
+  const { a, net } = await connected();
+  net.onTap = async () => { throw Object.assign(new Error("no route"), { code: "not_sent" }); };
+  const outcome = a._tap("pause");
+  for (let i = 0; i < 3; i++) { await flush(); mock.timers.tick(250); }
+  assert.equal(await outcome, "not_delivered");
+  assert.equal(net.taps.length, 3);
+  assert.equal(new Set(net.taps.map((t) => t.id)).size, 1);
+});
+
+test("a native layer that never answers a tap does not hang the queue", async () => {
+  const { a, net } = await connected();
+  net.onTap = () => new Promise(() => {});
+  const outcome = a._tap("pause");
+  for (let i = 0; i < 40; i++) { await flush(); mock.timers.tick(250); }
+  assert.equal(await outcome, "unknown");
+});
+
+test("metadata goes through LitNet's rest operation", async () => {
+  const { a, net } = await connected();
+  assert.equal(await a.fetchArtistBio("Joe"), "bio");
+  assert.deepEqual(net.rests, [[ME.id, "metavolumio", { mode: "storyArtist", artist: "Joe" }]]);
+});
+
+test("picker: this player and the others the app can control; another pick is handed to the shell", async () => {
+  const net = fakeLitNet();
+  net.players = [{ ...ME, plugin: "outdated" }, { ...ME, id: "b", name: "Kitchen", online: false }, { ...ME, id: "c", plugin: "none" }];
+  const { a } = await start({ net });
+  assert.deepEqual(a.getDevices().map((d) => [d.config_entry_id, d.available]), [[ME.id, true], ["b", false]]);
+  const picked = [];
+  a.onPlayerSelect = (id) => picked.push(id);
+  await a.setDevice(ME.id);
+  await a.setDevice("b");
+  assert.deepEqual(picked, ["b"]);
+});
+
+// ── Cache and offline ───────────────────────────────────────
+
+const page = (title) => ({ navigation: { lists: [{ items: [{ title }] }] } });
+const titleOf = (r) => r.response.navigation?.lists[0].items[0].title;
+
+test("a page is asked for once, then shown from the cache and refreshed behind it", async () => {
+  const { a, net } = await connected();
+  const refreshed = [];
+  a.onPageRefreshed = (p) => refreshed.push([p.service, p.data.uri, titleOf(p)]);
+  const first = a.call("browse", { uri: "albums://" });
+  await flush();
+  net.pipe.event("pushBrowseLibrary", page("one"));
+  assert.equal(titleOf(await first), "one");
+
+  assert.equal(titleOf(await a.call("browse", { uri: "albums://" })), "one", "cached copy at once");
+  await flush();
+  assert.equal(net.pipe.asked("browseLibrary"), 2);
+  net.pipe.event("pushBrowseLibrary", page("two"));
+  await flush();
+  assert.deepEqual(refreshed, [["browse", "albums://", "two"]]);
+
+  assert.equal(titleOf(await a.call("browse", { uri: "albums://" })), "two");
+  await flush();
+  net.pipe.event("pushBrowseLibrary", page("two"));
+  await flush();
+  assert.equal(refreshed.length, 1, "nothing changed: nothing reported");
+});
+
+test("two pages asked for together: one request at a time, each page cached under its own uri", async () => {
+  const { a, net, cache } = await connected();
+  const [x, y] = [a.call("browse", { uri: "x" }), a.call("browse", { uri: "y" })];
+  await flush();
+  assert.equal(net.pipe.asked("browseLibrary"), 1);
+  net.pipe.event("pushBrowseLibrary", page("X"));
+  await flush();
+  net.pipe.event("pushBrowseLibrary", page("Y"));
+  assert.deepEqual([titleOf(await x), titleOf(await y)], ["X", "Y"]);
+  await flush();
+  assert.equal(titleOf((await cache.page(ME.id, "browse:x")).value), "X");
+  assert.equal(titleOf((await cache.page(ME.id, "browse:y")).value), "Y");
+});
+
+test("the same page asked for again before its answer is one request", async () => {
+  const { a, net } = await connected();
+  const both = [a.call("browse", { uri: "x" }), a.call("browse", { uri: "x" })];
+  await flush();
+  net.pipe.event("pushBrowseLibrary", page("X"));
+  assert.deepEqual((await Promise.all(both)).map(titleOf), ["X", "X"]);
+  assert.equal(net.pipe.asked("browseLibrary"), 1);
+});
+
+test("after an answer went missing nothing is cached until the next connection", async () => {
+  const { a, net, cache } = await connected();
+  const lost = a.call("browse", { uri: "slow" });
+  await flush();
+  mock.timers.tick(10_000);
+  await lost;
+  const next = a.call("browse", { uri: "next" });
+  await flush();
+  net.pipe.event("pushBrowseLibrary", page("slow, late"));
+  await next;
+  await flush();
+  assert.equal(await cache.page(ME.id, "browse:next"), null);
+
+  net.pipe.drop();
+  mock.timers.tick(5000);
+  await flush();
+  net.pipe.accept();
+  const again = a.call("browse", { uri: "next" });
+  await flush();
+  net.pipe.event("pushBrowseLibrary", page("next"));
+  await again;
+  await flush();
+  assert.equal(titleOf((await cache.page(ME.id, "browse:next")).value), "next");
+});
+
+test("a change to the favourites drops their cached page; an older answer doesn't bring it back", async () => {
+  const { a, net, cache } = await connected();
+  const list = a.call("favorites_list");
+  await flush();
+  net.pipe.event("pushBrowseLibrary", page("old"));
+  await list;
+  a.call("favorites_list"); // refresh under way while the change is made
+  await flush();
+  await a.call("favorites_add", { uri: "u" });
+  net.pipe.event("pushBrowseLibrary", page("old"));
+  await flush();
+  assert.equal(await cache.page(ME.id, "favorites"), null);
+});
+
+test("offline from the start: the last state and queue, cached pages, no changes", async () => {
+  const cache = new AppCache(new MemoryStore());
+  const online = await connected({ cache });
+  online.net.pipe.event("pushQueue", [{ title: "q1" }, { title: "q2" }]);
+  const browsed = online.a.call("browse", { uri: "albums://" });
+  await flush();
+  online.net.pipe.event("pushBrowseLibrary", page("one"));
+  await browsed;
+  await flush();
+  await online.a.disconnect();
+
+  const { a, net } = await start({ cache });
+  let refused = 0;
+  a.onOfflineAction = () => refused++;
+  net.pipe.drop();
+  await flush();
+  assert.equal(a.offline, true);
+  assert.equal(a.stale, true);
+  assert.equal(a.ready, true);
+  assert.equal(a.getState().title, "Blues Deluxe");
+  assert.equal((await a.call("queue_get")).response.queue.length, 2);
+  assert.equal(titleOf(await a.call("browse", { uri: "albums://" })), "one");
+  assert.deepEqual((await a.call("browse", { uri: "never seen" })).response, {});
+  await assert.rejects(a.call("queue_add", { uri: "u" }));
+  assert.equal(refused, 1);
+  assert.equal(a.getActiveDevice().available, false);
+
+  mock.timers.tick(10_000);
+  await flush();
+  net.pipe.accept();
+  net.pipe.event("pushState", { status: "pause", title: "New" });
+  assert.deepEqual([a.offline, a.stale, a.getState().title], [false, false, "New"]);
+});
+
+test("offline: the native side reaching the player again reconnects at once", async () => {
+  const net = fakeLitNet();
+  net.players = [{ ...ME, online: false }];
+  await start({ net });
+  net.pipe.drop();
+  await flush();
+  const tell = (online) => { for (const cb of net.watchers) cb([{ ...ME, online }]); };
+  tell(false);
+  assert.equal(net.pipes.length, 1);
+  tell(true);
+  tell(true);
+  assert.equal(net.pipes.length, 2);
+});
+
+test("offline with nothing cached: unavailable, not a made-up state", async () => {
+  const { a, net } = await start();
+  net.pipe.drop();
+  await flush();
+  assert.equal(a.offline, true);
+  assert.equal(a.ready, false);
+  assert.equal(a.getState().state, "unavailable");
+});
+
+test("a last state read late never replaces the player's own", async () => {
+  const store = new MemoryStore();
+  const cache = new AppCache(store);
+  await cache.putLast(ME.id, "state", { status: "stop", title: "Old" });
+  const slow = new AppCache({ ...store, metas: () => store.metas(), text: (k) => new Promise((r) => setTimeout(() => r(store.t.get(k)), 500)), put: async () => {}, touch: async () => {}, delete: async () => {} });
+  const { a } = await connected({ cache: slow });
+  mock.timers.tick(500);
+  await flush();
+  assert.equal(a.getState().title, "Blues Deluxe");
+});
+
+test("cache: pages expire after 7 days, the last state doesn't", async () => {
+  const cache = new AppCache(new MemoryStore());
+  await cache.putPage("p", "browse:x", 1);
+  await cache.putLast("p", "state", 2);
+  mock.timers.tick(PAGE_TTL_MS + 1);
+  assert.equal(await cache.page("p", "browse:x"), null);
+  assert.equal((await cache.last("p", "state")).value, 2);
+});
+
+test("cache: over the limit the least recently used pages go, never the last state", async () => {
+  const store = new MemoryStore();
+  const cache = new AppCache(store, { maxBytes: 250 });
+  const text = "x".repeat(98); // 100 bytes of JSON
+  await cache.putLast("p", "state", text);
+  for (const k of ["a", "b"]) { await cache.putPage("p", k, text); mock.timers.tick(1); }
+  await cache.page("p", "a");
+  mock.timers.tick(1);
+  await cache.putPage("p", "c", text);
+  const left = async (c) => (await Promise.all(["a", "b", "c"].map((k) => c.page("p", k)))).map(Boolean);
+  assert.deepEqual(await left(cache), [true, false, true]);
+  assert.ok(await cache.last("p", "state"));
+  assert.deepEqual(await left(new AppCache(store)), [true, false, true], "the same after a restart");
+});
+
+test("cache: removing a player leaves the others", async () => {
+  const cache = new AppCache(new MemoryStore());
+  for (const p of ["a", "b"]) { await cache.putPage(p, "browse:x", p); await cache.putLast(p, "state", p); }
+  await cache.clearPlayer("a");
+  assert.equal(await cache.page("a", "browse:x"), null);
+  assert.equal(await cache.last("a", "state"), null);
+  assert.equal((await cache.page("b", "browse:x")).value, "b");
+});

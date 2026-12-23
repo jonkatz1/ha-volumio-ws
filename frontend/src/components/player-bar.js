@@ -18,6 +18,7 @@
  *   volumeEnabled: boolean - whether volume control is available
  *   stale: boolean - T70-W: state may be out of date (page slept / socket dropped); dims the
  *     track, shows "Updating…" and freezes the progress interpolation until fresh state arrives
+ *   staleText: string - the text shown while stale (default "Updating…")
  *   trackKey: string - T70-S: identity of the shown track (the seek bar cancels a drag when it changes)
  *
  * The full bar's progress row is a <volumio-seek-bar> (drag / tap / keys, one seek per gesture); the
@@ -52,6 +53,7 @@ class VolumioPlayerBar extends LitElement {
       isFavorite: { type: Boolean, attribute: "is-favorite" },
       mini: { type: Boolean },
       stale: { type: Boolean, reflect: true },
+      staleText: { type: String, attribute: "stale-text" },
       // T70-T: bumped by the panel when a tap failed: the volume thumb goes back to the shown value.
       tapFailures: { type: Number },
       trackKey: { type: String, attribute: "track-key" },
@@ -622,6 +624,7 @@ class VolumioPlayerBar extends LitElement {
     this.isFavorite = false;
     this.mini = false;
     this.stale = false;
+    this.staleText = "Updating…";
     this.tapFailures = 0;
     this.trackKey = "";
     this._displayPosition = 0;
@@ -743,7 +746,7 @@ class VolumioPlayerBar extends LitElement {
           <div class="track-info" @click=${this._goToNowPlaying}>
             <div class="track-title">${this.title || "—"}</div>
             <div class="track-artist">${this.stale
-              ? html`<span class="stale-hint" role="status">Updating…</span>`
+              ? html`<span class="stale-hint" role="status">${this.staleText}</span>`
               : this.artist || ""}</div>
           </div>
           <button
@@ -852,7 +855,7 @@ class VolumioPlayerBar extends LitElement {
           <div class="mini-info">
             <div class="mini-title">${this.title || "—"}</div>
             <div class="mini-artist">${this.stale
-              ? html`<span class="stale-hint" role="status">Updating…</span>`
+              ? html`<span class="stale-hint" role="status">${this.staleText}</span>`
               : this.artist || ""}</div>
           </div>
         </div>
