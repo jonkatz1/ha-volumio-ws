@@ -72,6 +72,9 @@ const HOSTED_ART = /"https?:\/\/[^"/]+(\/albumart["?])/g;
 // What the native layer puts in place of a message over its limit: ["litgui:tooLarge", event].
 const TOO_LARGE = '42["litgui:tooLarge",';
 
+// Every entry is a row on screen, however short it is.
+export const QUEUE_MAX_ENTRIES = 5000;
+
 export class AppAdapter extends VolumioAdapter {
   constructor() {
     super();
@@ -86,9 +89,11 @@ export class AppAdapter extends VolumioAdapter {
     this._lanes = new Map();        // lane -> promise of its last request
     this._asked = new Map();        // page request not answered yet -> its promise
     this._connection = 0;           // handshakes so far
-    this._missed = new Map();       // lane -> connection on which an answer went missing
     this._missing = new Set();      // lanes whose latest request got no answer
-    this._queueTooLarge = false;    // the player's queue is over the app's limit, until it changes
+    this._queueTooLarge = false;    // the player's queue is over the app's limit, as last heard
+    this._largeAsked = 0;           // connection on which such a queue was last asked for or sent
+    this._sourcesOwed = 0;          // 0: the last request for the sources was answered; -1: it wasn't
+                                    // and the socket was replaced; else the connection that still owes it
     this._unanswered = "";          // key of the page the socket was last replaced for
     this._changes = 0;              // OUTDATES commands and cache clears so far
     this._stateReceived = false;    // the player's own state / queue arrived: the cached one is late
@@ -216,7 +221,8 @@ export class AppAdapter extends VolumioAdapter {
     ]);
     if (this._shuttingDown) return;
     if (queue && !this._queueReceived) {
-      this._queue = queue.value;
+      if (queue.value.length > QUEUE_MAX_ENTRIES) this._queueTooLarge = true;
+      else this._queue = queue.value;
       this._notifyQueue(this._queue);
     }
     if (!state || this._stateReceived) return;
@@ -246,7 +252,7 @@ export class AppAdapter extends VolumioAdapter {
     super._onMessage(raw);
   }
 
-  /** The player's queue is too large for the app (its native layer left it out). */
+  /** The player's queue is too large for the app: in bytes (its native layer left it out) or entries. */
   get queueTooLarge() {
     return this._queueTooLarge;
   }
@@ -297,6 +303,7 @@ export class AppAdapter extends VolumioAdapter {
     if (event === "pushQueue") {
       this._onPushQueue([]);
       this._queueTooLarge = true;
+      this._largeAsked = this._connection;
       this._notifyQueue(this._queue);
     } else if (event === "pushBrowseLibrary") {
       this._resolvePending("browseLibrary:browse", null);
@@ -305,6 +312,10 @@ export class AppAdapter extends VolumioAdapter {
   }
 
   _onPushQueue(data) {
+    if (data?.length > QUEUE_MAX_ENTRIES) {
+      this._onTooLarge("pushQueue");
+      return;
+    }
     this._queueReceived = true;
     this._queueTooLarge = false;
     super._onPushQueue(data);
@@ -323,8 +334,13 @@ export class AppAdapter extends VolumioAdapter {
     if (PAGES[name]) return this._page(name, data);
     if (name === "plugin_endpoint") return super.call(name, data);
     if (name === "queue_get") {
-      // A queue that is too large isn't asked for again: the player sends it when it changes.
-      return this._handshakeComplete && !this._queueTooLarge ? super.call(name, data) : { response: { queue: this._queue } };
+      if (!this._handshakeComplete) return { response: { queue: this._queue } };
+      if (this._queueTooLarge) {
+        // Asked for once per connection: the player sends it by itself when it changes.
+        if (this._largeAsked === this._connection) return { response: { queue: this._queue } };
+        this._largeAsked = this._connection;
+      }
+      return super.call(name, data);
     }
     if (!this._handshakeComplete) {
       this.onOfflineAction?.();
@@ -379,19 +395,24 @@ export class AppAdapter extends VolumioAdapter {
   async _fetchInLane(name, data, lane) {
     const connection = this._connection;
     const changes = this._changes;
-    const owed = this._missed.get(lane) === connection;
     this._missing.delete(lane);
     const result = await super.call(name, data);
     if (this._missing.has(lane)) {
       // Its answer may still come, and would be taken for the next request's: drop this socket.
-      if (this._connection === connection && this._handshakeComplete && lane.startsWith("browseLibrary")) {
-        this._unanswered = PAGES[name](data);
-        this._reconnectFresh();
+      if (this._connection === connection && this._handshakeComplete) {
+        if (name === "get_browse_sources" && this._sourcesOwed) {
+          // The panel asks for the sources until it has some: a new socket each time would never end.
+          this._sourcesOwed = connection;
+        } else {
+          if (name === "get_browse_sources") this._sourcesOwed = -1;
+          this._unanswered = PAGES[name](data);
+          this._reconnectFresh();
+        }
       }
       return { ...result, missed: true };
     }
-    // On a lane that still owes an answer this one may be the late one.
-    if (owed || this._changes !== changes) return result;
+    if (name === "get_browse_sources") this._sourcesOwed = 0;
+    if (this._changes !== changes) return result;
     this._cache.putPage(this._playerId, PAGES[name](data), result);
     return { ...result, stored: JSON.stringify(result) };
   }
@@ -405,12 +426,10 @@ export class AppAdapter extends VolumioAdapter {
   }
 
   async _emitAndWait(event, data, responseKey, timeoutMs) {
-    const connection = this._connection;
-    const answer = await super._emitAndWait(event, data, responseKey, timeoutMs);
-    if (answer === null) {
-      this._missing.add(responseKey);
-      this._missed.set(responseKey, connection);
-    }
+    const owed = responseKey === LANES.get_browse_sources && this._sourcesOwed === this._connection;
+    let answer = await super._emitAndWait(event, data, responseKey, timeoutMs);
+    if (owed) answer = null; // it may be the late one
+    if (answer === null) this._missing.add(responseKey);
     return answer;
   }
 }

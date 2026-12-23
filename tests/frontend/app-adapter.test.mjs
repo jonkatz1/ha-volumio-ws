@@ -290,30 +290,64 @@ test("an answer that comes too late is never shown or cached as the next page's"
   assert.equal(titleOf((await cache.page(ME.id, "browse:next")).value), "next");
 });
 
-test("playlists that come too late are never stored as a later answer, until the next connection", async () => {
+test("playlists that come too late are never shown or stored as a later answer", async () => {
   const { a, net, cache } = await connected();
+  const first = net.pipe;
   a.call("playlist_list");
   await flush();
   mock.timers.tick(10_000);
   await flush();
   const next = a.call("playlist_list");
   await flush();
-  net.pipe.event("pushListPlaylist", ["the late one"]);
-  await next;
+  first.event("pushListPlaylist", ["deleted since"]);
+  if (net.pipe !== first) { // a new socket: the old one's answers can't come any more
+    net.pipe.accept();
+    await flush();
+  }
+  mock.timers.tick(10_000);
+  assert.deepEqual((await next).response.playlists, []);
   await flush();
   assert.equal(await cache.page(ME.id, "playlists"), null);
+
+  if (net.pipe.readyState !== 1) net.pipe.accept();
+  const again = a.call("playlist_list");
+  await flush();
+  net.pipe.event("pushListPlaylist", ["now"]);
+  assert.deepEqual((await again).response.playlists.length, 1);
+  await flush();
+  assert.ok(await cache.page(ME.id, "playlists"));
+});
+
+test("sources that never come replace the socket once, not again and again; late ones are never shown", async () => {
+  const { a, net, cache } = await connected();
+  const unanswered = async () => {
+    const asked = a.call("get_browse_sources");
+    await flush();
+    mock.timers.tick(10_000);
+    await flush();
+    assert.deepEqual((await asked).response.sources, []);
+  };
+  await unanswered();
+  assert.equal(net.pipes.length, 2);
+  net.pipe.accept();
+  await unanswered();
+  assert.equal(net.pipes.length, 2, "the live session stays");
+  const next = a.call("get_browse_sources");
+  await flush();
+  net.pipe.event("pushBrowseSources", [{ name: "the late ones" }]);
+  assert.deepEqual((await next).response.sources, []);
+  await flush();
+  assert.equal(await cache.page(ME.id, "sources"), null);
 
   net.pipe.drop();
   await flush();
   mock.timers.tick(5_000);
   await flush();
   net.pipe.accept();
-  const again = a.call("playlist_list");
+  const again = a.call("get_browse_sources");
   await flush();
-  net.pipe.event("pushListPlaylist", ["now"]);
-  await again;
-  await flush();
-  assert.ok(await cache.page(ME.id, "playlists"));
+  net.pipe.event("pushBrowseSources", [{ name: "now" }]);
+  assert.equal((await again).response.sources.length, 1);
 });
 
 test("a queue over the app's limit: said so, not asked for again until the player sends it anew", async () => {
@@ -330,6 +364,43 @@ test("a queue over the app's limit: said so, not asked for again until the playe
   assert.deepEqual((await cache.last(ME.id, "queue")).value, [], "the older one isn't shown offline either");
   net.pipe.event("pushQueue", [{ title: "q2" }]);
   assert.deepEqual([a.queueTooLarge, queue.length], [false, 1]);
+});
+
+test("a queue over the limit is asked for once on each new connection", async () => {
+  const { a, net } = await connected();
+  net.pipe.event("litgui:tooLarge", "pushQueue");
+  net.pipe.drop();
+  await flush();
+  mock.timers.tick(5_000);
+  await flush();
+  net.pipe.accept();
+  assert.equal(a.queueTooLarge, true, "until the player says otherwise");
+  const before = net.pipe.asked("getQueue");
+  const asked = a.call("queue_get");
+  a.call("queue_get");
+  await flush();
+  assert.equal(net.pipe.asked("getQueue"), before + 1);
+  net.pipe.event("pushQueue", [{ title: "shorter now" }]);
+  assert.equal((await asked).response.queue.length, 1);
+  assert.equal(a.queueTooLarge, false);
+});
+
+test("a queue of very many small entries is too large as well, live and from the cache", async () => {
+  const entries = (n) => Array.from({ length: n }, () => ({}));
+  const { a, net, cache } = await connected();
+  let queue;
+  a.onQueueChange((q) => { queue = q; });
+  net.pipe.event("pushQueue", entries(5000));
+  assert.deepEqual([a.queueTooLarge, queue.length], [false, 5000]);
+  net.pipe.event("pushQueue", entries(5001));
+  assert.deepEqual([a.queueTooLarge, queue.length], [true, 0]);
+
+  await flush();
+  await cache.putLast(ME.id, "queue", entries(5001)); // stored by an earlier build
+  const later = await start({ cache });
+  await flush();
+  later.a.onQueueChange((q) => { queue = q; });
+  assert.deepEqual([later.a.queueTooLarge, queue.length], [true, 0]);
 });
 
 test("a page over the app's limit is answered at once and not cached", async () => {
