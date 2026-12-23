@@ -23,6 +23,7 @@ const ADD_ERRORS = {
   not_found: "No device with that name was found.",
   not_home_network: "That address isn't on your home network.",
   unreachable: "Nothing answered at that address.",
+  too_many: "The list is full. Remove a player first.",
   not_volumio: "The device at that address isn't a Volumio player.",
 };
 

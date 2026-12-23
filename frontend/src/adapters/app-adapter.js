@@ -10,14 +10,14 @@
  * LitNet (built by the app from its native plugin; a fake in the tests):
  *   openSocket(id)            -> { readyState, send(text), close(), addEventListener(type, fn) }:
  *                                the player's socket.io WebSocket, frames as they are
+ *                                It opens only once the device at the other end proved to be this
+ *                                player; taps, rest and art need that socket open
  *   tap(id, body)             -> { status, body }; rejects with code "not_sent" when nothing left
  *                                the phone, with anything else when no answer came
  *   rest(id, endpoint, data)  -> { status, body } of Volumio's pluginEndpoint
  *   artBase(id)               -> URL prefix the native layer serves this player's /albumart under
  *   art(id, ref, { signal })  -> Response for a player-relative art ref ("/albumart?…")
  *   clearArt()                -> forget every cached picture
- *                                Every operation first checks that the device is this player; when it
- *                                isn't, the socket closes and a tap is "not_sent"
  *   onPlayers(cb)             -> unsubscribe; cb([{ id, name, address, online, plugin, … }]) now and
  *                                on every change
  *
@@ -69,6 +69,9 @@ const OUTDATES = {
 // ("http://192.168.1.20:3000/albumart?…"): here it is the player-relative "/albumart?…" again.
 const HOSTED_ART = /"https?:\/\/[^"/]+(\/albumart["?])/g;
 
+// What the native layer puts in place of a message over its limit: ["litgui:tooLarge", event].
+const TOO_LARGE = '42["litgui:tooLarge",';
+
 export class AppAdapter extends VolumioAdapter {
   constructor() {
     super();
@@ -83,7 +86,9 @@ export class AppAdapter extends VolumioAdapter {
     this._lanes = new Map();        // lane -> promise of its last request
     this._asked = new Map();        // page request not answered yet -> its promise
     this._connection = 0;           // handshakes so far
-    this._missed = new Set();       // lanes whose latest request got no answer
+    this._missed = new Map();       // lane -> connection on which an answer went missing
+    this._missing = new Set();      // lanes whose latest request got no answer
+    this._queueTooLarge = false;    // the player's queue is over the app's limit, until it changes
     this._unanswered = "";          // key of the page the socket was last replaced for
     this._changes = 0;              // OUTDATES commands and cache clears so far
     this._stateReceived = false;    // the player's own state / queue arrived: the cached one is late
@@ -241,7 +246,16 @@ export class AppAdapter extends VolumioAdapter {
     super._onMessage(raw);
   }
 
+  /** The player's queue is too large for the app (its native layer left it out). */
+  get queueTooLarge() {
+    return this._queueTooLarge;
+  }
+
   _dispatchEvent(raw) {
+    if (raw.startsWith(TOO_LARGE)) {
+      this._onTooLarge(JSON.parse(raw.slice(2))[1]);
+      return;
+    }
     super._dispatchEvent(raw.replace(HOSTED_ART, '"$1'));
   }
 
@@ -278,8 +292,21 @@ export class AppAdapter extends VolumioAdapter {
     this._cache.putLast(this._playerId, "state", state);
   }
 
+  /** The player sent `event` with more than the app takes; the content was thrown away on arrival. */
+  _onTooLarge(event) {
+    if (event === "pushQueue") {
+      this._onPushQueue([]);
+      this._queueTooLarge = true;
+      this._notifyQueue(this._queue);
+    } else if (event === "pushBrowseLibrary") {
+      this._resolvePending("browseLibrary:browse", null);
+      this._resolvePending("browseLibrary:search", null);
+    }
+  }
+
   _onPushQueue(data) {
     this._queueReceived = true;
+    this._queueTooLarge = false;
     super._onPushQueue(data);
     this._cache.putLast(this._playerId, "queue", this._queue);
   }
@@ -296,7 +323,8 @@ export class AppAdapter extends VolumioAdapter {
     if (PAGES[name]) return this._page(name, data);
     if (name === "plugin_endpoint") return super.call(name, data);
     if (name === "queue_get") {
-      return this._handshakeComplete ? super.call(name, data) : { response: { queue: this._queue } };
+      // A queue that is too large isn't asked for again: the player sends it when it changes.
+      return this._handshakeComplete && !this._queueTooLarge ? super.call(name, data) : { response: { queue: this._queue } };
     }
     if (!this._handshakeComplete) {
       this.onOfflineAction?.();
@@ -351,9 +379,10 @@ export class AppAdapter extends VolumioAdapter {
   async _fetchInLane(name, data, lane) {
     const connection = this._connection;
     const changes = this._changes;
-    this._missed.delete(lane);
+    const owed = this._missed.get(lane) === connection;
+    this._missing.delete(lane);
     const result = await super.call(name, data);
-    if (this._missed.has(lane)) {
+    if (this._missing.has(lane)) {
       // Its answer may still come, and would be taken for the next request's: drop this socket.
       if (this._connection === connection && this._handshakeComplete && lane.startsWith("browseLibrary")) {
         this._unanswered = PAGES[name](data);
@@ -361,7 +390,8 @@ export class AppAdapter extends VolumioAdapter {
       }
       return { ...result, missed: true };
     }
-    if (this._changes !== changes) return result;
+    // On a lane that still owes an answer this one may be the late one.
+    if (owed || this._changes !== changes) return result;
     this._cache.putPage(this._playerId, PAGES[name](data), result);
     return { ...result, stored: JSON.stringify(result) };
   }
@@ -375,8 +405,12 @@ export class AppAdapter extends VolumioAdapter {
   }
 
   async _emitAndWait(event, data, responseKey, timeoutMs) {
+    const connection = this._connection;
     const answer = await super._emitAndWait(event, data, responseKey, timeoutMs);
-    if (answer === null) this._missed.add(responseKey);
+    if (answer === null) {
+      this._missing.add(responseKey);
+      this._missed.set(responseKey, connection);
+    }
     return answer;
   }
 }

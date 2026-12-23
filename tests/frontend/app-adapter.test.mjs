@@ -18,7 +18,7 @@ globalThis.document = { visibilityState: "visible", addEventListener() {}, remov
 for (const level of ["info", "warn", "error"]) mock.method(console, level, () => {});
 
 const { AppAdapter, createAdapter } = await import("../../frontend/src/adapters/index.js");
-const { AppCache, LAST_MAX_BYTES, PAGE_TTL_MS } = await import("../../frontend/src/utils/app-cache.js");
+const { AppCache, IdbStore, LAST_MAX_BYTES, PAGE_TTL_MS } = await import("../../frontend/src/utils/app-cache.js");
 const { loadArt } = await import("../../frontend/src/utils/art-loader.js");
 const { playerStatus } = await import("../../frontend/src/components/app-players.js");
 
@@ -290,6 +290,58 @@ test("an answer that comes too late is never shown or cached as the next page's"
   assert.equal(titleOf((await cache.page(ME.id, "browse:next")).value), "next");
 });
 
+test("playlists that come too late are never stored as a later answer, until the next connection", async () => {
+  const { a, net, cache } = await connected();
+  a.call("playlist_list");
+  await flush();
+  mock.timers.tick(10_000);
+  await flush();
+  const next = a.call("playlist_list");
+  await flush();
+  net.pipe.event("pushListPlaylist", ["the late one"]);
+  await next;
+  await flush();
+  assert.equal(await cache.page(ME.id, "playlists"), null);
+
+  net.pipe.drop();
+  await flush();
+  mock.timers.tick(5_000);
+  await flush();
+  net.pipe.accept();
+  const again = a.call("playlist_list");
+  await flush();
+  net.pipe.event("pushListPlaylist", ["now"]);
+  await again;
+  await flush();
+  assert.ok(await cache.page(ME.id, "playlists"));
+});
+
+test("a queue over the app's limit: said so, not asked for again until the player sends it anew", async () => {
+  const { a, net, cache } = await connected();
+  net.pipe.event("pushQueue", [{ title: "q1" }]);
+  let queue;
+  a.onQueueChange((q) => { queue = q; });
+  const asked = net.pipe.asked("getQueue");
+  net.pipe.event("litgui:tooLarge", "pushQueue");
+  await flush();
+  assert.deepEqual([a.queueTooLarge, queue], [true, []]);
+  assert.deepEqual((await a.call("queue_get")).response.queue, []);
+  assert.equal(net.pipe.asked("getQueue"), asked);
+  assert.deepEqual((await cache.last(ME.id, "queue")).value, [], "the older one isn't shown offline either");
+  net.pipe.event("pushQueue", [{ title: "q2" }]);
+  assert.deepEqual([a.queueTooLarge, queue.length], [false, 1]);
+});
+
+test("a page over the app's limit is answered at once and not cached", async () => {
+  const { a, net, cache } = await connected();
+  const asked = a.call("browse", { uri: "x" });
+  await flush();
+  net.pipe.event("litgui:tooLarge", "pushBrowseLibrary");
+  assert.equal(titleOf(await asked), undefined);
+  await flush();
+  assert.equal(await cache.page(ME.id, "browse:x"), null);
+});
+
 test("clear cache: an answer asked for before it is not kept, one asked for after it is", async () => {
   const { a, net, cache } = await connected();
   const before = a.call("browse", { uri: "x" });
@@ -423,7 +475,7 @@ test("cache: pages expire after 7 days, the last state doesn't", async () => {
 
 test("cache: over the limit the least recently used pages go, never the last state", async () => {
   const store = new MemoryStore();
-  const cache = new AppCache(store, { maxBytes: 250 });
+  const cache = new AppCache(store, { maxBytes: 350 });
   const text = "x".repeat(98); // 100 bytes of JSON
   await cache.putLast("p", "state", text);
   for (const k of ["a", "b"]) { await cache.putPage("p", k, text); mock.timers.tick(1); }
@@ -434,6 +486,62 @@ test("cache: over the limit the least recently used pages go, never the last sta
   assert.deepEqual(await left(cache), [true, false, true]);
   assert.ok(await cache.last("p", "state"));
   assert.deepEqual(await left(new AppCache(store)), [true, false, true], "the same after a restart");
+});
+
+test("cache: snapshots count too; those of players not used for longest go once no page is left", async () => {
+  const store = new MemoryStore();
+  const cache = new AppCache(store, { maxBytes: 250 });
+  const text = "x".repeat(98);
+  await cache.putPage("a", "browse:x", text);
+  for (const p of ["a", "b", "c"]) { mock.timers.tick(1); await cache.putLast(p, "queue", text); }
+  assert.equal(await cache.page("a", "browse:x"), null);
+  const left = await Promise.all(["a", "b", "c"].map((p) => cache.last(p, "queue")));
+  assert.deepEqual(left.map(Boolean), [false, true, true]);
+  assert.equal([...store.t.values()].reduce((n, b) => n + b.length, 0), 200);
+});
+
+test("cache: a flood of states is written one at a time, the newest last; a clear drops what waits", async () => {
+  const store = new MemoryStore();
+  let writes = 0;
+  let finish;
+  const put = store.put;
+  store.put = async (m, b) => { writes++; await new Promise((r) => { finish = r; }); return put.call(store, m, b); };
+  const cache = new AppCache(store);
+  for (let i = 0; i < 1000; i++) cache.putLast("p", "state", i);
+  await flush();
+  assert.equal(writes, 1);
+  finish();
+  await flush();
+  finish();
+  await flush();
+  assert.equal(writes, 2);
+  assert.equal((await cache.last("p", "state")).value, 999);
+
+  cache.putLast("p", "state", "a");
+  await flush();
+  cache.putLast("p", "state", "b");
+  const cleared = cache.clearPlayer("p");
+  finish();
+  await cleared;
+  await flush();
+  assert.equal(writes, 3);
+});
+
+test("cache: another version's database is emptied, not read", async () => {
+  const stores = new Set(["pages", "meta"]);
+  const db = { get objectStoreNames() { return [...stores]; }, deleteObjectStore: (n) => stores.delete(n),
+    createObjectStore: (n) => { assert.ok(!stores.has(n)); stores.add(n); } };
+  globalThis.indexedDB = { open(name, version) {
+    const req = { result: db };
+    queueMicrotask(() => { if (version > 1) req.onupgradeneeded(); req.onsuccess(); });
+    return req;
+  } };
+  try {
+    await new IdbStore()._db();
+  } finally {
+    delete globalThis.indexedDB;
+  }
+  assert.deepEqual([...stores], ["meta", "bytes"]);
 });
 
 test("cache: the limit counts bytes, not characters", async () => {

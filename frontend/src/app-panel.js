@@ -15,7 +15,7 @@
 
 import { LitElement, html, css } from "lit";
 import { keyed } from "lit/directives/keyed.js";
-import "./volumio-panel.js";
+import { appHistoryKey } from "./volumio-panel.js";
 import "./components/app-players.js";
 import { AppCache } from "./utils/app-cache.js";
 import { safeGet, safeSet, safeRemove } from "./utils/storage-utils.js";
@@ -138,6 +138,7 @@ export class LitguiApp extends LitElement {
   async _onRemove(e) {
     const { id } = e.detail;
     if (safeGet(LAST_PLAYER_KEY) === id) safeRemove(LAST_PLAYER_KEY);
+    safeRemove(appHistoryKey(id));
     await Promise.all([this.litnet.removePlayer(id), this.cache.clearPlayer(id)]);
   }
 }

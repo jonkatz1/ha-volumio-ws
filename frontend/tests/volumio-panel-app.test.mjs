@@ -4,7 +4,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import "../src/volumio-panel.js";
-import { bare } from "./helpers/fake-hass.mjs";
+import "../src/app-panel.js";
+import { bare, storage } from "./helpers/fake-hass.mjs";
 
 const Panel = customElements.get("volumio-panel");
 
@@ -153,4 +154,33 @@ test("the stock interface switch: not offered in the app, and never leaves its p
 test("album art goes through the HA proxy in HA only", () => {
   assert.equal(panel({ _mode: "ha", _activeDeviceId: "entry" })._artEntryId, "entry");
   assert.equal(panel({ _mode: "app", _activeDeviceId: "uuid" })._artEntryId, "");
+});
+
+test("history is the player's own and goes with it", async () => {
+  storage.reset();
+  const open = (playerId) => {
+    const p = panel({ _history: [], appPlayer: { litnet: {}, playerId, cache: {} }, addEventListener() {}, removeEventListener() {} });
+    p._adapter.connect = async () => {};
+    p._connectApp();
+    return p;
+  };
+  open("a")._recordHistory({ title: "Song of A", uri: "a-uri", state: "playing", source: "qobuz" });
+  assert.deepEqual(open("b")._history, []);
+  assert.deepEqual(open("a")._history.map((h) => h.uri), ["a-uri"]);
+
+  open("b")._recordHistory({ title: "Song of B", uri: "b-uri", state: "playing", source: "qobuz" });
+  const app = bare(customElements.get("litgui-app"), { litnet: { async removePlayer() {} }, cache: { async clearPlayer() {} } });
+  await app._onRemove({ detail: { id: "a" } });
+  assert.deepEqual([open("a")._history, open("b")._history.map((h) => h.uri)], [[], ["b-uri"]]);
+});
+
+test("a queue the app can't take says so instead of looking empty", () => {
+  const text = (v) => (v?.strings ? v.strings.reduce((s, x, i) => s + x + text(v.values[i]), "") : Array.isArray(v) ? v.map(text).join("") : ["string", "number"].includes(typeof v) ? String(v) : "");
+  const p = panel({ _queue: [], _queueSaveOpen: false, _queueConfirmClear: false });
+  p._adapter.getVolumioUrl = () => "";
+  assert.match(text(p._renderQueuePanel()), /0 tracks/);
+  p._adapter.queueTooLarge = true;
+  const shown = text(p._renderQueuePanel());
+  assert.match(shown, /Queue too large to show/);
+  assert.doesNotMatch(shown, /0 tracks|Queue is empty/);
 });

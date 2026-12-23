@@ -58,6 +58,21 @@ function serviceLabel(service) {
   return SERVICE_DISPLAY[service] || service.charAt(0).toUpperCase() + service.slice(1);
 }
 
+const HISTORY_KEY = "volumio-ws-history";
+
+/** The phone app keeps a history per player: an entry is replayed on the player it was heard on. */
+export const appHistoryKey = (playerId) => `${HISTORY_KEY}:${playerId}`;
+
+/** Corrupt-data resilient (issue #40). */
+function readHistory(key) {
+  try {
+    const parsed = JSON.parse(safeGet(key, "[]"));
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
 class VolumioPanel extends LitElement {
   static get properties() {
     return {
@@ -808,13 +823,8 @@ class VolumioPanel extends LitElement {
     // Favorites state
     this._favoritesItems = [];
     this._favoritesLoading = false;
-    // History state — corrupt-data resilient (issue #40)
-    try {
-      const parsed = JSON.parse(safeGet("volumio-ws-history", "[]"));
-      this._history = Array.isArray(parsed) ? parsed : [];
-    } catch {
-      this._history = [];
-    }
+    this._historyKey = HISTORY_KEY;
+    this._history = readHistory(this._historyKey);
     // Settings state
     this._settingClickAction = safeGet("volumio-default-click", "play_now");
     this._settingQueueThumbnails = safeGet("volumio-queue-thumbnails") !== "false";
@@ -954,6 +964,8 @@ class VolumioPanel extends LitElement {
 
   _connectApp() {
     const { litnet, playerId, cache } = this.appPlayer;
+    this._historyKey = appHistoryKey(playerId);
+    this._history = readHistory(this._historyKey);
     this._adapter.onPlayerSelect = (id) =>
       this.dispatchEvent(new CustomEvent("litgui-app-player", { bubbles: true, composed: true, detail: { id } }));
     this._adapter.onOfflineAction = () => this._showToast("Player offline");
@@ -1576,7 +1588,7 @@ class VolumioPanel extends LitElement {
       <div class="queue-panel">
         <div class="queue-header">
           <span class="queue-title">Queue</span>
-          <span class="queue-count">${this._queue.length} track${this._queue.length !== 1 ? "s" : ""}</span>
+          <span class="queue-count">${this._adapter.queueTooLarge ? "" : `${this._queue.length} track${this._queue.length !== 1 ? "s" : ""}`}</span>
           <div class="queue-actions">
             ${this._mode === "app" ? "" : html`<button class="queue-clear-btn queue-ai-btn" @click=${this._onAiOpen} title="AI playlists">
               <litgui-icon icon="mdi:creation"></litgui-icon><span>AI</span>
@@ -1611,7 +1623,9 @@ class VolumioPanel extends LitElement {
           </div>
         ` : ""}
         <div class="queue-list">
-          ${this._queue.length === 0
+          ${this._adapter.queueTooLarge
+            ? html`<div class="queue-empty-state" role="status">Queue too large to show</div>`
+            : this._queue.length === 0
             ? html`
               <div class="queue-empty-state">
                 <litgui-icon icon="mdi:playlist-music-outline"></litgui-icon>
@@ -2821,17 +2835,17 @@ class VolumioPanel extends LitElement {
     }
 
     this._history = history;
-    if (!safeSet("volumio-ws-history", JSON.stringify(history))) {
+    if (!safeSet(this._historyKey, JSON.stringify(history))) {
       // localStorage may be full — trim and retry (silent on second failure)
       history = history.slice(0, 250);
       this._history = history;
-      safeSet("volumio-ws-history", JSON.stringify(history));
+      safeSet(this._historyKey, JSON.stringify(history));
     }
   }
 
   _onHistoryClear() {
     this._history = [];
-    safeRemove("volumio-ws-history");
+    safeRemove(this._historyKey);
     this._showToast("History cleared");
   }
 

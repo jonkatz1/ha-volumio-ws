@@ -1,10 +1,10 @@
 /**
  * Offline cache of the phone app (P9-DESIGN §6): what the panel shows before the player answers and
  * while it can't be reached. Per player (Volumio UUID):
- *   - pages (browse, playlists, favourites, search, sources): 7-day TTL, 20 MB together, the least
- *     recently used go first;
- *   - the last state and the last queue: overwritten on every push, no TTL, outside the 20 MB, at
- *     most 2 MB each (a larger one is not kept).
+ *   - pages (browse, playlists, favourites, search, sources): 7-day TTL;
+ *   - the last state and the last queue: overwritten on every push, no TTL, at most 2 MB each (a larger
+ *     one is not kept).
+ * All of it together stays within 20 MB: the least recently used pages go first, then snapshots.
  * Everything here is best effort: a storage failure reads as "not cached".
  *
  * The store (IndexedDB in the app, a Map in tests) keeps two records per entry: its meta
@@ -12,7 +12,7 @@
  */
 
 export const PAGE_TTL_MS = 7 * 24 * 3600 * 1000;
-export const PAGES_MAX_BYTES = 20 * 1024 * 1024;
+export const CACHE_MAX_BYTES = 20 * 1024 * 1024;
 export const LAST_MAX_BYTES = 2 * 1024 * 1024;
 
 const encoder = new TextEncoder();
@@ -20,9 +20,10 @@ const decoder = new TextDecoder();
 const id = (player, key) => `${player}\n${key}`;
 
 export class AppCache {
-  constructor(store = new IdbStore(), { maxBytes = PAGES_MAX_BYTES } = {}) {
+  constructor(store = new IdbStore(), { maxBytes = CACHE_MAX_BYTES } = {}) {
     this._store = store;
     this._maxBytes = maxBytes;
+    this._pending = new Map(); // k -> the newest snapshot, while an older one is being written
     this._meta = null; // Promise<Map<k, meta>>: the store's metas, read once
   }
 
@@ -41,8 +42,17 @@ export class AppCache {
     return this._read(id(player, `last:${what}`));
   }
 
-  putLast(player, what, value) {
-    return this._write(player, `last:${what}`, value, true);
+  /** One write at a time per snapshot: of those pushed meanwhile only the newest is kept. */
+  async putLast(player, what, value) {
+    const k = id(player, `last:${what}`);
+    const busy = this._pending.has(k);
+    this._pending.set(k, { value });
+    if (busy) return;
+    for (let next = this._pending.get(k); next; next = this._pending.get(k)) {
+      this._pending.set(k, null);
+      await this._write(player, `last:${what}`, next.value, true);
+    }
+    this._pending.delete(k);
   }
 
   /** Forget a player's pages whose key starts with one of `prefixes`. */
@@ -51,11 +61,18 @@ export class AppCache {
   }
 
   clearPlayer(player) {
+    this._skipPending((k) => k.startsWith(id(player, "")));
     return this._delete((m) => m.player === player);
   }
 
   clear() {
+    this._skipPending(() => true);
     return this._delete(() => true);
+  }
+
+  /** A snapshot still waiting to be written is from before the clear. */
+  _skipPending(match) {
+    for (const k of this._pending.keys()) if (match(k)) this._pending.set(k, null);
   }
 
   _metas() {
@@ -69,10 +86,8 @@ export class AppCache {
       if (!meta) return null;
       const bytes = await this._store.bytes(k);
       if (bytes === undefined) return null;
-      if (!meta.last) {
-        meta.used = Date.now();
-        this._store.touch(meta).catch(() => {});
-      }
+      meta.used = Date.now();
+      this._store.touch(meta).catch(() => {});
       return { value: JSON.parse(decoder.decode(bytes)), at: meta.at };
     } catch {
       return null;
@@ -92,19 +107,20 @@ export class AppCache {
       }
       metas.set(meta.k, meta);
       await this._store.put(meta, bytes);
-      if (!last) await this._evict(metas);
+      await this._evict(metas, meta);
     } catch {
       // best effort
     }
   }
 
-  async _evict(metas) {
-    const pages = [...metas.values()].filter((m) => !m.last);
-    let total = pages.reduce((n, m) => n + m.size, 0);
+  /** Down to the limit: pages first, then the states and queues of players not used for longest. */
+  async _evict(metas, latest) {
+    let total = 0;
+    for (const m of metas.values()) total += m.size;
     if (total <= this._maxBytes) return;
-    pages.sort((a, b) => a.used - b.used);
+    const order = [...metas.values()].filter((m) => m !== latest).sort((a, b) => a.last - b.last || a.used - b.used);
     const gone = [];
-    for (const m of pages) {
+    for (const m of order) {
       if (total <= this._maxBytes) break;
       total -= m.size;
       gone.push(m.k);
@@ -129,10 +145,13 @@ export class AppCache {
 export class IdbStore {
   _db() {
     this._opening ??= new Promise((resolve, reject) => {
-      const req = indexedDB.open("litgui-cache", 1);
+      const req = indexedDB.open("litgui-cache", 2);
       req.onupgradeneeded = () => {
-        req.result.createObjectStore("meta", { keyPath: "k" });
-        req.result.createObjectStore("bytes");
+        // It is only a cache: another version's content is dropped, not converted.
+        const db = req.result;
+        for (const name of [...db.objectStoreNames]) db.deleteObjectStore(name);
+        db.createObjectStore("meta", { keyPath: "k" });
+        db.createObjectStore("bytes");
       };
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error);
