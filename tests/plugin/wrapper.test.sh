@@ -1324,16 +1324,12 @@ case_r5_upgrade_legacy_differs_or_missing() {
 case_r5_take_code_normalisation() {
   local got
   local tk='source "$WRAPPER"; eval "$WRAPPER_PATHS"; API_BASE="$BASE"'
-  got="$(eval "$tk"; printf 'origin %s\n ab-cd 12\n' "$BASE" > "$PAIR_DIR/code"; take_code; printf '%s' "$CODE_IN")"
-  check "drop ' ab-cd 12' -> ABCD12" test "$got" = ABCD12
-  got="$(eval "$tk"; printf 'origin %s\n%033d\n' "$BASE" 0 > "$PAIR_DIR/code"; take_code; printf '[%s|%s]' "$CODE_IN" "$CODE_DROP")"
-  check "33 alphanumerics -> invalid" test "$got" = "[|invalid]"
-  got="$(eval "$tk"; { printf 'origin %s\nABCD12' "$BASE"; head -c 500 /dev/zero | tr '\0' -; } > "$PAIR_DIR/code"; take_code; printf '[%s|%s]' "$CODE_IN" "$CODE_DROP")"
-  check "drop over 512 bytes -> invalid (no truncation)" test "$got" = "[|invalid]"
   got="$(eval "$tk"; ln -s "origin $BASE"$'\n ab-cd 12' "$PAIR_DIR/code"; take_code; printf '[%s|%s]' "$CODE_IN" "$CODE_DROP")"
-  check "link drop ' ab-cd 12' -> ABCD12" test "$got" = "[ABCD12|]"
-  got="$(eval "$tk"; ln -s "origin $BASE"$'\n'"$(printf 'A%.0s' {1..600})" "$PAIR_DIR/code"; take_code; printf '[%s|%s]' "$CODE_IN" "$CODE_DROP")"
-  check "link drop over 512 bytes -> invalid (no truncation)" test "$got" = "[|invalid]"
+  check "drop ' ab-cd 12' -> ABCD12" test "$got" = "[ABCD12|]"
+  got="$(eval "$tk"; ln -s "origin $BASE"$'\n'"$(printf %033d 0)" "$PAIR_DIR/code"; take_code; printf '[%s|%s]' "$CODE_IN" "$CODE_DROP")"
+  check "33 alphanumerics -> invalid" test "$got" = "[|invalid]"
+  got="$(eval "$tk"; ln -s "origin $BASE"$'\nABCD12'"$(printf -- '-%.0s' {1..500})" "$PAIR_DIR/code"; take_code; printf '[%s|%s]' "$CODE_IN" "$CODE_DROP")"
+  check "drop over 512 bytes -> invalid (no truncation)" test "$got" = "[|invalid]"
   # volumio owns the drop dir: a link to another file must not leak that file
   printf 'origin %s\nSECRET12\n' "$BASE" > "$T/victim"
   got="$(eval "$tk"; ln -s "$T/victim" "$PAIR_DIR/code"; take_code; printf '[%s|%s]' "$CODE_IN" "$CODE_DROP")"
@@ -1607,14 +1603,16 @@ case_r7_drop_tag_checked() {
   check "tag naming this API base: pairs" wait_for 30 eval 'cf_starts_at_least 1 && state_is running'
 }
 
-# After an update Volumio keeps running the old index.js (which drops an
-# ordinary file) until Volumio restarts: pairing still works.
+# An older plugin still loaded in Volumio drops an ordinary file, tagged
+# for this origin: deleted, never read or sent.
 case_t73_drop_file_from_running_old_plugin() {
   ctl code '{"code":"OLDP1234","name":"Den"}' > /dev/null
   start_wrapper
   check "idle" wait_for 20 state_is idle
   DROP_FILE=1 drop_code OLDP1234
-  check "pairs; the file is consumed" wait_for 30 eval 'cf_starts_at_least 1 && state_is running && no_drop'
+  check "deleted, asked to enter it again" wait_for 20 eval 'state_is error && no_drop'
+  command sleep 1
+  check "nothing sent" test "$(total_reqs)" = 0
 }
 
 case_r7_first_start_untagged_queued_code() {
@@ -1624,7 +1622,7 @@ case_r7_first_start_untagged_queued_code() {
   printf 'QUEU5678\n' > "$T/pair/code"
   ctl code '{"code":"QUEU5678","name":"Den"}' > /dev/null
   start_wrapper
-  check "untagged queued code discarded at first start" wait_for 20 eval 'log_has "untagged pairing code" && state_is error && [ ! -e "$T/pair/code" ]'
+  check "queued file discarded at first start" wait_for 20 eval 'state_is idle && no_drop'
   command sleep 1
   check "nothing sent" test "$(total_reqs)" = 0
 }
@@ -2603,6 +2601,21 @@ case_t73_ai_old_file_removed_at_start() {
   check "old token file and old temp file removed, no server answer" wait_for 20 eval 'log_has "challenge unavailable" && ai_file_absent && no_ai_temp'
 }
 
+# The purge also runs on a paired start, which never polls for a code.
+case_t73_old_pairing_files_removed_when_paired() {
+  pair_running || { bad "setup pair"; return; }
+  stop_wrapper
+  echo old > "$T/pair/code"; echo old > "$T/pair/.code.12.abcdef"
+  start_wrapper
+  check "running, both files gone" wait_for 30 eval 'state_is running && ai_file_valid && [ -z "$(ls -A "$T/pair")" ]'
+}
+
+case_t73_unremovable_secret_file_disables_ai() {
+  mkdir -p "$T/pair/.code.12.abcdef/x"
+  pair_running || { bad "tunnel did not start"; return; }
+  check "logged once, nothing published, tunnel runs" eval '[ "$(grep -c "secret-files-not-removed -- AI playlists disabled" "$T/wrapper.log")" = 1 ] && ai_file_absent && tunnel_ok'
+}
+
 case_t73_ai_exit_trap_before_first_fetch() {
   WRAPPER_EXTRA='eval "origf_$(declare -f fetch_token)"; fetch_token() { [ -s "$T/trap.at.fetch" ] || trap -p EXIT > "$T/trap.at.fetch"; origf_fetch_token; }'
   pair_running || { bad "setup pair"; return; }
@@ -2787,6 +2800,8 @@ ALL_CASES=(
   t73_ai_dir_not_writable
   t73_ai_rename_fails
   t73_ai_old_file_removed_at_start
+  t73_old_pairing_files_removed_when_paired
+  t73_unremovable_secret_file_disables_ai
   t73_drop_file_from_running_old_plugin
   t73_ai_exit_trap_before_first_fetch
   t73_ai_clear_paths

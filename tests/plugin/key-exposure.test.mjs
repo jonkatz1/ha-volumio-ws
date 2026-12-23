@@ -233,8 +233,9 @@ test("pairing code: no route returns it; the wrapper receives it", withPlayer(as
   assert.deepEqual(fs.readdirSync(p.pairDir), []);
 }));
 
-test(`pairing code: the ${OLD_REV} plugin's drop is returned by the routes; the new wrapper still takes it`, withPlayer(async (p) => {
+test(`pairing code: the ${OLD_REV} plugin's drop is returned by the routes; the new wrapper deletes it unread`, withPlayer(async (p) => {
   await pair("old", p, "PAIR1234");
   assert.notDeepEqual(await p.leaks("var/lib/litgui-pair", ["PAIR1234"]), []);
-  assert.equal(takeCode(p), "PAIR1234|");
+  assert.equal(takeCode(p), "|untagged");
+  assert.deepEqual(fs.readdirSync(p.pairDir), []);
 }));

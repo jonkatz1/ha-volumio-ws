@@ -406,6 +406,22 @@ test("pair: client-sent origin must match the snapshot (stale -> 409; same -> 20
   }
 });
 
+test("pair: a link that can't be created -> 500; the log names the error code, never the pairing code", async () => {
+  setStatus("idle");
+  const { pairDir: dir, logger } = controller;
+  const lines = [];
+  controller.pairDir = path.join(scratch, "no-such-dir");
+  controller.logger = { ...logger, warn: (m) => lines.push(m) };
+  try {
+    const r = await pair("localhost", "application/json", '{"code":"SECRET99"}');
+    assert.equal(r.status, 500, r.body);
+    assert.deepEqual(lines, ["[LitGUI] Could not write pairing code (ENOENT)"]);
+  } finally {
+    Object.assign(controller, { pairDir: dir, logger });
+    setStatus(null);
+  }
+});
+
 test("pair: a failed publish (rename blocked) -> 500 and no temp file left", async () => {
   setStatus("idle");
   fs.mkdirSync(path.join(pairDir, "code", "blocker"), { recursive: true });

@@ -507,11 +507,19 @@ AI_LINK_PERL='my ($tmp, $dst) = @ARGV; local $/; my $text = <STDIN>;
 symlink($text, $tmp) or exit 1;
 rename($tmp, $dst) or do { unlink $tmp; exit 1 };'
 
-# At start: nothing an earlier run left stays, in particular not the
-# ordinary (web-readable) token file or temp file of an older wrapper.
-ai_reset() {
-  rm -f -- "$AI_DIR"/.token.* 2>/dev/null || true
-  ai_clear
+# First thing at every start, paired or not: remove every AI token entry
+# an earlier run left, and every pairing drop that is not a link (an
+# older plugin wrote ordinary, web-readable files; a queued link is
+# kept). Anything that cannot be removed disables AI for this run.
+secrets_purge() {
+  local p left=""
+  for p in "$AI_TOKEN_FILE" "$AI_DIR"/.token.* "$PAIR_DIR/code" "$PAIR_DIR"/.code.*; do
+    if [[ "$p" == "$PAIR_DIR"/* ]] && [ -L "$p" ]; then continue; fi
+    rm -f -- "$p" 2>/dev/null || true
+    if [ -e "$p" ] || [ -L "$p" ]; then left=1; fi
+  done
+  if [ -n "$left" ]; then ai_disable secret-files-not-removed; fi
+  return 0
 }
 
 # After json_parse of a token 200 (the AI keys requested): publish the
@@ -1230,9 +1238,8 @@ sleep_capped() {
 # Read and consume the pairing-code drop. It is the target text of a
 # symlink, like the AI token (ai_write): a code readable through Volumio's
 # web server lets a LAN caller claim it for a device of their own. The
-# link is read with readlink, never followed. An ordinary file is still
-# taken: after an update Volumio keeps running the old index.js, which
-# writes one, until Volumio restarts.
+# link is read with readlink, never followed. Anything else there (an
+# older plugin's file) is deleted unread and counts as untagged.
 # T72: the drop is "origin <api-base>\n<code>" (index.js tags it with
 # the API base it was entered for). A tag other than API_BASE byte for
 # byte (CODE_DROP=origin) or no tag at all (CODE_DROP=untagged: a
@@ -1244,20 +1251,16 @@ sleep_capped() {
 # ASCII [A-Za-z0-9], then ASCII-uppercase; valid iff 1-32 characters.
 # A drop over 512 bytes is invalid (CODE_IN="", CODE_DROP=invalid).
 take_code() {
-  local size content first
+  local content="" first
   CODE_IN=""; CODE_DROP=""
   if [ -L "$PAIR_DIR/code" ]; then
+    # (readlink fails, and reads nothing, if the link was just replaced by a file)
     content="$(readlink -- "$PAIR_DIR/code")" || content=""
-    size="${#content}"
-  elif [ -f "$PAIR_DIR/code" ]; then
-    size="$(wc -c < "$PAIR_DIR/code")" || size=513
-    content=""
-    if [ "$size" -le 512 ]; then content="$(head -c 512 "$PAIR_DIR/code" 2>/dev/null)" || content=""; fi
-  else
+  elif [ ! -e "$PAIR_DIR/code" ]; then
     return 1
   fi
-  rm -f "$PAIR_DIR/code"
-  if [ "$size" -gt 512 ]; then CODE_DROP=invalid; return 0; fi
+  rm -f -- "$PAIR_DIR/code" 2>/dev/null || return 1
+  if [ "${#content}" -gt 512 ]; then CODE_DROP=invalid; return 0; fi
   first="${content%%$'\n'*}"
   if [ "$first" = "$content" ] || [[ "$first" != "origin "* ]]; then CODE_DROP=untagged; return 0; fi
   if [ "${first#origin }" != "$API_BASE" ]; then CODE_DROP=origin; return 0; fi
@@ -1853,6 +1856,7 @@ supervise() {
 }
 
 main() {
+  secrets_purge
   # Non-pairable until this run has decided (status.json survives
   # restarts, so a stale idle/error must not let /api/pair accept a code
   # before a pending claim is resumed).
@@ -1861,7 +1865,6 @@ main() {
   rm -rf -- "$RUN_DIR"/.http.* "$RUN_DIR"/.sig.* 2>/dev/null || true
   # T73 §4.2: the AI token never outlives this process (before the first fetch).
   trap 'ai_clear || true' EXIT
-  ai_reset
   ensure_cloudflared
   load_api_base
   check_origin

@@ -464,9 +464,8 @@ ControllerLitGUI.prototype._startExpress = function () {
     try {
       writePairCode(self.pairDir, status.origin, code);
     } catch (e) {
-      self.logger.warn(
-        '[LitGUI] Could not write pairing code: ' + (e && e.message ? e.message : e)
-      );
+      // Never the exception text: a symlink error quotes the link's target, which is the code.
+      self.logger.warn('[LitGUI] Could not write pairing code (' + ((e && e.code) || 'unknown error') + ')');
       return res.status(500).json({ error: 'could not write pairing code' });
     }
     res.status(200).json({ accepted: true });
