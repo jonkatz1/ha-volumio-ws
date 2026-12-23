@@ -914,16 +914,9 @@ export class VolumioAdapter {
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), ms);
     try {
-      const req = await this._tapRequest(body, ctl.signal);
-      if (!req) return { outcome: "retry_not_delivered" };
-      const [url, init] = req;
-      const resp = await fetch(url, { ...init, cache: "no-store", signal: ctl.signal });
-      let answer = null;
-      try {
-        answer = await resp.json();
-      } catch {
-        // not JSON
-      }
+      const resp = await this._tapSend(body, ctl.signal);
+      if (!resp) return { outcome: "retry_not_delivered" };
+      const answer = resp.answer;
       if (resp.status === 200 && answer && answer.id === body.id && DEVICE_OUTCOMES.has(answer.outcome)) {
         if (answer.outcome === "refused" && answer.reason === "busy") return { outcome: "retry_busy" };
         const st = answer.state;
@@ -936,6 +929,25 @@ export class VolumioAdapter {
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  /**
+   * One tap request on the wire. Resolves { status, answer } (answer null when the body is not
+   * JSON) or null when nothing was sent; rejects when no answer came. Subclass override point (P9-A:
+   * the phone app sends it natively).
+   */
+  async _tapSend(body, signal) {
+    const req = await this._tapRequest(body, signal);
+    if (!req) return null;
+    const [url, init] = req;
+    const resp = await fetch(url, { ...init, cache: "no-store", signal });
+    let answer = null;
+    try {
+      answer = await resp.json();
+    } catch {
+      // not JSON
+    }
+    return { status: resp.status, answer };
   }
 
   /**
@@ -1051,11 +1063,7 @@ export class VolumioAdapter {
    */
   async _fetchPluginEndpoint(endpoint, data) {
     try {
-      const resp = await fetch(`${this._baseUrl}/api/v1/pluginEndpoint`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ endpoint, data }),
-      });
+      const resp = await this._rest(endpoint, data);
       if (!resp.ok) {
         // T70: in cloud mode a 401 means the device-host cookie/session ended.
         if (resp.status === 401 && this.onUnauthorized) this.onUnauthorized();
@@ -1068,6 +1076,18 @@ export class VolumioAdapter {
     } catch {
       return null;
     }
+  }
+
+  /**
+   * POST /api/v1/pluginEndpoint {endpoint, data}. Resolves a Response (or the same { ok, status,
+   * json() } surface); rejects on a network failure. Subclass override point (P9-A).
+   */
+  _rest(endpoint, data) {
+    return fetch(`${this._baseUrl}/api/v1/pluginEndpoint`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ endpoint, data }),
+    });
   }
 
   async fetchArtistBio(artistName) {
@@ -1217,7 +1237,7 @@ export class VolumioAdapter {
       const url = this._wsUrl();
       let ws;
       try {
-        ws = new WebSocket(url);
+        ws = this._newSocket(url);
       } catch (err) {
         reject(err);
         return;
@@ -1284,6 +1304,14 @@ export class VolumioAdapter {
         this._handleConnectionLost(after !== null && code !== 4401 && code !== 4503 ? after : undefined);
       });
     });
+  }
+
+  /**
+   * The socket itself: a WebSocket, or an object with the same readyState / send / close /
+   * addEventListener surface. Subclass override point (P9-A).
+   */
+  _newSocket(url) {
+    return new WebSocket(url);
   }
 
   _onMessage(raw) {
