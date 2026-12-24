@@ -8,7 +8,7 @@
  *   player: string - only this player, or "" for all of them
  */
 import { LitElement, html, css } from "lit";
-import { NOT_STORED, NOT_TOLD, STARTED_OVER, linkView, needsRelink, remoteProblem, remoteStatus } from "../utils/remote-access.js";
+import { NOT_STORED, NOT_TOLD, OLD_PHONE, STARTED_OVER, linkView, needsRelink, remoteProblem, remoteStatus } from "../utils/remote-access.js";
 
 const BUTTONS = { link: "Link this phone", code: "Enter code", retry: "Try again", cancel: "Cancel", over: "Forget links…", forget: "Forget links", keep: "Keep them" };
 
@@ -138,6 +138,7 @@ export class LitguiAppRemote extends LitElement {
       ${shown.map((p) => this._renderPlayer(p))}
       ${this._note ? html`<p class="error" role="alert">${this._note}</p>` : ""}
       <p class=${error ? "error" : ""} role="status">${text}</p>
+      ${this._progress.oldPhone ? html`<p class="error" role="alert">${OLD_PHONE}</p>` : ""}
       <div class="buttons">
         ${buttons.map((b, i) => html`<button class=${i ? "plain" : ""} @click=${() => this._onButton(b)}>${b === "link" && (error || linked.length) ? (error ? "Start again" : "Link players") : BUTTONS[b]}</button>`)}
       </div>
@@ -145,7 +146,7 @@ export class LitguiAppRemote extends LitElement {
   }
 
   _renderPlayer(p) {
-    const confirm = this._confirm === p.id;
+    const confirm = this._confirm === p.was;
     return html`
       <div class="row">
         <div class="text">
@@ -156,7 +157,7 @@ export class LitguiAppRemote extends LitElement {
         <button
           class="plain ${confirm ? "confirm" : ""}"
           aria-label="Unlink ${p.name}"
-          @click=${() => this._onUnlink(p.id)}
+          @click=${() => this._onUnlink(p.was)}
           @blur=${() => { this._confirm = ""; }}
         >${confirm ? "Unlink?" : "Unlink"}</button>
       </div>
@@ -174,6 +175,7 @@ export class LitguiAppRemote extends LitElement {
     else if (button === "link") litnet.link();
   }
 
+  /** `id`: the link's own name. The id the player gives itself could be another's by now. */
   async _onUnlink(id) {
     if (this._confirm !== id) {
       this._confirm = id;

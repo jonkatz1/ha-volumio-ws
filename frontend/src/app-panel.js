@@ -6,15 +6,14 @@
  * the contract is in adapters/app-adapter.js), plus here:
  *   startDiscovery() / stopDiscovery()   the player list is on screen: look for players, check them
  *   addManual(address)                   the one address the page may pass on; rejects with a `code`
- *   removePlayer(id) -> { unlinked }     a row from the home network just goes; one that is only a link is
- *                                        unlinked, as with unlink()
+ *   removePlayer(id)                     forgets a player found or added at home; its link stays
  * for remote access (components/app-remote.js; P9-DESIGN §2.2), where the codes and tokens never pass here:
  *   link()                               opens LitGUI's site in the browser; onLink tells, also when it can't
  *   typeCode()                           asks for the browser's code in a dialog of the phone's own
  *   retryLink() / cancelLink()
- *   onLink(cb) -> unsubscribe            cb({ phase, error, retry, startOver, players }) now and on every change
+ *   onLink(cb) -> unsubscribe            cb({ phase, error, retry, startOver, players, oldPhone }) now and on every change
  *   startOver() -> { done }              forgets every link, when onLink offers it (startOver)
- *   unlink(id) -> { unlinked }           false: the phone forgot the player, but LitGUI couldn't be told; rejects
+ *   unlink(was) -> { unlinked }          false: the phone forgot the player, but LitGUI couldn't be told; rejects
  *                                        when the phone couldn't store it, and still has the link
  * and `version`, and calls handleBack() for the phone's back button.
  *
@@ -25,7 +24,7 @@
 import { LitElement, html, css } from "lit";
 import { keyed } from "lit/directives/keyed.js";
 import { appHistoryKey } from "./volumio-panel.js";
-import "./components/app-players.js";
+import { isOnlyLink } from "./components/app-players.js";
 import { AppCache } from "./utils/app-cache.js";
 import { NOT_STORED, NOT_TOLD } from "./utils/remote-access.js";
 import { safeGet, safeSet, safeRemove } from "./utils/storage-utils.js";
@@ -186,10 +185,12 @@ export class LitguiApp extends LitElement {
 
   async _onRemove(e) {
     const { id } = e.detail;
-    const { was } = this._players.find((p) => p.id === id) || {};
+    const player = this._players.find((p) => p.id === id);
+    if (!player) return;
+    const { was } = player;
     try {
-      const { unlinked } = await this.litnet.removePlayer(id);
-      this._note = unlinked === false ? NOT_TOLD : "";
+      const done = await (isOnlyLink(player) ? this.litnet.unlink(was) : this.litnet.removePlayer(id));
+      this._note = done?.unlinked === false ? NOT_TOLD : "";
     } catch {
       this._note = NOT_STORED;
       return;

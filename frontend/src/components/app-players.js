@@ -32,6 +32,9 @@ const ADD_ERRORS = {
   not_volumio: "The device at that address isn't a Volumio player.",
 };
 
+/** Not found or added at home: this phone knows it by its link alone. */
+export const isOnlyLink = (p) => !!p.remote && !p.address;
+
 /** The line under a player's name. */
 export function playerStatus(p) {
   if (p.plugin === "none") return "Install LitGUI on this player";
@@ -256,6 +259,7 @@ class LitguiAppPlayers extends LitElement {
     const last = this.last.get(p.id);
     const track = last?.title ? [last.title, last.artist].filter(Boolean).join(" · ") : "";
     const confirm = this._confirm === p.id;
+    const word = isOnlyLink(p) ? "Unlink" : "Remove";
     return html`
       <li>
         <button class="open" ?disabled=${p.plugin !== "current"} @click=${() => this._emit("litgui-app-player", { id: p.id })}>
@@ -270,10 +274,10 @@ class LitguiAppPlayers extends LitElement {
         ${p.home && !p.manual ? "" : html`
           <button
             class="remove ${confirm ? "confirm" : ""}"
-            aria-label="Remove ${p.name}"
+            aria-label="${word} ${p.name}"
             @click=${() => this._onRemove(p.id)}
             @blur=${() => { this._confirm = ""; }}
-          >${confirm ? "Remove" : html`<litgui-icon icon="mdi:close"></litgui-icon>`}</button>
+          >${confirm ? word : html`<litgui-icon icon="mdi:close"></litgui-icon>`}</button>
         `}
       </li>
     `;

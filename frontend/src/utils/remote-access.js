@@ -11,6 +11,7 @@ const PROBLEMS = {
   removed: "Remote access was removed for this phone.",
   broken: "Remote access isn't working. Re-link?",
   locked: "This phone can't read its link any more. Re-link it.",
+  conflict: "This player gives the same ID as another one, so it can't be opened from away. If it is the same player, open the app on its home network once.",
 };
 
 /** States that linking again can end. */
@@ -26,7 +27,9 @@ const LINK_ERRORS = {
   too_many: "Too many attempts. Wait a few minutes, then try again.",
   offline: "LitGUI didn't answer. Check the internet connection, then try again.",
   unavailable: "Phones can't be linked right now. Try again later.",
-  unexpected: "LitGUI's answer didn't look right. Nothing was linked.",
+  no_answer: "LitGUI's answer didn't arrive. Try again within 5 minutes, or check your phones on the LitGUI dashboard.",
+  no_link: "This link couldn't be finished. Start again, and check your phones on the LitGUI dashboard.",
+  unexpected: "LitGUI's answer didn't look right, and this phone kept nothing. Check your phones on the LitGUI dashboard.",
   storage: "This phone couldn't keep the link safely. Restart it, then try again.",
   not_saved: "Linked, but this phone couldn't store it. Free some space and try again before you close the app.",
   not_cancelled: "This phone couldn't store that you cancelled. Cancel again.",
@@ -36,6 +39,8 @@ const LINK_ERRORS = {
 export const NOT_TOLD = "This phone dropped the link, but LitGUI couldn't be told. Remove the phone on your LitGUI dashboard too.";
 
 export const NOT_STORED = "This phone couldn't store the change. Try again.";
+
+export const OLD_PHONE = "This phone was linked before, as another phone. Remove the old one on your LitGUI dashboard.";
 
 const START_OVER = "This phone will forget all its links, and each player has to be linked again. LitGUI can't be told, so remove this phone on your LitGUI dashboard as well.";
 

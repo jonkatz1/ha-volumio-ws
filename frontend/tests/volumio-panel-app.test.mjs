@@ -195,7 +195,7 @@ test("history is the player's own and goes with it", async () => {
   assert.deepEqual(open("a")._history.map((h) => h.uri), ["a-uri"]);
 
   open("b")._recordHistory({ title: "Song of B", uri: "b-uri", state: "playing", source: "qobuz" });
-  const app = bare(customElements.get("litgui-app"), { _note: "", _players: [], litnet: { async removePlayer() { return { unlinked: null }; } }, cache: { async clearPlayer() {} } });
+  const app = bare(customElements.get("litgui-app"), { _note: "", _players: [{ id: "a", address: "192.168.1.20" }], litnet: { async removePlayer() {} }, cache: { async clearPlayer() {} } });
   await app._onRemove({ detail: { id: "a" } });
   assert.deepEqual([open("a")._history, open("b")._history.map((h) => h.uri)], [[], ["b-uri"]]);
 });
@@ -294,15 +294,24 @@ test("offline because the link was refused: the bar says why, and Re-link leads 
 });
 
 test("removing a linked player: said so when LitGUI couldn't be told", async () => {
-  const { el, litnet } = app();
+  const { el, litnet } = app({ _players: [{ id: "a", was: "cloud-1", address: "", remote: { state: "ok" } }, { id: "b", was: "cloud-2", address: "192.168.1.20", remote: { state: "ok" } }] });
   el.cache.clearPlayer = async () => {};
+  const asked = [];
+  litnet.removePlayer = async (id) => { asked.push(["removePlayer", id]); };
+  await el._onRemove({ detail: { id: "b" } });
+  assert.deepEqual(asked, [["removePlayer", "b"]], "its link stays");
   for (const [unlinked, note] of [[false, /LitGUI couldn't be told/], [true, /^$/], [null, /^$/]]) {
-    litnet.removePlayer = async () => ({ unlinked });
+    litnet.unlink = async (id) => { asked.push(["unlink", id]); return { unlinked }; };
     await el._onRemove({ detail: { id: "a" } });
     assert.match(el._note, note);
   }
+  assert.deepEqual(asked.pop(), ["unlink", "cloud-1"], "the link, not the id the player gives itself");
+  const Players = customElements.get("litgui-app-players");
+  const list = (confirm) => words(bare(Players, { players: el._players, last: new Map(), _confirm: confirm }).render());
+  assert.match(list("a"), />Unlink</);
+  assert.match(list("b"), />Remove</);
   storage.map.set("litgui-app-player", "a");
-  litnet.removePlayer = async () => { throw new Error("storage"); };
+  litnet.unlink = async () => { throw new Error("storage"); };
   await el._onRemove({ detail: { id: "a" } });
   assert.match(el._note, /couldn't store the change/);
   assert.equal(storage.map.get("litgui-app-player"), "a", "nothing was removed");
@@ -316,11 +325,11 @@ test("the remote access card: every state in words, no prices, no way to buy", a
     none: card([{ id: "a", name: "Office" }]),
     ok: card(linked("ok")),
     ends: card(linked("ok", Date.UTC(2027, 10, 20))),
-    ...Object.fromEntries(["inactive", "old_app", "removed", "broken", "locked"].map((s) => [s, card(linked(s))])),
+    ...Object.fromEntries(["inactive", "old_app", "removed", "broken", "locked", "conflict"].map((s) => [s, card(linked(s))])),
     ...Object.fromEntries(["waiting", "working"].map((phase) => [phase, card([], { phase })])),
     done: card(linked("ok"), { phase: "done", players: ["Office"] }),
-    ...Object.fromEntries(["code_shape", "code_invalid", "not_started", "busy", "players_changed", "inactive", "too_many", "offline", "unavailable", "unexpected", "storage", "not_saved", "not_cancelled", "no_browser"]
-      .map((error) => [`failed: ${error}`, card([], { phase: "failed", error, retry: ["busy", "too_many", "offline", "not_saved"].includes(error) })])),
+    ...Object.fromEntries(["code_shape", "code_invalid", "not_started", "busy", "players_changed", "inactive", "too_many", "offline", "no_answer", "no_link", "unavailable", "unexpected", "storage", "not_saved", "not_cancelled", "no_browser"]
+      .map((error) => [`failed: ${error}`, card([], { phase: "failed", error, retry: ["busy", "too_many", "offline", "no_answer", "not_saved"].includes(error) })])),
   };
   assert.doesNotMatch(shown.none, /Unlink/);
   assert.match(shown.none, />Link this phone</);
@@ -331,6 +340,8 @@ test("the remote access card: every state in words, no prices, no way to buy", a
   for (const s of ["removed", "broken", "locked"]) assert.match(shown[s], />Re-link</, s);
   assert.match(shown.waiting, />Enter code<.*>Cancel</s);
   assert.match(shown["failed: busy"], />Try again<.*>Start again</s);
+  for (const e of ["no_answer", "no_link", "unexpected"]) assert.match(shown[`failed: ${e}`], /dashboard/, "the server may have linked it");
+  assert.match(card(linked("ok"), { phase: "done", players: ["Office"], oldPhone: true }), /Linked: Office.*Remove the old one on your LitGUI dashboard/s);
   assert.match(shown["failed: not_saved"], />Try again</);
   assert.match(shown["failed: not_cancelled"], />Cancel</);
   assert.match(shown["failed: code_shape"], /8 letters and digits.*>Enter code</s);
@@ -365,9 +376,11 @@ test("a key store fault that stays: forgetting the links is offered, asked again
 test("unlink asks once more, then says when LitGUI couldn't be told", async () => {
   const asked = [];
   const el = bare(customElements.get("litgui-app-remote"), { _confirm: "", _note: "", dispatchEvent: () => {}, litnet: { unlink: async (id) => { asked.push(id); return { unlinked: false }; } } });
-  await el._onUnlink("a");
+  // The button: its click, then its blur.
+  const press = () => el._renderPlayer({ id: "a", was: "cloud-1", name: "Office", remote: { state: "ok" } }).values.filter((v) => typeof v === "function").at(-2)();
+  await press();
   assert.deepEqual(asked, []);
-  await el._onUnlink("a");
-  assert.deepEqual(asked, ["a"]);
+  await press();
+  assert.deepEqual(asked, ["cloud-1"], "the link, not the id the player gives itself");
   assert.match(el._note, /couldn't be told/);
 });
