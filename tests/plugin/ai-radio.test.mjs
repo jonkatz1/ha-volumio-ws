@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 import { withEnv, flush, stateFile, PLAN, songs, queuedAs, hexN, uuid, T0, UID, GID } from "./ai-harness.mjs";
 
 const require = createRequire(import.meta.url);
-const { songKey, AiRadio } = require("../../plugin/ai-radio.js");
+const { songKey, AiRadio, localGet } = require("../../plugin/ai-radio.js");
 
 // ── §3.2 T-R1..T-R6, LAN re-check ─────────────────────────────────────────────
 
@@ -1218,6 +1218,51 @@ test("artist queries: one track listed under two titles is offered once, whateve
   const r = env.ai.job.items.map((c) => `${c.service} ${c.uri}`);
   assert.equal(new Set(r).size, r.length, r.join());
 }));
+
+test("artist queries: the copy kept for an artist credits them; the service counts among those that do", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const copy = (service, artist, i) => songOf(service, artist, "A", { title: `Song ${i}` }), five = (service, artist) => Array.from({ length: 5 }, (_, i) => copy(service, artist, i));
+  const by = async (queries, results) => { await gathered(env, queries.map((q) => ({ q, kind: "artist" })), results); return env.steps[1].body.candidates.map((c) => c.a); };
+  const guest = "Jay-Z feat. Beyoncé";
+  assert.deepEqual(await by(["Beyonce"], { Beyonce: answer(...five("tidal", guest), ...five("mpd", "Jay-Z"), ...five("qobuz", guest)) }), Array(5).fill(guest));
+  assert.deepEqual([...new Set(env.ai.job.items.map((c) => c.service))], ["qobuz"]);
+  // Her copy takes the place of the one his search found first.
+  assert.deepEqual(await by(["Jay-Z", "Beyonce"], { "Jay-Z": answer(...five("mpd", "Jay-Z")), Beyonce: answer(...five("tidal", guest)) }), Array(5).fill(guest));
+}));
+
+test("a title's search keeps its songs when eight artists' long ones fill the request", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const names = Array.from({ length: 8 }, (_, i) => `${i} ${"漢".repeat(50)}`), long = (a) => Array.from({ length: 25 }, (_, i) => songOf("qobuz", a, "漢".repeat(60), { title: `${i} ${"漢".repeat(70)}` }));
+  const x = await gathered(env, [...names.map((q) => ({ q, kind: "artist" })), { q: "Hallelujah", kind: "track" }], { ...Object.fromEntries(names.map((a) => [a, answer(...long(a))])), Hallelujah: answer(...by("Singer", 9)) });
+  assert.ok(x.artists.length < 9 * 9, "the byte cap was reached");
+  assert.ok(x.artists.filter((a) => a === "Singer").length >= 3 && names.every((a) => x.artists.includes(a)), x.artists.join());
+}));
+
+test("a player read ends at its deadline though the answer keeps coming; the timer goes with the read", async () => {
+  const http = require("node:http"), real = { get: http.get, set: globalThis.setTimeout, clear: globalThis.clearTimeout };
+  const timers = new Map(), server = http.createServer((req, res) => { res.write(" "); if (req.url === "/ok") res.end("{}"); });
+  await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
+  try {
+    http.get = (o, fn) => real.get({ ...o, port: server.address().port }, fn);
+    globalThis.setTimeout = (fn, ms, ...a) => { const t = real.set(fn, ms, ...a); if (ms === 20000) timers.set(t, fn); return t; };
+    globalThis.clearTimeout = (t) => { timers.delete(t); real.clear(t); };
+    assert.deepEqual(await localGet("/ok"), {});
+    assert.equal(timers.size, 0);
+    const slow = localGet("/slow");
+    await new Promise((ok) => real.set(ok, 100));
+    [...timers.values()][0]();
+    await assert.rejects(slow, /timeout/);
+    assert.equal(timers.size, 0);
+  } finally {
+    http.get = real.get;
+    globalThis.setTimeout = real.set;
+    globalThis.clearTimeout = real.clear;
+    server.closeAllConnections();
+    server.close();
+  }
+});
 
 // What the live plugin (888058b) and this one send for the same plan, answers, queue and failing albums.
 // left out = the live candidates only a search with 5 or more songs of its artist found, by someone else: the filter's point.
