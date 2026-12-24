@@ -128,6 +128,7 @@ function TapHandler(opts) {
   this.settleCapMs = opts.settleCapMs || 30000; // the queue waits this long at most for a command to resolve
   this.steadyMs = opts.steadyMs || 1000;        // a transition resolves after a settled status held this long
   this.quietMs = opts.quietMs || 5000;          // round 9: no reaction at all this long after the call -> released
+  this.waitingMs = opts.waitingMs || 1500;      // the same while a play / pause waits behind it
   this.pending = new Map();  // id -> promise (queued or running); never evicted
   this.seen = new Map();     // id -> { written, used, promise } finished; insertion order = last use
   this.writes = [];          // write times of remembered answers still inside protectMs, oldest first
@@ -370,9 +371,11 @@ TapHandler.prototype._read = function () {
 /**
  * Round 9: Volumio's no-op branches (statemachine.js on .26, read-only): previous() while stopped
  * or playing (not the restart) at queue position 0 without random does nothing; next() in UPnP
- * mode only logs. Volatile / consume-service players are left to the transition watch.
+ * mode only logs. Volatile / consume-service players are left to the transition watch, unless
+ * branchInfo() saw that their service has no such command (`ignored`).
  */
 function knownNoop(isPrev, info) {
+  if (info && info.ignored) return true;
   if (!info || info.volatile || info.consumeService) return false;
   if (isPrev) return (info.status === 'stop' || info.status === 'play') && !info.random && Number.isInteger(info.position) && info.position <= 0;
   return info.upnp === true;
@@ -390,11 +393,13 @@ function knownStops(info) {
 /**
  * Round 10: the branch Volumio's call will take, from branchInfo() read before it:
  * 'stops'  next() on the last track without repeat / random / consume (see knownStops);
- * 'starts' next() from play, next() from stop with a following track, previous() from play
- *          (the restart excluded: decided after the call): the player ends playing;
- * null     anything else (pause, volatile / consume-service / UPnP players): the round-9 rule.
+ * 'starts' next() from play or pause, next() from stop with a following track, previous() from play
+ *          (the restart excluded: decided after the call) or from pause by the queue's own way
+ *          (`direct`): the player ends playing;
+ * null     anything else (volatile / consume-service / UPnP players): the round-9 rule.
  * expectNew: the branch moves to another queue entry (not repeat-single, not random, not a
- * one-entry queue with repeat or consume).
+ * one-entry queue with repeat or consume, not previous() from pause on the first track).
+ * resumes: from pause; the player starts to play, so that is 'ok' also on the same track.
  * Round 11: 'stops' from position 0 (a one-entry queue) can't show the end-of-queue reset: the
  * position is 0 before and after (sinceZero).
  */
@@ -402,9 +407,10 @@ function classify(isPrev, info) {
   if (!info || info.volatile || info.consumeService || info.upnp || !Number.isInteger(info.position)) return { kind: null, expectNew: false };
   if (!isPrev && knownStops(info)) return { kind: 'stops', expectNew: false, sinceZero: info.position === 0 };
   var expectNew = !info.random && !info.repeatSingle;
-  if (!isPrev && (info.status === 'play' || (info.status === 'stop' && (info.position < info.queueLength - 1 || info.repeat || info.random || info.consume)))) {
+  if (isPrev && info.status === 'pause' && info.direct) return { kind: 'starts', expectNew: !info.random && info.position > 0, resumes: true };
+  if (!isPrev && (info.status === 'play' || info.status === 'pause' || (info.status === 'stop' && (info.position < info.queueLength - 1 || info.repeat || info.random || info.consume)))) {
     // A one-entry queue with repeat or consume wraps back to the same entry (round 11: consume too).
-    return { kind: 'starts', expectNew: expectNew && !((info.repeat || info.consume) && info.queueLength === 1) };
+    return { kind: 'starts', expectNew: expectNew && !((info.repeat || info.consume) && info.queueLength === 1), resumes: info.status === 'pause' };
   }
   if (isPrev && info.status === 'play' && (info.position > 0 || info.random)) return { kind: 'starts', expectNew: expectNew };
   return { kind: null, expectNew: false };
@@ -428,7 +434,7 @@ TapHandler.prototype._trackChange = function (isPrev, deadline) {
   var pre = this._read();
   var info = null;
   try {
-    info = typeof r.branchInfo === 'function' ? r.branchInfo() : null;
+    info = typeof r.branchInfo === 'function' ? r.branchInfo(isPrev) : null;
   } catch (e) {
     info = null;
   }
@@ -454,6 +460,7 @@ TapHandler.prototype._trackChange = function (isPrev, deadline) {
   var noop = function () { return !restarted && knownNoop(isPrev, info); };
   var branch = classify(isPrev, info);
   branch.fromInfo = fromInfo;
+  branch.known = info !== null;
   var ctx = { result: null, listener: null };
   var report = function (v) {
     if (ctx.result === null) ctx.result = v;
@@ -479,6 +486,10 @@ TapHandler.prototype._trackChange = function (isPrev, deadline) {
   });
 };
 
+TapHandler.prototype._playWaits = function () {
+  return this.queue.some(function (e) { return !e.done && (e.tap.cmd === 'play' || e.tap.cmd === 'pause'); });
+};
+
 /**
  * Resolves when a next / prev transition resolved, from valid snapshots only (round 9: a read that
  * throws or has no status is unknown and retried). Round 10: settle by the branch's expected end
@@ -492,6 +503,9 @@ TapHandler.prototype._trackChange = function (isPrev, deadline) {
  *   it was stopped before): 'changed' / 'same'.
  * Also: no reaction in quietMs of continuous valid reads (round 11: an unknown read restarts
  * that window too): 'none' (nothing is in flight);
+ * after waitingMs already while a play / pause waits: the queue's own next / previous show at once (their
+ * stop() changes the status inside the call), and a service that follows itself (kind null) gets the
+ * two in the order they were tapped; whether its skip still comes isn't known: 'timeout';
  * settleCapMs: 'uncertain' (the drain releases the queue as at its cap).
  * report(answer) gets 'ok' as soon as the expected end state first shows, then the final one.
  */
@@ -530,7 +544,7 @@ TapHandler.prototype._watch = function (pre, preId, branch, report) {
         // signal is exposed): hold the stop for quietMs instead of steadyMs.
       } else if (kind === 'starts') {
         end = reactedAt !== null && s.status === 'play' && (!branch.expectNew || changed);
-        if (end && changed) report('ok');
+        if (end && (changed || branch.resumes)) report('ok');
       } else {
         end = reactedAt !== null && settledStatus(s.status);
         if (changed && settledStatus(s.status)) report('ok');
@@ -549,6 +563,10 @@ TapHandler.prototype._watch = function (pre, preId, branch, report) {
       }
       if (reactedAt === null && now - validSince >= self.quietMs) {
         report('unchanged');
+        return 'none';
+      }
+      if (reactedAt === null && branch.known && now - validSince >= self.waitingMs && self._playWaits()) {
+        report(kind === null ? 'timeout' : 'unchanged');
         return 'none';
       }
     }
