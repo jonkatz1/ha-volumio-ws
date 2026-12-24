@@ -644,6 +644,14 @@
       "outcome": "not_delivered"
     },
     {
+      "name": "meant for another player",
+      "status": 403,
+      "body": {
+        "error": "wrong_player"
+      },
+      "outcome": "not_delivered"
+    },
+    {
       "name": "host refused",
       "status": 403,
       "body": {

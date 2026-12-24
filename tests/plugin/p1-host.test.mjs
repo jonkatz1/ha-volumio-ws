@@ -68,8 +68,11 @@ async function tapsIdle() {
 }
 let tapSeq = 0;
 const tapId = () => `p1tap${String(++tapSeq).padStart(17, "0")}`;
-const tap = (host, body, contentType = "application/json") =>
-  request({ method: "POST", urlPath: "/api/tap", host, contentType, body: typeof body === "string" ? body : JSON.stringify(body) });
+const tap = (host, body, contentType = "application/json", extra = {}) =>
+  request({ method: "POST", urlPath: "/api/tap", host, contentType, body: typeof body === "string" ? body : JSON.stringify(body), extra });
+// P9: this player's Volumio id (sharedVars "system.uuid").
+const PLAYER = "0f9d2c64-1111-4222-8333-444455556666";
+const sharedVars = { "system.uuid": PLAYER, language_code: "en" };
 // The real drop file as this host resolves it (C:\var\lib\... on
 // Windows): must be no more present after the suite than before.
 const REAL_CODE_FILE = path.resolve("/var/lib/litgui-pair/code");
@@ -96,9 +99,9 @@ function freePort() {
 
 // Raw request so the Host header is exactly what the test says
 // (setHost:false + explicit header, or no Host at all).
-function request({ method = "GET", urlPath, host, contentType, body }) {
+function request({ method = "GET", urlPath, host, contentType, body, extra }) {
   return new Promise((resolve, reject) => {
-    const headers = {};
+    const headers = { ...extra };
     if (host !== undefined) headers.Host = host;
     if (contentType) headers["Content-Type"] = contentType;
     if (body !== undefined) headers["Content-Length"] = Buffer.byteLength(body);
@@ -130,7 +133,7 @@ before(async () => {
   const noop = () => {};
   Controller_ = Controller;
   controller = new Controller({
-    coreCommand: { registerThirdPartyUI: noop, sharedVars: { get: () => "en" }, ...fakeVolumio },
+    coreCommand: { registerThirdPartyUI: noop, sharedVars: { get: (k) => sharedVars[k] }, ...fakeVolumio },
     logger: { info: noop, warn: noop, error: noop },
     configManager: {},
   });
@@ -544,6 +547,40 @@ test("tap: allowed Host + JSON -> 200 { id, outcome, state }; a repeated id runs
   assert.deepEqual(JSON.parse(again.body), b);
   assert.deepEqual(volumioCalls, ["pause"]);
   volumioCalls.length = 0;
+});
+
+test("tap (P9): naming this player runs; the same tap naming another one is refused and leaves no trace", async () => {
+  const body = { id: tapId(), cmd: "pause" };
+  const named = (player) => tap("192.168.0.26:7777", body, undefined, { "X-LitGUI-Player": player });
+  const refused = async (player) => {
+    const r = await named(player);
+    assert.equal(r.status, 403, `${JSON.stringify(player)}: ${r.body}`);
+    assert.deepEqual(JSON.parse(r.body), { error: "wrong_player" });
+    assert.deepEqual(volumioCalls, []);
+  };
+  await refused("1a2b3c4d-1111-4222-8333-444455556666");
+  // malformed: empty, cut off, too long, the wrong case, not an id, sent twice
+  for (const p of ["", PLAYER.slice(0, -1), `${PLAYER}x`, PLAYER.replace("f", "F"), "undefined", "{}", [PLAYER, PLAYER]]) await refused(p);
+  // the refusals were not remembered as answers of this tap id
+  const r = await named(PLAYER);
+  assert.equal(r.status, 200, r.body);
+  assert.equal(JSON.parse(r.body).outcome, "ok");
+  assert.deepEqual(volumioCalls, ["pause"]);
+  volumioCalls.length = 0;
+});
+
+test("tap (P9): Volumio gives no id of its own: a named tap is refused, one without a name runs", async () => {
+  delete sharedVars["system.uuid"];
+  try {
+    const r = await tap("localhost", { id: tapId(), cmd: "pause" }, undefined, { "X-LitGUI-Player": PLAYER });
+    assert.equal(r.status, 403, r.body);
+    assert.deepEqual(volumioCalls, []);
+    assert.equal((await tap("localhost", { id: tapId(), cmd: "pause" })).status, 200);
+    assert.deepEqual(volumioCalls, ["pause"]);
+  } finally {
+    sharedVars["system.uuid"] = PLAYER;
+    volumioCalls.length = 0;
+  }
 });
 
 test("tap: pluginEndpoint method resolves the answer; a bad tap rejects bad_command", async () => {
