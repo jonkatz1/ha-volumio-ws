@@ -9,9 +9,10 @@
 # was paired with until it is removed there.) This is also how an owner
 # takes back a player that somebody else paired.
 #
-# Volumio removes the plugin directory after this script. If the service
-# can't be stopped the script fails, and Volumio reports the uninstall as
-# failed instead of leaving remote access on unnoticed.
+# Volumio removes the plugin directory after this script. Only when systemd
+# says the service is not running (or doesn't exist) is anything removed: a
+# running tunnel doesn't need its files. Otherwise the script fails, and
+# Volumio reports the uninstall as failed.
 #
 # LITGUI_INSTALL_LIB=1 defines the function and does nothing else
 # (tests/plugin/install.test.sh).
@@ -20,10 +21,13 @@ ROOT=""
 
 remove_all() {
   systemctl disable --now litgui-tunnel.service 2>/dev/null
-  if systemctl is-active --quiet litgui-tunnel.service; then
-    echo "ERROR: could not stop the LitGUI remote access service" >&2
-    return 1
-  fi
+  case "$(systemctl show -p ActiveState litgui-tunnel.service 2>/dev/null)" in
+    ActiveState=inactive|ActiveState=failed) ;;
+    *)
+      echo "ERROR: could not confirm that LitGUI's remote access has stopped. Nothing was removed. Restart the player and uninstall LitGUI again." >&2
+      return 1
+      ;;
+  esac
   # Every parent is root-owned, and rm -r follows no symlink.
   rm -rf -- "$ROOT/etc/systemd/system/litgui-tunnel.service" \
     "$ROOT/usr/local/sbin/litgui-tunnel-wrapper" \

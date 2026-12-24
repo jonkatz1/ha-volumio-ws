@@ -341,13 +341,13 @@ case_t59_install_opens_linking_for_an_hour() {
 # Uninstall ends remote access: run uninstall.sh's remove_all on what a
 # real install (plus a pairing) left in the scratch root.
 UNINSTALL="$(dirname "$INSTALL")/uninstall.sh"
-run_uninstall() {  # run_uninstall <service still active: 0|1>
+run_uninstall() {  # run_uninstall <the service's ActiveState after the stop; "": systemd doesn't answer>
   (
     export LITGUI_INSTALL_LIB=1
     # shellcheck source=/dev/null
     . "$UNINSTALL"
     ROOT="$R"
-    systemctl() { echo "systemctl $*" >> "$R/ops.log"; if [ "$1" = is-active ]; then [ "$ACTIVE" = 1 ]; fi; }
+    systemctl() { echo "systemctl $*" >> "$R/ops.log"; case "$1" in show) [ -n "$ACTIVE" ] && echo "ActiveState=$ACTIVE" ;; *) [ "$ACTIVE" = inactive ] ;; esac; }
     id() { return 0; }
     userdel() { echo "userdel $*" >> "$R/ops.log"; }
     ACTIVE="$1"
@@ -367,7 +367,7 @@ installed_left() { find "$R/usr" "$R/etc" "$R/var" "$R/run" -name '*litgui*'; }
 case_t59_uninstall_ends_remote_access() {
   seed_paired_install
   ln -s "$R/victims" "$R/var/lib/litgui-pair/planted"
-  run_uninstall 0
+  run_uninstall inactive
   check "exit 0" test $? = 0
   check "service stopped and disabled first" test "$(head -n1 "$R/ops.log")" = "systemctl disable --now litgui-tunnel.service"
   check "unit, wrapper, config, key, pairing and status gone" test -z "$(installed_left)"
@@ -378,10 +378,13 @@ case_t59_uninstall_ends_remote_access() {
 }
 
 case_t59_uninstall_fails_if_service_keeps_running() {
+  local state
   seed_paired_install
-  run_uninstall 1
-  check "non-zero" test $? != 0
-  check "says why, removes nothing" eval 'grep -q "ERROR: could not stop" "$R/out.log" && [ -e "$R/var/lib/litgui-tunnel/claimed" ]'
+  for state in active activating deactivating ""; do
+    run_uninstall "$state"
+    check "${state:-no answer}: non-zero" test $? != 0
+    check "${state:-no answer}: says so, removes nothing" eval 'grep -q "ERROR: .*Nothing was removed" "$R/out.log" && [ -e "$R/var/lib/litgui-tunnel/claimed" ] && [ -e "$R/var/lib/litgui-tunnel/device.key" ] && [ -e "$R/etc/systemd/system/litgui-tunnel.service" ]'
+  done
 }
 
 case_posix_sh_syntax() {
