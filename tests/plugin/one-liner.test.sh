@@ -36,6 +36,13 @@ printf '#!/bin/bash\nexec unzip -q -o "$3" -d "$5"\n' > "$T/bin/miniunzip"
 printf '#!/bin/bash\necho "$1" >> "$T/sudo.log"; cat > /dev/null\n' > "$T/bin/sudo"
 printf '#!/bin/bash\nexec "$NODE" "$@"\n' > "$T/bin/node"
 printf '#!/bin/bash\necho "${FAKE_UID:-1000}"\n' > "$T/bin/id"
+# A player set to German: stat names the file types in German unless asked for C.
+cat > "$T/bin/stat" << STAT
+#!/bin/bash
+out="\$("$(command -v stat)" "\$@")" || exit
+if [ "\${LC_ALL:-}" != C ]; then out="\${out/regular file/reguläre Datei}"; fi
+printf '%s\n' "\$out"
+STAT
 cat > "$T/bin/npm" << 'NPM'
 #!/bin/bash
 case "${NPM_BREAKS:-}" in
@@ -50,7 +57,7 @@ sed -e "s|^PLUGIN_DIR=.*|PLUGIN_DIR=\"$T/data/plugins/user_interface/litgui\"|" 
   -e "s|^PLUGIN_SHA256=.*|PLUGIN_SHA256=\"$(sha256sum "$T/plugin.zip" | cut -d' ' -f1)\"|" \
   -e 's|^set -e$|set -e; export ONE_LINER_PID=$$|' "$ONE_LINER" > "$T/install.sh"
 P="$T/data/plugins/user_interface/litgui"
-run() { : > "$T/sudo.log"; PATH="$T/bin:$PATH" NPM_BREAKS="${1:-}" bash "$T/install.sh" > "$T/out.log" 2>&1; RC=$?; }
+run() { : > "$T/sudo.log"; LC_ALL= LANG=de_DE.UTF-8 PATH="$T/bin:$PATH" NPM_BREAKS="${1:-}" bash "$T/install.sh" > "$T/out.log" 2>&1; RC=$?; }
 version() { sed -n 's/^  "version": "\(.*\)",/\1/p' "$P/package.json"; }
 # Starts the installed plugin and asks it for its page.
 serves() {
@@ -62,7 +69,10 @@ serves() {
     const c=new C({coreCommand:cc,logger:cc.logger,configManager:{}});
     const end=n=>{fs.writeFileSync("config.json",cfg);process.exit(n);};
     process.on("uncaughtException",()=>end(1));
-    Promise.resolve(c.onVolumioStart()).then(()=>c.onStart()).then(()=>setTimeout(()=>http.get("http://127.0.0.1:17777/",r=>end(r.statusCode===200?0:1)).on("error",()=>end(1)),500));' > /dev/null 2>&1)
+    Promise.resolve(c.onVolumioStart()).then(()=>c.onStart()).then(()=>{
+      let left=40; // 10 s
+      (function ask(){http.get("http://127.0.0.1:17777/",r=>end(r.statusCode===200?0:1)).on("error",()=>--left?setTimeout(ask,250):end(1));})();
+    });' > /dev/null 2>&1)
 }
 no_leftovers() { [ "$(ls -A "$T/data")" = plugins ] && [ "$(ls -A "${P%/*}")" = litgui ]; }
 fingerprint() { (cd "$P" && find . -type f | sort | xargs sha256sum | sha256sum); }

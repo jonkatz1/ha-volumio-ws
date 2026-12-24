@@ -78,7 +78,7 @@ ensure_dir() {  # <path> <mode> <owner:group>
 # else -- including the first line of a file reached through a planted
 # symlink -- is rejected and never echoed.
 valid_api_base() {
-  printf '%s' "$1" | grep -Eq '^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?$'
+  printf '%s' "$1" | LC_ALL=C grep -Eq '^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?$'
 }
 
 # First 200 bytes of a regular, non-symlink file, whitespace stripped.
