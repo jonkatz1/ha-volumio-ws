@@ -57,9 +57,8 @@ const RESUME_PROBE_MS = 2500;     // no pushState / pong by then -> the socket i
 const FRESH_STATE_MS = 2500;      // alive but no pushState by then -> ask again; second miss -> reconnect
 const WS_CLOSING = 2;             // WebSocket.CLOSING (CLOSED = 3)
 
-// T70-T: player taps as one HTTPS request each. The device runs them in the order they arrive, so a
-// tap waits only until the one before it had time to get there (TAP_LEAD_MS), not for its answer; and
-// for the answer to one of its own absolute kind, or a late retry could put the older value back. A waiting tap is replaced by a newer one of the same absolute kind
+// T70-T: player taps as one HTTPS request each. One tap in flight per page; taps that arrive
+// meanwhile wait in order: two requests can reach the device in either order, and so can their answers. A waiting tap is replaced by a newer one of the same absolute kind
 // (TAP_KIND); next / prev are never merged. Round 5 (Jon ruling T12+): the LitGUI plugin on the
 // device runs each tap (by its id) exactly once, one at a time, checks a seek against the track it
 // was tapped on and answers with the device's state; a failed or timed-out request is retried
@@ -68,7 +67,6 @@ const TAP_TRY_MS = 2500;          // one request; the device keeps running a tap
 const TAP_TRIES = 3;
 const TAP_BUDGET_MS = 8000;       // all tries of one tap
 const TAP_RETRY_GAP_MS = 250;
-const TAP_LEAD_MS = 300;          // from sending a tap to sending the next one
 const TAP_SHOW_MS = 2500;         // after the answer: the player's state has to show what was asked by then
 const TAP_WAIT_MAX_MS = 5000;     // a tap that waited longer than this (wall clock) is dropped
 const TAP_QUEUE_MAX = 8;          // waiting taps; a tap beyond this is dropped
@@ -304,8 +302,7 @@ export class VolumioAdapter {
     // on screen (stale) while the adapter reconnects. Lifted by the next pushState.
     this._unavailable = false;
     this._tapQueue = [];              // T70-T: waiting taps { cmd, value, at, uri, pos, resolve }
-    this._tapsOut = new Set();        // sent, not answered; onWire: Date.now() of its current try, 0 between tries
-    this._tapTimer = null;
+    this._tapInFlight = false;
     this._wanted = null;              // { state }: what the last play / pause asked for, until it shows
     this._skips = new Set();          // { cmd } of each next / prev, until the track changed
     this._skipKey = "";               // the track shown when that was last looked at
@@ -876,7 +873,7 @@ export class VolumioAdapter {
       if (value !== undefined) body.args = { value };
       if (at) body.at = at;
       if (cmd === "next" || cmd === "prev") this._trackTapsOut += 1;
-      this._tapQueue.push({ body, queuedAt: Date.now(), touchedAt: touchedAt(), onWire: 0, resolve });
+      this._tapQueue.push({ body, queuedAt: Date.now(), touchedAt: touchedAt(), resolve });
       this._pumpTaps();
     });
   }
@@ -897,50 +894,29 @@ export class VolumioAdapter {
     tap.resolve(outcome);
   }
 
-  /** Send what can go now; the rest when a tap is answered or its lead is over. */
+  /** Send the next tap, once the one in flight is done with. */
   _pumpTaps() {
-    clearTimeout(this._tapTimer);
-    while (this._tapQueue.length) {
-      const tap = this._tapQueue[0];
+    while (this._tapQueue.length && !this._tapInFlight) {
+      const tap = this._tapQueue.shift();
       const cmd = tap.body.cmd;
       if (Date.now() - tap.queuedAt > TAP_WAIT_MAX_MS) {
-        this._tapQueue.shift();
-        // The user has moved on: no toast; the screen catches up with the real state.
+        // The user has moved on: the screen catches up with the real state.
         this._wt(`tap ${cmd} dropped (waited more than ${TAP_WAIT_MAX_MS}ms)`);
         this._tapSettled(tap, "expired");
         this._tapDropped(cmd);
         this._requestState();
         continue;
       }
-      const wait = this._tapWait(tap);
-      if (wait > 0) {
-        this._tapTimer = setTimeout(() => this._pumpTaps(), wait);
-        return;
-      }
-      this._tapQueue.shift();
       this._runTap(tap);
     }
   }
 
-  /** ms until `tap` may go (it is asked again then, and with every answer). */
-  _tapWait(tap) {
-    let wait = 0;
-    const kind = TAP_KIND[tap.body.cmd];
-    for (const out of this._tapsOut) {
-      // One that failed goes again first.
-      if (!out.onWire || (kind && TAP_KIND[out.body.cmd] === kind)) return TAP_LEAD_MS;
-      wait = Math.max(wait, out.onWire + TAP_LEAD_MS - Date.now());
-    }
-    return wait;
-  }
-
   async _runTap(tap) {
     const cmd = tap.body.cmd;
-    this._tapsOut.add(tap);
+    this._tapInFlight = true;
     try {
       const sentSeq = this._pushSeq;
-      const { outcome, state, reason } = await this._sendTap(tap);
-      this._tapsOut.delete(tap);
+      const { outcome, state, reason } = await this._sendTap(tap.body);
       // Round 9: the device's queue was released by its 30 s cap before this tap ran
       // (after_uncertain): kept in the debug trace.
       this._wt(`tap ${cmd}: ${outcome}${reason ? ` (${reason})` : ""}`);
@@ -973,7 +949,7 @@ export class VolumioAdapter {
       }
       if (!state) this._requestState();
     } finally {
-      this._tapsOut.delete(tap);
+      this._tapInFlight = false;
       this._pumpTaps();
     }
   }
@@ -993,15 +969,13 @@ export class VolumioAdapter {
    * it. Resolves { outcome, state }; "unknown" when no try got an answer, or when the last one was
    * turned away but an earlier one may have run.
    */
-  async _sendTap(tap) {
-    const { body } = tap;
+  async _sendTap(body) {
     const start = Date.now();
     let last = "unknown";
     for (let n = 0; n < TAP_TRIES; n++) {
       const left = TAP_BUDGET_MS - (Date.now() - start);
       if (left <= 0) break;
       if (n > 0) this._wt(`tap ${body.cmd}: retry ${n} (same id)`);
-      tap.onWire = Date.now();
       const r = await this._tapTry(body, Math.min(TAP_TRY_MS, left));
       if (r.outcome !== "retry" && r.outcome !== "retry_not_delivered" && r.outcome !== "retry_busy") {
         const turnedAway = r.outcome === "not_delivered" || r.outcome === "limited" || r.outcome === "plugin_outdated";
@@ -1012,7 +986,6 @@ export class VolumioAdapter {
       // but a budget that ends on it reports unknown (an earlier try may have reached the device).
       last = r.outcome === "retry_not_delivered" && last !== "unknown_sent" ? "not_delivered" : "unknown_sent";
       if (n + 1 < TAP_TRIES && TAP_BUDGET_MS - (Date.now() - start) > TAP_RETRY_GAP_MS) {
-        tap.onWire = 0;
         await new Promise((res) => setTimeout(res, TAP_RETRY_GAP_MS));
       }
     }
