@@ -190,6 +190,7 @@ function panel() {
     ready: true, getState: () => ({}), getVolumioUrl: () => "",
     call: (service, data) => new Promise((resolve) => p.asked.push({ service, ...data, answer: (r) => resolve(r) })),
   };
+  p._fetchAlbumMetadata = p._fetchArtistMetadata = () => {}; // story, credits, biography: not lists
   p._activeView = "browse";
   p.shows = () => [p._shownListNote(), p._browseLoading, p._browseItems.map((i) => i.uri).join()];
   return p;
