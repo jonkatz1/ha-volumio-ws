@@ -11,7 +11,8 @@
  *   link()                               opens LitGUI's site in the browser; onLink tells, also when it can't
  *   typeCode()                           asks for the browser's code in a dialog of the phone's own
  *   retryLink() / cancelLink()
- *   onLink(cb) -> unsubscribe            cb({ phase, error, retry, players }) now and on every change
+ *   onLink(cb) -> unsubscribe            cb({ phase, error, retry, startOver, players }) now and on every change
+ *   startOver() -> { done }              forgets every link, when onLink offers it (startOver)
  *   unlink(id) -> { unlinked }           false: the phone forgot the player, but LitGUI couldn't be told
  * and `version`, and calls handleBack() for the phone's back button.
  *

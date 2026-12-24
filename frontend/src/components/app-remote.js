@@ -8,9 +8,9 @@
  *   player: string - only this player, or "" for all of them
  */
 import { LitElement, html, css } from "lit";
-import { NOT_TOLD, linkView, needsRelink, remoteProblem, remoteStatus } from "../utils/remote-access.js";
+import { NOT_TOLD, STARTED_OVER, linkView, needsRelink, remoteProblem, remoteStatus } from "../utils/remote-access.js";
 
-const BUTTONS = { link: "Link this phone", code: "Enter code", retry: "Try again", cancel: "Cancel" };
+const BUTTONS = { link: "Link this phone", code: "Enter code", retry: "Try again", cancel: "Cancel", over: "Forget links…", forget: "Forget links", keep: "Keep them" };
 
 export class LitguiAppRemote extends LitElement {
   static get properties() {
@@ -21,6 +21,7 @@ export class LitguiAppRemote extends LitElement {
       _progress: { state: true },
       _confirm: { state: true },
       _note: { state: true },
+      _over: { state: true },
     };
   }
 
@@ -98,6 +99,7 @@ export class LitguiAppRemote extends LitElement {
     this._progress = { phase: "idle" };
     this._confirm = "";
     this._note = "";
+    this._over = false;
     this._off = [];
   }
 
@@ -120,14 +122,17 @@ export class LitguiAppRemote extends LitElement {
     if (!this.litnet || this._off.length) return;
     this._off = [
       this.litnet.onPlayers((players) => { this._players = players; }),
-      this.litnet.onLink((progress) => { this._progress = progress; }),
+      this.litnet.onLink((progress) => {
+        this._progress = progress;
+        this._over = false;
+      }),
     ];
   }
 
   render() {
     const linked = this._players.filter((p) => p.remote);
     const shown = this.player ? linked.filter((p) => p.id === this.player) : linked;
-    const { text, error, buttons } = linkView(this._progress, linked.length > 0);
+    const { text, error, buttons } = linkView(this._progress, linked.length > 0, this._over);
     return html`
       <h2>Remote access for this phone</h2>
       ${shown.map((p) => this._renderPlayer(p))}
@@ -158,13 +163,15 @@ export class LitguiAppRemote extends LitElement {
     `;
   }
 
-  _onButton(button) {
+  async _onButton(button) {
     this._note = "";
+    this._over = button === "over";
     const { litnet } = this;
     if (button === "code") litnet.typeCode();
     else if (button === "retry") litnet.retryLink();
     else if (button === "cancel") litnet.cancelLink();
-    else litnet.link();
+    else if (button === "forget") this._note = (await litnet.startOver()).done ? STARTED_OVER : "";
+    else if (button === "link") litnet.link();
   }
 
   async _onUnlink(id) {

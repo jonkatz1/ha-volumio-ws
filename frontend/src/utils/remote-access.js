@@ -33,6 +33,10 @@ const LINK_ERRORS = {
 
 export const NOT_TOLD = "This phone dropped the link, but LitGUI couldn't be told. Remove the phone on your LitGUI dashboard too.";
 
+const START_OVER = "This phone will forget all its links, and each player has to be linked again. LitGUI can't be told, so remove this phone on your LitGUI dashboard as well.";
+
+export const STARTED_OVER = "This phone's links are gone. Remove this phone on your LitGUI dashboard, then link it again.";
+
 /** Why remote access to a player doesn't work, or "". */
 export const remoteProblem = (player) => PROBLEMS[player?.remote?.state] || "";
 
@@ -48,10 +52,12 @@ export function remoteStatus(player) {
 }
 
 /**
- * What to show for a link in progress ({ phase, error, retry, players }): the text, and which buttons:
- * "code" (type it), "retry" (the same code again), "link" (start, or start again), "cancel".
+ * What to show for a link in progress ({ phase, error, retry, startOver, players }): the text, and which buttons:
+ * "code" (type it), "retry" (the same code again), "link" (start, or start again), "cancel"; and when the phone's
+ * key store keeps failing "over" (forget every link), which asks first (`confirm`): "forget" or "keep".
  */
-export function linkView({ phase, error, retry, players }, linked) {
+export function linkView({ phase, error, retry, startOver, players }, linked, confirm = false) {
+  if (startOver && confirm) return { text: START_OVER, error: true, buttons: ["forget", "keep"] };
   const start = { text: "Control your players away from home. You sign in to your LitGUI account in the browser and choose the players.", buttons: ["link"] };
   switch (phase) {
     case "waiting":
@@ -64,7 +70,7 @@ export function linkView({ phase, error, retry, players }, linked) {
       return {
         text: LINK_ERRORS[error] || LINK_ERRORS.unavailable,
         error: true,
-        buttons: [retry ? "retry" : error === "code_shape" || error === "code_invalid" ? "code" : "", "link"].filter(Boolean),
+        buttons: [retry ? "retry" : error === "code_shape" || error === "code_invalid" ? "code" : "", "link", startOver ? "over" : ""].filter(Boolean),
       };
     default:
       return linked ? { ...start, text: "Add another player, or link one again." } : start;

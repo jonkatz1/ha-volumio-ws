@@ -264,7 +264,7 @@ test("removing a linked player: said so when LitGUI couldn't be told", async () 
 
 test("the remote access card: every state in words, no prices, no way to buy", async () => {
   const Remote = customElements.get("litgui-app-remote");
-  const card = (players, progress = { phase: "idle" }) => words(bare(Remote, { player: "", _players: players, _progress: progress, _confirm: "", _note: "" }).render());
+  const card = (players, progress = { phase: "idle" }) => words(bare(Remote, { player: "", _players: players, _progress: progress, _confirm: "", _note: "", _over: false }).render());
   const linked = (state, ends = null) => [{ id: "a", name: "Office", remote: { state, ends } }];
   const shown = {
     none: card([{ id: "a", name: "Office" }]),
@@ -290,6 +290,28 @@ test("the remote access card: every state in words, no prices, no way to buy", a
   for (const [name, text] of Object.entries(shown)) {
     assert.doesNotMatch(text, /href|https?:|\$|€|price|plan\b|subscri|upgrade|\bbuy|purchas|\bpay|billing/i, name);
   }
+});
+
+test("a key store fault that stays: forgetting the links is offered, asked again, and says what is left to do", async () => {
+  const calls = [];
+  let done = true;
+  const litnet = { startOver: async () => { calls.push("startOver"); return { done }; }, link: async () => { calls.push("link"); } };
+  const el = bare(customElements.get("litgui-app-remote"), { player: "", _players: [], _confirm: "", _note: "", _over: false, litnet, _progress: { phase: "failed", error: "storage" } });
+  assert.doesNotMatch(words(el.render()), /Forget links/);
+  el._progress = { phase: "failed", error: "storage", startOver: true };
+  assert.match(words(el.render()), />Start again<.*>Forget links…</s);
+  await el._onButton("over");
+  assert.match(words(el.render()), /remove this phone on your LitGUI dashboard as well.*>Forget links<.*>Keep them</s);
+  await el._onButton("keep");
+  assert.deepEqual(calls, []);
+  assert.match(words(el.render()), />Forget links…</);
+  await el._onButton("over");
+  await el._onButton("forget");
+  assert.deepEqual(calls, ["startOver"]);
+  assert.match(el._note, /Remove this phone on your LitGUI dashboard, then link it again/);
+  done = false;
+  await el._onButton("forget");
+  assert.equal(el._note, "");
 });
 
 test("unlink asks once more, then says when LitGUI couldn't be told", async () => {
