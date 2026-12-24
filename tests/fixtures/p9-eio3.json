@@ -29,6 +29,14 @@
           "42[\"pushMyCollectionStats\",{\"artists\":1,\"albums\":1,\"songs\":1,\"playtime\":\"0:01:00\"}]"
         ],
         [
+          "app",
+          "42[\"getSystemVersion\"]"
+        ],
+        [
+          "player",
+          "42[\"pushSystemVersion\",{\"systemversion\":\"4.119\"}]"
+        ],
+        [
           "player",
           "42[\"pushState\",{\"status\":\"play\",\"title\":\"Blues Deluxe\",\"artist\":\"Joe Bonamassa\",\"album\":\"Blues Deluxe\",\"albumart\":\"/albumart?cacheid=12&web=Joe%20Bonamassa/Blues%20Deluxe/extralarge\",\"uri\":\"qobuz://song/1\",\"position\":3,\"seek\":12000,\"duration\":300,\"volume\":40,\"mute\":false,\"random\":false,\"repeat\":false,\"service\":\"qobuz\"}]"
         ]
@@ -69,6 +77,14 @@
         [
           "player",
           "42[\"pushMyCollectionStats\",{\"artists\":1,\"albums\":1,\"songs\":1,\"playtime\":\"0:01:00\"}]"
+        ],
+        [
+          "app",
+          "42[\"getSystemVersion\"]"
+        ],
+        [
+          "player",
+          "42[\"pushSystemVersion\",{\"systemversion\":\"4.119\"}]"
         ],
         [
           "player",
@@ -123,6 +139,14 @@
         [
           "player",
           "42[\"pushMyCollectionStats\",{\"artists\":1,\"albums\":1,\"songs\":1,\"playtime\":\"0:01:00\"}]"
+        ],
+        [
+          "app",
+          "42[\"getSystemVersion\"]"
+        ],
+        [
+          "player",
+          "42[\"pushSystemVersion\",{\"systemversion\":\"4.119\"}]"
         ],
         [
           "player",

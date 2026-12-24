@@ -709,6 +709,45 @@ test("a player that doesn't return the mark: a page is never shown or cached as 
   assert.equal(a.wentUnanswered({ service: "browse", data: { uri: "x" } }), false);
 });
 
+test("the list Volumio sends after a removal is never shown or cached as a page, also in the app's next start", async () => {
+  const kept = new Map();
+  globalThis.localStorage = { getItem: (k) => kept.get(k) ?? null, setItem: (k, v) => kept.set(k, v), removeItem: (k) => kept.delete(k) };
+  try {
+    const cache = new AppCache(new MemoryStore());
+    const check = async (a, net) => {
+      await a.call("favorites_remove", { uri: "u" });
+      const x = a.call("browse", { uri: "x" });
+      await flush();
+      net.pipe.event("pushBrowseLibrary", page("what is left"));
+      await flush();
+      assert.equal(await cache.page(ME.id, "browse:x"), null);
+      net.pipe.event("pushBrowseLibrary", { ...page("X"), ref: refs(net).at(-1) });
+      assert.equal(titleOf(await x), "X");
+      await flush();
+      assert.equal(titleOf((await cache.page(ME.id, "browse:x")).value), "X");
+      await cache.clear();
+    };
+    const { a, net } = await connected({ cache });
+    const once = a.call("browse", { uri: "first" });
+    await flush();
+    net.pipe.event("pushBrowseLibrary", { ...page("first"), ref: refs(net)[0] });
+    await once;
+    net.pipe.event("pushSystemVersion", { systemversion: "4.119" });
+    net.pipe.drop();
+    await pass(5000);
+    net.pipe.accept();
+    await flush();
+    await check(a, net);
+    await a.disconnect();
+    assert.deepEqual([...kept], [[`litgui-list-refs:${ME.id}`, "4.119"]]);
+
+    const later = await connected({ cache });
+    await check(later.a, later.net);
+  } finally {
+    delete globalThis.localStorage;
+  }
+});
+
 test("a search that never comes: a new socket, and it isn't asked for again unprompted", async () => {
   const { a, net, cache } = await connected();
   const slow = a.call("search", { query: "slow" });
