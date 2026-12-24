@@ -37,6 +37,8 @@ class VolumioPlayerBar extends LitElement {
   static get properties() {
     return {
       playerState: { type: String, attribute: "player-state" },
+      wantedState: { type: String, attribute: "wanted-state" },
+      skipping: { type: String },
       title: { type: String },
       artist: { type: String },
       albumArt: { type: String, attribute: "album-art" },
@@ -216,6 +218,16 @@ class VolumioPlayerBar extends LitElement {
 
       .ctrl-btn litgui-icon {
         --mdc-icon-size: 22px;
+      }
+
+      /* A next / previous was tapped; the song hasn't changed yet. */
+      .working litgui-icon {
+        color: var(--primary-color, #03a9f4);
+        animation: working 0.5s ease-in-out infinite alternate;
+      }
+
+      @keyframes working {
+        to { opacity: 0.25; }
       }
 
       .ctrl-btn:disabled {
@@ -623,6 +635,8 @@ class VolumioPlayerBar extends LitElement {
     this.volumeEnabled = true;
     this.isFavorite = false;
     this.mini = false;
+    this.wantedState = "";
+    this.skipping = "";
     this.stale = false;
     this.staleText = "Updating…";
     this.tapFailures = 0;
@@ -722,7 +736,7 @@ class VolumioPlayerBar extends LitElement {
       `;
     }
 
-    const isPlaying = this.playerState === "playing";
+    const isPlaying = (this.wantedState || this.playerState) === "playing";
 
     const repeatIcon = this.repeat === "one" ? "mdi:repeat-once" : "mdi:repeat";
     const repeatActive = this.repeat !== "off";
@@ -770,7 +784,7 @@ class VolumioPlayerBar extends LitElement {
               <litgui-icon icon="mdi:shuffle-variant"></litgui-icon>
             </button>
 
-            <button class="ctrl-btn" @click=${() => this._command("prev")} aria-label="Previous track">
+            <button class="ctrl-btn ${this.skipping === "prev" ? "working" : ""}" @click=${() => this._command("prev")} aria-label="Previous track">
               <litgui-icon icon="mdi:skip-previous"></litgui-icon>
             </button>
 
@@ -778,7 +792,7 @@ class VolumioPlayerBar extends LitElement {
               <litgui-icon icon="${isPlaying ? "mdi:pause" : "mdi:play"}"></litgui-icon>
             </button>
 
-            <button class="ctrl-btn" @click=${() => this._command("next")} aria-label="Next track">
+            <button class="ctrl-btn ${this.skipping === "next" ? "working" : ""}" @click=${() => this._command("next")} aria-label="Next track">
               <litgui-icon icon="mdi:skip-next"></litgui-icon>
             </button>
 
@@ -840,7 +854,7 @@ class VolumioPlayerBar extends LitElement {
   _renderMini() {
     const isActive = this.playerState === "playing" || this.playerState === "paused";
     if (!isActive) return html``;            // hidden when idle/unavailable/off
-    const isPlaying = this.playerState === "playing";
+    const isPlaying = (this.wantedState || this.playerState) === "playing";
     const progressPct = this.duration > 0
       ? Math.min(100, (this._displayPosition / this.duration) * 100)
       : 0;
@@ -860,7 +874,7 @@ class VolumioPlayerBar extends LitElement {
           </div>
         </div>
         <div class="mini-controls">
-          <button class="ctrl"
+          <button class="ctrl ${this.skipping === "prev" ? "working" : ""}"
             @click=${(e) => { e.stopPropagation(); this._command("prev"); }}
             aria-label="Previous track"
           >
@@ -872,7 +886,7 @@ class VolumioPlayerBar extends LitElement {
           >
             <litgui-icon icon="${isPlaying ? "mdi:pause" : "mdi:play"}"></litgui-icon>
           </button>
-          <button class="ctrl"
+          <button class="ctrl ${this.skipping === "next" ? "working" : ""}"
             @click=${(e) => { e.stopPropagation(); this._command("next"); }}
             aria-label="Next track"
           >

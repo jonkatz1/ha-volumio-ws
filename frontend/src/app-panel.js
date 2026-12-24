@@ -18,6 +18,7 @@ import { keyed } from "lit/directives/keyed.js";
 import { appHistoryKey } from "./volumio-panel.js";
 import "./components/app-players.js";
 import { AppCache } from "./utils/app-cache.js";
+import { showPresses } from "./utils/press-feedback.js";
 import { safeGet, safeSet, safeRemove } from "./utils/storage-utils.js";
 
 const LAST_PLAYER_KEY = "litgui-app-player";
@@ -47,6 +48,7 @@ export class LitguiApp extends LitElement {
 
   constructor() {
     super();
+    showPresses(this);
     this.litnet = null;
     this.version = "";
     this.cache = new AppCache();
