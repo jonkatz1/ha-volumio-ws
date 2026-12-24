@@ -200,7 +200,26 @@ ControllerLitGUI.prototype._tapRouter = function () {
     var follows = consumer(sm);
     if (!track || track.service === 'webradio' || (follows !== undefined && follows !== 'mpd')) return false;
     if (isPrev) return sm.currentStatus === 'pause' && !has(plugin(track.service), 'clearAddPlayTracks') && has(sm, 'stop') && has(sm, 'play');
-    return (sm.currentStatus === 'pause' || sm.currentStatus === 'stop') && follows === 'mpd' && has(sm, 'setConsumeUpdateService');
+    return (sm.currentStatus === 'pause' || sm.currentStatus === 'stop') && follows === 'mpd' && has(sm, 'stop') && has(sm, 'play') && has(sm, 'getNextIndex');
+  };
+  /**
+   * Volumio's play(). Past the end of the queue it goes back to the first song, stopped, at once; its
+   * promise (kew, rejected without a reason) never settles then.
+   */
+  var playHere = function (sm) {
+    var there = !!sm.getTrack(sm.currentPosition);
+    var played = sm.play();
+    return there ? played : undefined;
+  };
+  /**
+   * The queue's own branch of next() (stop -> getNextIndex -> play), returning the whole chain: while a
+   * streaming service stops, Volumio's state shows nothing of it, so only the chain tells when it is done.
+   */
+  var nextByQueue = function (sm) {
+    return sm.stop().then(function () { // (stop() also ends the following)
+      sm.currentPosition = sm.getNextIndex();
+      return playHere(sm);
+    }).then(function () { return sm.updateTrackBlock(); });
   };
   /** Volumio's previous() from pause as it is meant: one song back (the first one again), and play. */
   var previousFromPause = function (sm) {
@@ -211,7 +230,7 @@ ControllerLitGUI.prototype._tapRouter = function () {
         if (!sm.getTrack(to)) to = sm.currentPosition; // nothing before it in the random order
       }
       sm.currentPosition = to;
-      return sm.play();
+      return playHere(sm);
     }).then(function () { return sm.updateTrackBlock(); });
   };
   /** Volumio only logs a warning, or does nothing at all. */
@@ -229,8 +248,7 @@ ControllerLitGUI.prototype._tapRouter = function () {
     pause: function () { return r().volumioPause(); },
     next: function () {
       var sm = r().stateMachine;
-      // the queue's own branch of next(), as Qobuz's plugin takes it from play
-      if (sm && direct(sm, false)) sm.setConsumeUpdateService(undefined);
+      if (sm && direct(sm, false)) return nextByQueue(sm);
       return r().volumioNext();
     },
     prev: function () { return r().volumioPrevious(); },
