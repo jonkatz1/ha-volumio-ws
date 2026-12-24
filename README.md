@@ -171,7 +171,7 @@ automation:
 ## Requirements
 
 - **Home Assistant** 2024.12.0 or later
-- **Volumio 3** (any hardware — Raspberry Pi, x86, Tinkerboard, etc.)
+- **Volumio 3 or 4** (any hardware — Raspberry Pi, x86, Tinkerboard, etc.)
 - Network access from HA to your Volumio device(s) on port 3000
 
 ## Development
