@@ -38,6 +38,7 @@
  *     POST /__litgui/cmd -> Volumio's pluginEndpoint), which runs each tap id exactly once
  */
 import { sealCode } from "../utils/seal-code.js";
+import { safeGet, safeSet, safeRemove } from "../utils/storage-utils.js";
 
 // ── Constants ─────────────────────────────────────────────
 
@@ -66,6 +67,18 @@ const MUSIC_EVENTS = new Set([
   "addToFavourites",
   "addToPlaylist",
 ]);
+// Volumio may send the list that is left after one of these, to nobody's request and without a mark.
+const LIST_CHANGES = new Set([
+  "addToFavourites",
+  "removeFromFavourites",
+  "createPlaylist",
+  "deletePlaylist",
+  "addToPlaylist",
+  "removeFromPlaylist",
+]);
+const RETRY = {};                 // a list's answer: which one it was can't be known, ask again
+/** Where it is kept that a player returns the ref of a list request: the Volumio version that did. */
+export const listRefsKey = (host) => `litgui-list-refs:${host}`;
 const PLAY_EVENTS = new Set(["replaceAndPlay", "playPlaylist"]); // of those held, only the newest is sent
 const START_ASK_MS = 1000;        // "not yet" -> asked again after this
 const START_SILENT_MS = 21000;    // no answer: this Volumio can't say; requests aren't held any longer
@@ -380,8 +393,12 @@ export class VolumioAdapter {
     // FIFO pending response queues (browseLibrary uses :browse / :search keys)
     this._pendingResponses = new Map();
     this._browseRef = 0;              // see _browse
-    this._refSeen = false;            // on this connection Volumio has returned it
-    this._browseOut = null;           // until then: the list it hasn't answered yet
+    this._refSeen = false;            // this player returns it
+    this._refVersion = null;          // the Volumio version that did ("": not known), null: none so far
+    this._refProven = false;          // it has on this connection
+    this._version = "";               // its Volumio version, asked on each connection
+    this._listsChanged = false;       // one of LIST_CHANGES was sent on this connection
+    this._browseOut = null;           // while it hasn't returned one: the list it hasn't answered yet
     this._searchSeq = 0;              // see _search
     this._searchOut = null;           // the search Volumio hasn't answered yet
     this._ackWaiters = [];            // () => void, called at the next handshake
@@ -396,6 +413,8 @@ export class VolumioAdapter {
    */
   async connect({ host, port } = {}) {
     this._host = host || window.location.hostname;
+    this._refVersion = safeGet(listRefsKey(this._host), null);
+    this._refSeen = this._refVersion !== null;
     this._port = port || 3000;
     this._baseUrl = this._httpBase();
     this._shuttingDown = false;
@@ -643,21 +662,48 @@ export class VolumioAdapter {
   }
 
   /**
-   * A page, or null when no answer came. Volumio returns `ref`, so answers can come in any order. Until
-   * it has done so on this connection, one list is out at a time: an answer without it could be anyone's.
+   * A page, or null when no answer came. Volumio returns `ref`, so answers can come in any order. While
+   * this player never has, one list is out at a time: an answer without it could be anyone's.
    */
   async _browse(uri) {
-    while (!this._refSeen && this._browseOut) {
-      await this._browseOut;
+    for (;;) {
+      while (!this._refSeen && this._browseOut) {
+        await this._browseOut;
+        await this._nextSocket();
+      }
+      const ref = String((this._browseRef += 1));
+      const answer = this._emitAndWait("browseLibrary", { uri: uri || "", ref }, "browseLibrary:browse", LIST_ANSWER_MS, ref);
+      if (!this._refSeen) this._browseOut = answer;
+      const result = await answer;
+      if (this._browseOut === answer) this._browseOut = null;
+      if (result !== RETRY) return result;
       await this._nextSocket();
     }
-    const ref = String((this._browseRef += 1));
-    const answer = this._emitAndWait("browseLibrary", { uri: uri || "", ref }, "browseLibrary:browse", LIST_ANSWER_MS, ref);
-    if (this._refSeen) return answer;
-    this._browseOut = answer;
-    const result = await answer;
-    if (this._browseOut === answer) this._browseOut = null;
-    return result;
+  }
+
+  /** The lists that are out are asked for again, on a connection where nothing else can answer them. */
+  _retryLists() {
+    if (!this._pendingResponses.has("browseLibrary:browse")) return;
+    while (this._pendingResponses.has("browseLibrary:browse")) this._resolvePending("browseLibrary:browse", RETRY);
+    this._reconnectFresh();
+  }
+
+  _setRefVersion(version) {
+    this._refVersion = version;
+    this._refSeen = version !== null;
+    if (version === null) safeRemove(listRefsKey(this._host));
+    else safeSet(listRefsKey(this._host), version);
+  }
+
+  /** Another version than the one that returned the ref may not. */
+  _onSystemVersion(data) {
+    if (typeof data?.systemversion !== "string") return;
+    this._version = data.systemversion;
+    if (this._refProven) this._setRefVersion(this._version);
+    else if (this._refSeen && this._refVersion !== this._version) {
+      this._setRefVersion(null);
+      this._retryLists();
+    }
   }
 
   /** A request without an answer took the socket with it: what waited for it goes out on the next one. */
@@ -1568,7 +1614,9 @@ export class VolumioAdapter {
     this._wt("getState sent");
     this._emit("getState");
     this._emit("getBrowseSources");
-    this._refSeen = false;
+    this._refProven = false;
+    this._listsChanged = false;
+    this._version = "";
     this._endStart(false); // a new connection may be a Volumio that was just restarted
     this._startSaidNo = false;
     this._askStarted();
@@ -1605,6 +1653,9 @@ export class VolumioAdapter {
         break;
       case "pushBrowseLibrary":
         this._onPushBrowseLibrary(data);
+        break;
+      case "pushSystemVersion":
+        this._onSystemVersion(data);
         break;
       case "pushMyCollectionStats":
         this._onStartAnswer(data);
@@ -1691,9 +1742,17 @@ export class VolumioAdapter {
   }
 
   _onBrowseAnswer(page, ref) {
-    // Volumio also sends lists nobody asked for (after a favourite or a playlist song was removed).
-    if (ref === undefined && this._refSeen) return;
-    if (ref !== undefined) this._refSeen = true;
+    // Volumio also sends lists nobody asked for (LIST_CHANGES).
+    if (ref === undefined) {
+      if (this._refSeen) return;
+      if (this._listsChanged) {
+        this._retryLists();
+        return;
+      }
+    } else if (!this._refProven) {
+      this._refProven = true;
+      this._setRefVersion(this._version || this._refVersion || "");
+    }
     this._resolvePending("browseLibrary:browse", page, ref);
   }
 
@@ -1727,6 +1786,7 @@ export class VolumioAdapter {
     clearTimeout(this._startTimer);
     this._startTimer = null;
     this._started = started;
+    if (started) this._send("getSystemVersion");
     const waiters = [...this._startWaiters];
     this._startWaiters.clear();
     for (const settle of waiters) settle(started);
@@ -1776,6 +1836,7 @@ export class VolumioAdapter {
       console.warn(`[volumio-adapter] Cannot emit '${event}': not connected`);
       return false;
     }
+    if (LIST_CHANGES.has(event)) this._listsChanged = true;
     const payload =
       data !== undefined && data !== null
         ? JSON.stringify([event, data])

@@ -90,7 +90,7 @@ timed("starting player: song requests wait, in order, everything else goes out",
   socket.receive("pushMyCollectionStats", { songs: 1 });
   await tick();
   assert.deepEqual(socket.events.slice(5), [
-    "browseLibrary", "search", "addToQueue", /* replaceAndPlay: a newer one came */ "playPlaylist", "enqueue", "addToFavourites", "addToPlaylist",
+    "getSystemVersion", "browseLibrary", "search", "addToQueue", /* replaceAndPlay: a newer one came */ "playPlaylist", "enqueue", "addToFavourites", "addToPlaylist",
   ]);
   await adapter.disconnect();
   await Promise.all(calls);
