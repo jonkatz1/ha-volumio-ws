@@ -21,14 +21,14 @@ var SWITCH_S = 600;
 var UNLINKED = /^access revoked\b/;
 var LINKED = { running: true, 'waiting-tunnel': true, lapsed: true };
 
-/** Of a service status (index.js _readStatus; null: none): linked to an account. */
+/** Of a service status (index.js _readStatus; null: none): linked to an account, whatever the tunnel does. */
 function isLinked(status) {
-  return !!status && LINKED[status.state] === true;
+  return !!status && (status.claimed === true || LINKED[status.state] === true);
 }
 
 /** ... waiting for a pairing code. */
 function waitsForCode(status) {
-  return !!status && (status.state === 'idle' || status.state === 'error');
+  return !!status && !isLinked(status) && (status.state === 'idle' || status.state === 'error');
 }
 
 function LinkWindow(opts) {

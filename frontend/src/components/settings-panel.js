@@ -628,7 +628,7 @@ class VolumioSettingsPanel extends LitElement {
   }
 
   _waitsForCode() {
-    return this._cloudState() === "idle" || this._cloudState() === "error";
+    return !isLinked(this.cloudStatus) && (this._cloudState() === "idle" || this._cloudState() === "error");
   }
 
   // A page around this one can hide it and take the user's clicks and typing, so no code is entered

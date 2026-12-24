@@ -149,6 +149,9 @@ test("a linked player shows the dashboard's name and ID for it and what to do wh
     assert.match(out, /linked to someone else's account: uninstall LitGUI/);
     assert.match(out, /Open your LitGUI dashboard on litgui\.com/);
   }
+  const crashed = settings({ ...waiting, state: "error", detail: "tunnel process exited", claimed: true, linkOpen: true, name: "Den", deviceId: ID });
+  assert.match(crashed, /On the dashboard: "Den"/);
+  assert.doesNotMatch(crashed, /pair-input|Linking is off/);
   assert.ok(settings({ ...waiting, state: "running", name: "", deviceId: ID }).includes(`On the dashboard: ID ${ID}`));
   for (const state of ["idle", "error", "claiming", "unavailable", "unsupported", "starting", "revoked"]) {
     assert.doesNotMatch(settings({ ...waiting, state }), /On the dashboard/, state);

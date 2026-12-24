@@ -293,6 +293,20 @@ req_field() {  # req_field <endpoint> <n> <field>: field of the n-th request bod
 req_status() { grep "\"ep\":\"$1\"" "$T/stub/requests.jsonl" | sed -n "${2}p" | sed -n 's/.*"status":\([0-9]*\).*/\1/p'; }
 total_reqs() { wc -l < "$T/stub/requests.jsonl"; }
 
+# A linked player takes no code, and one that is there anyway is not used after the link has ended.
+case_t59_revoke_discards_waiting_code() {
+  ctl code '{"code":"OLDCODE1","name":"Den"}' > /dev/null
+  pair_running || { bad "setup pair"; return; }
+  check "linked: status says so" test "$(status_get claimed)" = true
+  drop_code OLDCODE1
+  ctl revoke "{\"deviceId\":\"$(device_id)\"}" > /dev/null
+  check "back to idle" wait_for 40 state_is idle
+  check "no longer linked: status says so" test "$(status_get claimed)" = false
+  check "waiting code deleted" no_drop
+  command sleep 2
+  check "never claimed with it" eval 'state_is idle && [ "$(reqs claim)" = 1 ] && [ "$(reqs register)" = 1 ]'
+}
+
 case_revoke_confirmed_returns_idle() {
   WRAPPER_EXTRA="$D1_TRACE"
   pair_running || { bad "setup pair"; return; }
@@ -2522,6 +2536,7 @@ ALL_CASES=(
   ra_hung_request_bounded
   ra_schedule_and_retry
   ra_fixed_deadline
+  t59_revoke_discards_waiting_code
   revoke_confirmed_returns_idle
   revoke_spurious_401_resumes
   revoke_then_503_keeps_identity

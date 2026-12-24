@@ -492,6 +492,23 @@ test("pair: what travels over the network doesn't show the code and is no use to
   }
 });
 
+test("pair: a linked player takes no code, whatever its tunnel does; the switch doesn't open either", async () => {
+  try {
+    for (const state of ["error", "idle"]) {
+      fs.writeFileSync(statusFile, JSON.stringify({ state, detail: "tunnel process exited", origin: "https://preview.example", claimed: true }));
+      controller.linkWindow.open();
+      const r = await pair("localhost");
+      assert.equal(r.status, 409, r.body);
+      assert.deepEqual(pairDirEntries(), []);
+      assert.equal(JSON.parse((await request({ urlPath: "/api/cloud", host: "localhost" })).body).linkOpen, false);
+      assert.equal(controller.linkWindow.secondsLeft({ state: "idle" }), 0, "a link closes it");
+    }
+  } finally {
+    controller.linkWindow.open();
+    setStatus(null);
+  }
+});
+
 test("pair: only while linking is open -> 409 closed otherwise; the page is told", async () => {
   setStatus("idle");
   try {
