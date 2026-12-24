@@ -5,8 +5,14 @@
  * player list, or the panel in `app` mode for one player. The app sets `litnet` (its native layer;
  * the contract is in adapters/app-adapter.js), plus here:
  *   startDiscovery() / stopDiscovery()   the player list is on screen: look for players, check them
- *   addManual(address) -> player         the one address the page may pass on; rejects with a `code`
- *   removePlayer(id)
+ *   addManual(address)                   the one address the page may pass on; rejects with a `code`
+ *   removePlayer(id) -> { unlinked }     its link to this phone goes too, as with unlink()
+ * for remote access (components/app-remote.js; P9-DESIGN §2.2), where the codes and tokens never pass here:
+ *   link()                               opens LitGUI's site in the browser; rejects with a `code`
+ *   typeCode()                           asks for the browser's code in a dialog of the phone's own
+ *   retryLink() / cancelLink()
+ *   onLink(cb) -> unsubscribe            cb({ phase, error, retry, players }) now and on every change
+ *   unlink(id) -> { unlinked }           false: the phone forgot the player, but LitGUI couldn't be told
  * and `version`, and calls handleBack() for the phone's back button.
  *
  * Build: npm run build:app   (rollup.app.js — output goes to the sibling litgui-app checkout's www/,
@@ -17,7 +23,9 @@ import { LitElement, html, css } from "lit";
 import { keyed } from "lit/directives/keyed.js";
 import { appHistoryKey } from "./volumio-panel.js";
 import "./components/app-players.js";
+import { startLink } from "./components/app-remote.js";
 import { AppCache } from "./utils/app-cache.js";
+import { NOT_TOLD } from "./utils/remote-access.js";
 import { safeGet, safeSet, safeRemove } from "./utils/storage-utils.js";
 
 const LAST_PLAYER_KEY = "litgui-app-player";
@@ -32,6 +40,7 @@ export class LitguiApp extends LitElement {
       _last: { state: true },
       _adding: { state: true },
       _addError: { state: true },
+      _note: { state: true },
     };
   }
 
@@ -54,6 +63,7 @@ export class LitguiApp extends LitElement {
     this._last = new Map();
     this._adding = false;
     this._addError = "";
+    this._note = "";
   }
 
   willUpdate(changed) {
@@ -64,11 +74,14 @@ export class LitguiApp extends LitElement {
     let first = true;
     this.litnet.onPlayers((players) => {
       this._players = players;
-      if (!first) return;
-      first = false;
-      const last = safeGet(LAST_PLAYER_KEY);
-      if (players.some((p) => p.id === last && p.plugin === "current")) this._open(last);
-      else this._showPlayers();
+      const open = first ? safeGet(LAST_PLAYER_KEY) : this._player?.playerId;
+      // A linked player is known by a made-up id until it told its own (`was`): that is the same player.
+      const player = players.find((p) => p.id === open) || players.find((p) => open && p.was === open);
+      if (first) {
+        first = false;
+        if (player?.plugin === "current") this._open(player.id);
+        else this._showPlayers();
+      } else if (player && player.id !== open) this._open(player.id);
     });
   }
 
@@ -80,15 +93,18 @@ export class LitguiApp extends LitElement {
           .appPlayer=${this._player}
           @litgui-app-player=${this._onOpen}
           @litgui-app-players=${this._showPlayers}
+          @litgui-app-link=${this._onLink}
         ></volumio-panel>
       `);
     }
     return html`
       <litgui-app-players
         .players=${this._players}
+        .litnet=${this.litnet}
         .last=${this._last}
         .adding=${this._adding}
         .addError=${this._addError}
+        .note=${this._note}
         .version=${this.version}
         @litgui-app-player=${this._onOpen}
         @litgui-app-add=${this._onAdd}
@@ -117,11 +133,18 @@ export class LitguiApp extends LitElement {
   async _showPlayers() {
     this._player = null;
     this._addError = "";
+    this._note = "";
     this.litnet.startDiscovery();
     const entries = await Promise.all(
       this._players.map(async (p) => [p.id, (await this.cache.last(p.id, "state"))?.value])
     );
     this._last = new Map(entries);
+  }
+
+  /** Re-link from the panel: how far that is shows on the player list. */
+  async _onLink() {
+    this._showPlayers();
+    await startLink(this.litnet, () => {});
   }
 
   async _onAdd(e) {
@@ -139,7 +162,8 @@ export class LitguiApp extends LitElement {
     const { id } = e.detail;
     if (safeGet(LAST_PLAYER_KEY) === id) safeRemove(LAST_PLAYER_KEY);
     safeRemove(appHistoryKey(id));
-    await Promise.all([this.litnet.removePlayer(id), this.cache.clearPlayer(id)]);
+    const [removed] = await Promise.all([this.litnet.removePlayer(id), this.cache.clearPlayer(id)]);
+    this._note = removed?.unlinked === false ? NOT_TOLD : "";
   }
 }
 

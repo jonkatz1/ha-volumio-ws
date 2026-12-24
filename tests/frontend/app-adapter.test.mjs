@@ -174,6 +174,8 @@ test("player list: what each plugin state says", () => {
     assert.equal(playerStatus({ ...ME, plugin }), text);
   }
   assert.match(playerStatus({ ...ME, online: false }), /^Offline since /);
+  assert.equal(playerStatus({ ...ME, home: false }), "Ready, away from home");
+  assert.equal(playerStatus({ ...ME, online: false, remote: { state: "removed" } }), "Remote access was removed for this phone.");
 });
 
 // ── Transport ───────────────────────────────────────────────
@@ -269,6 +271,79 @@ test("wrong_player from an earlier connection leaves a newer one and its taps al
   answers[1](200, { id: net.taps[1].id, outcome: "ok", state: null });
   assert.deepEqual(await Promise.all([tap, waiting]), ["ok", "ok"]);
   assert.equal(net.pipes.length, 2);
+});
+
+test("a tap through the cloud: the server's answers mean what they mean in the cloud panel", async () => {
+  for (const [status, error, outcome] of [
+    [401, "token_revoked", "not_delivered"], [403, "subscription_required", "not_delivered"], [426, "app_upgrade_required", "not_delivered"],
+    [429, "Too many requests", "limited"], [502, "plugin_outdated", "plugin_outdated"], [502, "device_refused", "refused"],
+  ]) {
+    const { a, net } = await connected();
+    net.onTap = async () => ({ status, body: { error }, cloud: true });
+    assert.equal(await a._tap("pause"), outcome, error);
+    assert.equal(net.taps.length, 1, `${error}: not tried again`);
+  }
+  // At home the same status is the plugin's.
+  const { a, net } = await connected();
+  net.onTap = async () => ({ status: 404, body: null, cloud: false });
+  assert.equal(await a._tap("pause"), "plugin_outdated");
+});
+
+test("home to cloud with a tap out: it is not made twice, and the user is told to look", async () => {
+  const { a, net } = await connected();
+  const failed = [];
+  a.onTapFailed = ({ outcome }) => failed.push(outcome);
+  net.onTap = async () => { throw Object.assign(new Error("no answer"), { code: "no_answer" }); };
+  const next = a._tap("next");
+  const waiting = a._tap("volume", 20);
+  await flush();
+  net.pipe.drop(4900); // the phone left the home network
+  assert.equal(net.pipes.length, 2, "connected again at once, not after the backoff");
+  net.pipe.accept();
+  net.onTap = async () => { throw Object.assign(new Error("it may have run"), { code: "other_way" }); };
+  await flush();
+  mock.timers.tick(250);
+  assert.equal(await next, "unknown");
+  assert.equal(await waiting, "dropped", "it was aimed at what was playing before");
+  assert.equal(net.taps.length, 2, "and no third try");
+  assert.equal(net.taps[0].id, net.taps[1].id);
+  assert.deepEqual(failed, ["unknown"]);
+
+  // Back home: a new tap is a new tap.
+  net.pipe.drop(4900);
+  net.pipe.accept();
+  net.onTap = async (body) => ({ status: 200, body: { id: body.id, outcome: "ok", state: null }, cloud: false });
+  assert.equal(await a._tap("next"), "ok");
+  assert.equal(net.taps.length, 3);
+});
+
+test("another network while still connecting: connect again at once as well", async () => {
+  const { net } = await start();
+  net.pipe.drop(4900);
+  assert.equal(net.pipes.length, 2);
+  net.pipe.drop(1006);
+  assert.equal(net.pipes.length, 2, "any other end waits for the backoff");
+});
+
+test("a refused link: said while the player can't be reached at all, not while it works at home", async () => {
+  const { a, net } = await connected();
+  const link = (state, more) => {
+    net.players = [{ ...ME, ...more, remote: { state, ends: null } }];
+    for (const cb of net.watchers) cb(net.players);
+  };
+  link("removed");
+  assert.equal(a.remoteProblem, "");
+  net.pipe.drop(4401);
+  net.pipe.drop(1006);
+  assert.equal(a.offline, true);
+  assert.equal(a.remoteProblem, "Remote access was removed for this phone.");
+  assert.equal(a.needsRelink, true);
+  link("inactive", { online: false });
+  assert.match(a.remoteProblem, /isn't active for this account\. Home-network control still works\.$/);
+  assert.equal(a.needsRelink, false);
+  const pipes = net.pipes.length;
+  link("ok", { online: false });
+  assert.equal(net.pipes.length, pipes + 1, "linked again: connects at once");
 });
 
 /** One tap whose tries end like `tries`: an HTTP status, "not_sent" or "timeout" (no answer). */

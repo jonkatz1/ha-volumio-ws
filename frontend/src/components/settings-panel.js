@@ -5,6 +5,7 @@
  *   clickAction: string - "play_now" | "add_to_queue"
  *   queueThumbnails: boolean
  *   browseViewMode: string - "grid" | "list"
+ *   remote: object - phone app: { litnet, player } for <litgui-app-remote>, which the app's shell loads
  *   aboutInfo: object - { volumioUrl, entityId }
  *   siteOrigin: string - cloud mode: the Worker-injected account site (<meta name="litgui-site">)
  *   haCloud: array|null - HA mode: one entry per player, { id, name, host, result } where result
@@ -28,6 +29,7 @@ class VolumioSettingsPanel extends LitElement {
       aboutInfo: { type: Object },
       standalone: { type: Boolean },
       app: { type: Boolean },
+      remote: { attribute: false },
       uiPort: { type: String, attribute: "ui-port" },
       cloudStatus: { type: Object },
       cloudPairPending: { type: Boolean },
@@ -417,6 +419,7 @@ class VolumioSettingsPanel extends LitElement {
     this.aboutInfo = {};
     this.standalone = false;
     this.app = false;
+    this.remote = null;
     this.uiPort = "";
     this.cloudStatus = null;
     this._pairDraft = new PairDraft();
@@ -572,6 +575,11 @@ class VolumioSettingsPanel extends LitElement {
             <button class="btn" @click=${() => this._emitApp("litgui-app-clear-cache")}>Clear</button>
           </div>
         </div>
+        ${this.remote ? html`
+          <div class="section">
+            <litgui-app-remote .litnet=${this.remote.litnet} .player=${this.remote.player}></litgui-app-remote>
+          </div>
+        ` : ""}
       ` : ""}
 
       ${this.aboutInfo.volumioUrl && this.standalone && this.uiPort === "7777" ? html`

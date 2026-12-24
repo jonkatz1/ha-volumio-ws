@@ -195,7 +195,7 @@ test("history is the player's own and goes with it", async () => {
   assert.deepEqual(open("a")._history.map((h) => h.uri), ["a-uri"]);
 
   open("b")._recordHistory({ title: "Song of B", uri: "b-uri", state: "playing", source: "qobuz" });
-  const app = bare(customElements.get("litgui-app"), { litnet: { async removePlayer() {} }, cache: { async clearPlayer() {} } });
+  const app = bare(customElements.get("litgui-app"), { _note: "", litnet: { async removePlayer() {} }, cache: { async clearPlayer() {} } });
   await app._onRemove({ detail: { id: "a" } });
   assert.deepEqual([open("a")._history, open("b")._history.map((h) => h.uri)], [[], ["b-uri"]]);
 });
@@ -209,4 +209,95 @@ test("a queue the app can't take says so instead of looking empty", () => {
   const shown = text(p._renderQueuePanel());
   assert.match(shown, /Queue too large to show/);
   assert.doesNotMatch(shown, /0 tracks|Queue is empty/);
+});
+
+// ── Remote access (P9-C) ────────────────────────────────────
+
+const words = (v) => (v?.strings ? v.strings.reduce((s, x, i) => s + x + words(v.values[i]), "") : Array.isArray(v) ? v.map(words).join("") : ["string", "number"].includes(typeof v) ? String(v) : "");
+
+function app(fields) {
+  const calls = [];
+  const litnet = Object.fromEntries(["stopDiscovery", "startDiscovery", "link"].map((m) => [m, async () => { calls.push(m); }]));
+  litnet.onPlayers = (cb) => { litnet.tell = cb; };
+  const el = bare(customElements.get("litgui-app"), { litnet, cache: { last: async () => null }, _players: [], _player: null, _last: new Map(), _note: "", _addError: "", ...fields });
+  return { el, litnet, calls };
+}
+
+test("a linked player opened before its own id was known stays the open one when it is", () => {
+  storage.reset();
+  const { el, litnet } = app();
+  const made = { id: "cloud-1", was: "cloud-1", plugin: "current", name: "Cabin", remote: { state: "ok" } };
+  el._start();
+  litnet.tell([made]);
+  el._open("cloud-1");
+  litnet.tell([{ ...made, id: "uuid-9" }]);
+  assert.equal(el._player.playerId, "uuid-9");
+  // And after a restart that remembers the made-up one.
+  storage.map.set("litgui-app-player", "cloud-1");
+  const again = app();
+  again.el._start();
+  again.litnet.tell([{ ...made, id: "uuid-9" }]);
+  assert.equal(again.el._player.playerId, "uuid-9");
+});
+
+test("offline because the link was refused: the bar says why, and Re-link leads to the player list", async () => {
+  const p = panel();
+  Object.assign(p._adapter, { offline: true, lastSeen: 0, remoteProblem: "Remote access was removed for this phone.", needsRelink: true });
+  assert.match(words(p._renderAppBar()), /Player offline.*Remote access was removed for this phone\..*Re-link/);
+  p._adapter.needsRelink = false;
+  assert.doesNotMatch(words(p._renderAppBar()), /Re-link/);
+  assert.equal(p._tapFailedText("not_delivered"), "Remote access was removed for this phone.");
+  const { el, calls } = app({ _player: { playerId: "a" } });
+  await el._onLink();
+  assert.deepEqual([el._player, calls], [null, ["startDiscovery", "link"]]);
+});
+
+test("removing a linked player: said so when LitGUI couldn't be told", async () => {
+  const { el, litnet } = app();
+  el.cache.clearPlayer = async () => {};
+  for (const [unlinked, note] of [[false, /LitGUI couldn't be told/], [true, /^$/], [null, /^$/]]) {
+    litnet.removePlayer = async () => ({ unlinked });
+    await el._onRemove({ detail: { id: "a" } });
+    assert.match(el._note, note);
+  }
+});
+
+test("the remote access card: every state in words, no prices, no way to buy", async () => {
+  const Remote = customElements.get("litgui-app-remote");
+  const card = (players, progress = { phase: "idle" }) => words(bare(Remote, { player: "", _players: players, _progress: progress, _confirm: "", _note: "" }).render());
+  const linked = (state, ends = null) => [{ id: "a", name: "Office", remote: { state, ends } }];
+  const shown = {
+    none: card([{ id: "a", name: "Office" }]),
+    ok: card(linked("ok")),
+    ends: card(linked("ok", Date.UTC(2027, 10, 20))),
+    ...Object.fromEntries(["inactive", "old_app", "removed", "broken", "locked"].map((s) => [s, card(linked(s))])),
+    ...Object.fromEntries(["waiting", "working"].map((phase) => [phase, card([], { phase })])),
+    done: card(linked("ok"), { phase: "done", players: ["Office"] }),
+    ...Object.fromEntries(["code_shape", "code_invalid", "not_started", "busy", "players_changed", "inactive", "too_many", "offline", "unavailable", "unexpected", "storage", "no_browser"]
+      .map((error) => [`failed: ${error}`, card([], { phase: "failed", error, retry: ["busy", "too_many", "offline"].includes(error) })])),
+  };
+  assert.doesNotMatch(shown.none, /Unlink/);
+  assert.match(shown.none, />Link this phone</);
+  assert.match(shown.ok, /Office.*Linked to this phone.*Unlink/s);
+  assert.match(shown.ends, /Re-link remote access for Office before .*Nov/);
+  assert.match(shown.inactive, /Remote access isn't active for this account\. Home-network control still works\./);
+  assert.doesNotMatch(shown.inactive, />Re-link</);
+  for (const s of ["removed", "broken", "locked"]) assert.match(shown[s], />Re-link</, s);
+  assert.match(shown.waiting, />Enter code<.*>Cancel</s);
+  assert.match(shown["failed: busy"], />Try again<.*>Start again</s);
+  assert.match(shown["failed: code_shape"], /8 letters and digits.*>Enter code</s);
+  assert.equal(new Set(Object.values(shown)).size, Object.keys(shown).length, "each has its own words");
+  for (const [name, text] of Object.entries(shown)) {
+    assert.doesNotMatch(text, /href|https?:|\$|€|price|plan\b|subscri|upgrade|\bbuy|purchas|\bpay|billing/i, name);
+  }
+});
+
+test("unlink asks once more, then says when LitGUI couldn't be told", async () => {
+  const asked = [];
+  const el = bare(customElements.get("litgui-app-remote"), { _confirm: "", _note: "", litnet: { unlink: async (id) => { asked.push(id); return { unlinked: false }; } } });
+  await el._onUnlink("a");
+  assert.deepEqual(asked, []);
+  await el._onUnlink("a");
+  assert.deepEqual(asked, ["a"]);
+  assert.match(el._note, /couldn't be told/);
 });

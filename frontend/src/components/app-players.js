@@ -3,20 +3,25 @@
  * network, remembered or added by address, with what the app can do with it.
  *
  * Properties:
- *   players: array - LitNet's players [{ id, name, address, online, plugin, manual, lastSeen }];
- *     plugin is "current", "outdated", "none" or "unknown" (P9-DESIGN §3.2 step 2)
+ *   players: array - LitNet's players [{ id, name, address, home, online, plugin, manual, lastSeen, remote? }];
+ *     plugin is "current", "outdated", "none" or "unknown" (P9-DESIGN §3.2 step 2); home: it answers on this
+ *     network; online: here or through the cloud; remote: its link to this phone (utils/remote-access.js)
+ *   litnet: the native layer, for the remote access part
  *   last: Map id -> cached last state (Volumio pushState)
  *   adding: boolean - an address is being checked
  *   addError: string - LitNet's code for the last address refused, or ""
+ *   note: string - something to say about the last player removed, or ""
  *   version: string - app version
  *
  * Events: litgui-app-player { id }, litgui-app-add { address }, litgui-app-remove { id }
  */
 import { LitElement, html, css } from "lit";
 import { formatClock } from "../utils/format-utils.js";
+import { remoteProblem } from "../utils/remote-access.js";
 import { iconLight } from "../assets/branding/index.js";
 import { unsafeHTML } from "lit/directives/unsafe-html.js";
 import "./litgui-icon.js";
+import "./app-remote.js";
 
 const ADD_ERRORS = {
   invalid_address: "Enter the player's IP address or name, for example 192.168.1.20.",
@@ -31,17 +36,20 @@ const ADD_ERRORS = {
 export function playerStatus(p) {
   if (p.plugin === "none") return "Install LitGUI on this player";
   if (p.plugin === "outdated") return "Update LitGUI on this player";
-  if (!p.online) return p.lastSeen ? `Offline since ${formatClock(p.lastSeen)}` : "Offline";
-  return p.plugin === "current" ? "Ready" : "Checking…";
+  if (!p.online) return remoteProblem(p) || (p.lastSeen ? `Offline since ${formatClock(p.lastSeen)}` : "Offline");
+  if (p.plugin !== "current") return "Checking…";
+  return p.home === false ? "Ready, away from home" : "Ready";
 }
 
 class LitguiAppPlayers extends LitElement {
   static get properties() {
     return {
       players: { attribute: false },
+      litnet: { attribute: false },
       last: { attribute: false },
       adding: { type: Boolean },
       addError: { type: String },
+      note: { type: String },
       version: { type: String },
       _confirm: { state: true },
     };
@@ -197,6 +205,9 @@ class LitguiAppPlayers extends LitElement {
         font-size: 13px;
         color: var(--error-color, #cf6679);
       }
+      litgui-app-remote {
+        margin-top: 32px;
+      }
       footer {
         margin-top: 32px;
         text-align: center;
@@ -209,9 +220,11 @@ class LitguiAppPlayers extends LitElement {
   constructor() {
     super();
     this.players = [];
+    this.litnet = null;
     this.last = new Map();
     this.adding = false;
     this.addError = "";
+    this.note = "";
     this.version = "";
     this._confirm = "";
   }
@@ -225,6 +238,7 @@ class LitguiAppPlayers extends LitElement {
       ${this.players.length
         ? html`<ul>${this.players.map((p) => this._renderPlayer(p))}</ul>`
         : html`<div class="empty" role="status">Looking for players on this network…</div>`}
+      ${this.note ? html`<div class="error" role="alert">${this.note}</div>` : ""}
       <form @submit=${this._onAdd}>
         <label for="address">Add a player by address</label>
         <div class="row">
@@ -233,6 +247,7 @@ class LitguiAppPlayers extends LitElement {
         </div>
         ${this.addError ? html`<div class="error" role="alert">${ADD_ERRORS[this.addError] || "The player couldn't be added."}</div>` : ""}
       </form>
+      <litgui-app-remote .litnet=${this.litnet}></litgui-app-remote>
       ${this.version ? html`<footer>LitGUI app ${this.version}</footer>` : ""}
     `;
   }
@@ -249,10 +264,10 @@ class LitguiAppPlayers extends LitElement {
             <div class="name">${p.name}</div>
             <div class="sub">${playerStatus(p)}</div>
             ${track ? html`<div class="sub">${p.online ? "Last seen playing" : "Last played"}: ${track}</div>` : ""}
-            <div class="sub">${p.address}</div>
+            ${p.address ? html`<div class="sub">${p.address}</div>` : ""}
           </span>
         </button>
-        ${p.online && !p.manual ? "" : html`
+        ${p.home && !p.manual ? "" : html`
           <button
             class="remove ${confirm ? "confirm" : ""}"
             aria-label="Remove ${p.name}"

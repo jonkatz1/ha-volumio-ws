@@ -4,24 +4,30 @@
  * Same EIO3 protocol and public contract as volumio-adapter.js; only the transport differs: the
  * page is https://localhost inside the app, so nothing goes over fetch / WebSocket to the player.
  * Every call is an operation on a player id, done by the app's native layer ("LitNet"), which alone
- * knows the player's address and enforces what may be reached. One adapter serves ONE player for
+ * knows the player's address, holds the tokens and enforces what may be reached. It also picks the way:
+ * at home, or through the cloud for a player linked to this phone; a socket keeps its way until it closes
+ * (§3.4). One adapter serves ONE player for
  * its whole life: switching players mounts a new panel, so a multi-step command can't cross over.
  *
  * LitNet (built by the app from its native plugin; a fake in the tests):
  *   openSocket(id)            -> { readyState, send(text), close(), addEventListener(type, fn) }:
  *                                the player's socket.io WebSocket, frames as they are
  *                                It opens only once the device at the other end proved to be this
- *                                player; taps, rest and art need that socket open
- *   tap(id, body, socket)     -> { status, body }; rejects with code "not_sent" when nothing left
- *                                the phone, with anything else when no answer came. It goes out only
- *                                while `socket` (from openSocket) is open, and names the player:
- *                                another one's plugin answers 403 wrong_player
+ *                                player; taps, rest and art need that socket open. Close code 4900:
+ *                                the phone is on another network, connect again at once
+ *   tap(id, body, socket)     -> { status, body, cloud }; rejects with code "not_sent" when nothing left
+ *                                the phone, "other_way" when an earlier try with that id may have
+ *                                reached the player at home and this one would go through the cloud, or
+ *                                the reverse (nothing is sent), and with anything else when no answer
+ *                                came. It goes out only while `socket` (from openSocket) is open, and
+ *                                names the player: another one's plugin answers 403 wrong_player.
+ *                                `cloud`: the answer is LitGUI's server's, as in cloud-adapter.js
  *   rest(id, endpoint, data)  -> { status, body } of Volumio's pluginEndpoint
  *   artBase(id)               -> URL prefix the native layer serves this player's /albumart under
  *   art(id, ref, { signal })  -> Response for a player-relative art ref ("/albumart?…")
  *   clearArt()                -> forget every cached picture
- *   onPlayers(cb)             -> unsubscribe; cb([{ id, name, address, online, plugin, … }]) now and
- *                                on every change
+ *   onPlayers(cb)             -> unsubscribe; cb([{ id, name, address, home, online, plugin, remote?, … }])
+ *                                now and on every change (components/app-players.js)
  *
  * Offline (§6): the last state, queue and every page seen are cached per player. A cached page is
  * returned at once and refreshed from the player behind it (onPageRefreshed); while the player can't
@@ -33,6 +39,8 @@
  */
 
 import { VolumioAdapter } from "./volumio-adapter.js";
+import { cloudTapOutcome } from "./cloud-adapter.js";
+import { remoteProblem, needsRelink } from "../utils/remote-access.js";
 import { setArtFetch } from "../utils/art-loader.js";
 
 // Read services whose answers are cached, and their cache key.
@@ -74,6 +82,9 @@ const HOSTED_ART = /"https?:\/\/[^"/]+(\/albumart["?])/g;
 // What the native layer puts in place of a message over its limit: ["litgui:tooLarge", event].
 const TOO_LARGE = '42["litgui:tooLarge",';
 
+// The native layer's close code for a socket that ended with the network it was on.
+const MOVED = 4900;
+
 // Every entry is a row on screen, however short it is.
 export const QUEUE_MAX_ENTRIES = 5000;
 
@@ -87,6 +98,7 @@ export class AppAdapter extends VolumioAdapter {
     this._offPlayers = null;
     this._offline = false;
     this._wrongPlayer = false;      // the last tap reached another player, which refused it
+    this._tapByCloud = false;       // the last tap's answer came from LitGUI's server
     this._lastSeen = 0;             // Date.now() of the player's last frame in this session
     this._shownLast = false;        // a cached state is available (ready before the first push)
     this._lanes = new Map();        // lane -> promise of its last request
@@ -117,8 +129,11 @@ export class AppAdapter extends VolumioAdapter {
       const was = this._players.find((p) => p.id === playerId);
       this._players = players;
       this._fireDevices();
-      // The native side just found the player again (maybe elsewhere): don't wait for the backoff.
-      if (was && !was.online && players.some((p) => p.id === playerId && p.online)) this.reconnectNow();
+      if (this._offline) this._fireState(this.getState()); // what is said about it may have changed
+      // The native side just found the player again (maybe elsewhere), or its link works again: don't wait
+      // for the backoff.
+      const now = players.find((p) => p.id === playerId);
+      if (was && now && ways(now).some((open, i) => open && !ways(was)[i])) this.reconnectNow();
     });
     this._showLast();
     return super.connect({ host: playerId });
@@ -138,7 +153,12 @@ export class AppAdapter extends VolumioAdapter {
   }
 
   _newSocket() {
-    return this._litnet.openSocket(this._playerId);
+    const socket = this._litnet.openSocket(this._playerId);
+    // Before the base adapter's own listener, which reads the delay.
+    socket.addEventListener("close", (e) => {
+      if (e.code === MOVED && this._ws === socket) this._afterCloseDelay = 0;
+    });
+    return socket;
   }
 
   async _tapSend(body, signal) {
@@ -149,10 +169,12 @@ export class AppAdapter extends VolumioAdapter {
     // Also when this try has timed out by then: the retry must not go out on the same connection.
     sent.then((r) => { if (isWrongPlayer(r.status, r.body)) this._leaveWrongPlayer(socket); }, () => {});
     try {
-      const { status, body: answer } = await abortable(sent, signal);
+      const { status, body: answer, cloud } = await abortable(sent, signal);
+      this._tapByCloud = !!cloud;
       return { status, answer };
     } catch (err) {
       if (err?.code === "not_sent") return null;
+      if (err?.code === "other_way") return { status: 0, answer: null };
       throw err;
     }
   }
@@ -169,7 +191,25 @@ export class AppAdapter extends VolumioAdapter {
 
   _tapStatusOutcome(status, answer) {
     this._wrongPlayer = isWrongPlayer(status, answer);
-    return super._tapStatusOutcome(status, answer);
+    if (status === 0) return "unknown"; // an earlier try may have run
+    if (!this._tapByCloud) return super._tapStatusOutcome(status, answer);
+    // A refused link: turned away before the player. onPlayers says why (remoteProblem).
+    if (status === 401 || status === 426) return "not_delivered";
+    return cloudTapOutcome(status, answer);
+  }
+
+  /** Why the player can't be reached away from home, while it can't be reached at all; or "". */
+  get remoteProblem() {
+    return this._offline ? remoteProblem(this._me) : "";
+  }
+
+  /** Would linking this phone again help? */
+  get needsRelink() {
+    return this._offline && needsRelink(this._me);
+  }
+
+  get _me() {
+    return this._players.find((p) => p.id === this._playerId);
   }
 
   /** In onTapFailed: the tap was refused because it reached another player. */
@@ -465,6 +505,11 @@ export class AppAdapter extends VolumioAdapter {
     if (answer === null) this._missing.add(responseKey);
     return answer;
   }
+}
+
+/** What could make a connection work: the player is there, it is at home, its link is good. */
+function ways(p) {
+  return [p.online, p.home, p.remote?.state === "ok"];
 }
 
 /** The plugin's answer to a tap that names another player. */

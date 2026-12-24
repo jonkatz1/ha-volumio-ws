@@ -567,6 +567,16 @@ class VolumioPanel extends LitElement {
           background: var(--card-background-color, #1a1a1a);
           border-bottom: 1px solid var(--divider-color, rgba(255, 255, 255, 0.08));
         }
+        .app-bar .relink {
+          min-height: 40px;
+          padding: 0 16px;
+          font: inherit;
+          font-weight: 600;
+          color: var(--primary-color, #ef9f27);
+          background: transparent;
+          border: none;
+          cursor: pointer;
+        }
 
         .device-offline {
           display: flex;
@@ -961,6 +971,7 @@ class VolumioPanel extends LitElement {
     }
     // Phone app only.
     if (this._adapter.wrongPlayer) return "This isn't the player you opened. Reconnecting.";
+    if (this._adapter.remoteProblem) return this._adapter.remoteProblem;
     return "Couldn't reach your player.";
   }
 
@@ -1082,11 +1093,19 @@ class VolumioPanel extends LitElement {
   _renderAppBar() {
     if (this._adapter.offline) {
       const seen = this._adapter.lastSeen;
-      return html`<div class="app-bar" role="status">Player offline${seen ? ` since ${formatClock(seen)}` : ""}</div>`;
+      return html`<div class="app-bar" role="status">Player offline${seen ? ` since ${formatClock(seen)}` : ""}${this._renderRemoteProblem()}</div>`;
     }
     if (!this._pull) return "";
     const text = { pull: "Pull to refresh", release: "Release to refresh", busy: "Refreshing…" }[this._pull];
     return html`<div class="app-bar" role="status">${text}</div>`;
+  }
+
+  /** Phone app: why the player can't be reached away from home either, and the way to link again. */
+  _renderRemoteProblem() {
+    const { remoteProblem, needsRelink } = this._adapter;
+    if (!remoteProblem) return "";
+    const relink = () => this.dispatchEvent(new CustomEvent("litgui-app-link", { bubbles: true, composed: true }));
+    return html`<div>${remoteProblem}</div>${needsRelink ? html`<button class="relink" @click=${relink}>Re-link</button>` : ""}`;
   }
 
   /** What the players show next to a state that is not fresh. */
@@ -1896,6 +1915,7 @@ class VolumioPanel extends LitElement {
         browse-view-mode="${this._settingBrowseViewMode}"
         .standalone=${this._mode === "volumio"}
         .app=${this._mode === "app"}
+        .remote=${this._mode === "app" ? { litnet: this.appPlayer?.litnet, player: this.appPlayer?.playerId } : null}
         .cloudStatus=${this._cloudStatus}
         .cloudPairPending=${this._cloudPairPending}
         .cloudPairError=${this._cloudPairError}
