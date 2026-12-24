@@ -1130,11 +1130,25 @@ test("artist queries: 25 different songs, whatever copies they have; the pick re
   const names = Array.from({ length: 10 }, (_, i) => `Artist ${i}`);
   const y = await gathered(env, names.map((q) => ({ q, kind: "artist" })), Object.fromEntries(names.map((q) => [q, answer(...twice(q, 30))])));
   assert.ok(y.artists.length <= 200 && Buffer.byteLength(JSON.stringify(env.steps[1].body)) <= 20480 - 1024);
-  assert.deepEqual(names.map((a) => y.artists.filter((b) => b === a).length), Array(10).fill(20), "ten artists share the 200");
+  assert.deepEqual(names.map((a) => y.artists.filter((b) => b === a).length), Array(10).fill(10), "ten artists share 100");
+  const mixed = await gathered(env, [...names.slice(0, 4).map((q) => ({ q, kind: "artist" })), { q: "rock", kind: "genre" }], { ...Object.fromEntries(names.map((q) => [q, answer(...twice(q, 30))])), rock: answer(...by("Other", 25)) });
+  assert.equal(mixed.artists.length, 125, "only artist queries share it");
   // with want.versions each recording is a song
   env.stepScript.plan = { status: 200, body: { title: "x", queries: [{ q: "Queen", kind: "artist" }], want: { artists: ["Queen"], versions: true } } };
   await yearsFor(env, { Queen: answer(...["Live", "Demo", "Remix", "Acoustic", "Live at Wembley"].map((v) => songOf("qobuz", "Queen", "A", { title: `Innuendo (${v})` })), ...by("ABBA", 3)) });
   assert.deepEqual(env.steps[1].body.candidates.map((c) => c.a), Array(5).fill("Queen"));
+}));
+
+test("artist queries: eight artists with long Cyrillic titles all fit the pick request, with their years", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const names = ["Кино", "Аквариум", "Алиса", "Сплин", "Мумий Тролль", "Наутилус Помпилиус", "Земфира", "Машина Времени"], album = "Лучшие песни разных лет";
+  const results = Object.fromEntries(names.map((a, k) => [a, answer(...Array.from({ length: 30 }, (_, i) =>
+    songOf("qobuz", a, album, { title: `${i} Последний герой нашего времени и его песни` })), albumOf("qobuz", a, album, 1985 + k))]));
+  await gathered(env, names.map((q) => ({ q, kind: "artist" })), results);
+  const rows = env.steps[1].body.candidates;
+  assert.deepEqual(names.map((a) => rows.filter((c) => c.a === a).length), Array(8).fill(12));
+  assert.deepEqual(rows.filter((c) => c.y !== 1985 + names.indexOf(c.a)), []);
 }));
 
 test("artist queries: the same Build again, its songs still queued: what the search left out comes back when fewer than 5 are left", withEnv(async (env) => {

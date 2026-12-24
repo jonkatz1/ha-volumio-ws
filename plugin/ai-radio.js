@@ -73,6 +73,7 @@ var WANT_MAX = 5; // artists a plan can name, to hear and to compare to
 var PER_QUERY_MAX = 25;
 var CANDIDATES_MAX = 200;
 var ALBUM_SONGS_MAX = 15;
+var ARTIST_SHARE = 100; // different songs all artist queries of a plan keep together
 var ARTIST_SONGS_MIN = 5; // with fewer different songs of its artist, an artist query keeps all it found
 var PICK_BYTES_MAX = 20480 - 1024; // build pick byte cap (§7.2) less a margin for the server template
 var YEAR_BYTES = ',"y":1998'.length; // what a year adds to a candidate
@@ -1592,7 +1593,9 @@ AiRadio.prototype._runJob = function (job) {
       job.phase = 'searching';
       var all = [];
       var i = 0;
-      var most = Math.min(PER_QUERY_MAX, Math.floor(CANDIDATES_MAX / qs.length)); // so that the last searches are not cut off
+      // The artists share half of the candidates: more, and the byte cap cuts off the last ones and most years.
+      var artists = qs.filter(function (q) { return q.kind === 'artist'; }).length;
+      var most = Math.min(PER_QUERY_MAX, Math.floor(ARTIST_SHARE / Math.max(1, artists)));
       var worker = function () {
         if (i >= qs.length) return Promise.resolve();
         return self._gatherQuery(job, qs[i++], years, aside, most).then(function (songs) { all = all.concat(songs); return worker(); });
