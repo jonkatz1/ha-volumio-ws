@@ -39,7 +39,7 @@ async function player(t, { queue = [1, 2, 3].map((n) => song(n)), position = 0, 
   let sm;
   // mpd: one song, commands answered after 2 ms, then a state update
   const mpd = {
-    status: "stop", song: null, hang: false,
+    status: "stop", song: null, hang: false, stopMs: 2,
     push() {
       const on = mpd.status !== "stop";
       sm.syncState({ status: mpd.status, position: on ? 0 : null, seek: on ? 5000 : null, duration: on ? (mpd.song.startsWith("webradio") ? 0 : 300) : null, title: null, artist: null, album: null, uri: on ? "file" : null, isStreaming: false }, "mpd");
@@ -51,7 +51,7 @@ async function player(t, { queue = [1, 2, 3].map((n) => song(n)), position = 0, 
       setTimeout(() => { const was = mpd.status; act();
         d.resolve();
         if (mpd.status !== was || cmd.startsWith("play")) setTimeout(() => { mpd.push(); if (mpd.status === "play") mpd.push(); }, 1); // (mpd announces a start twice)
-      }, 2);
+      }, cmd === "stop" ? mpd.stopMs : 2);
       return d.promise;
     },
   };
@@ -110,7 +110,7 @@ async function player(t, { queue = [1, 2, 3].map((n) => song(n)), position = 0, 
   log.length = 0;
   mpd.hang = hang;
   const controller = new Controller({ coreCommand: router, logger: router.logger });
-  const taps = new TapHandler({ router: controller._tapRouter(), pollMs: 5, steadyMs: 100, deadlineMs: 400, quietMs: 500, waitingMs: 150, expireMs: 700, settleCapMs: 1500 });
+  const taps = new TapHandler({ router: controller._tapRouter(), pollMs: 5, steadyMs: 100, deadlineMs: 400, quietMs: 500, expireMs: 700, settleCapMs: 1500 });
   const tap = async (cmd) => {
     const t0 = Date.now();
     const { body } = await taps.handle({ id: `volumiotap${String(++seq).padStart(12, "0")}`, cmd });
@@ -118,7 +118,7 @@ async function player(t, { queue = [1, 2, 3].map((n) => song(n)), position = 0, 
   };
   /** The song that sounds, if any, and where Volumio is. */
   const now = () => [sm.currentStatus, sm.currentPosition, mpd.status === "play" ? mpd.song : null];
-  return { sm, mpd, plugins, log, tap, now };
+  return { sm, mpd, plugins, router, log, tap, now };
 }
 
 for (const service of ["qobuz", "mpd"]) {
@@ -278,18 +278,60 @@ test("a source with no Next or Previous (AirPlay): unchanged at once, a Play beh
 });
 
 for (const [name, set] of [
-  ["Spotify Connect (volatile)", { isVolatile: true, volatileService: "spop", currentStatus: "pause", volatileState: { status: "pause", title: "x" } }],
-  ["a service that follows itself", { isConsume: true, consumeUpdateService: "spop", currentStatus: "pause", consumeState: { status: "pause", service: "spop" } }],
+  ["Spotify Connect (volatile)", { isVolatile: true, volatileService: "spop", currentStatus: "pause", volatileState: { status: "pause", title: "a", uri: "a" } }],
+  ["a service that follows itself", { isConsume: true, consumeUpdateService: "spop", currentStatus: "pause", consumeState: { status: "pause", service: "spop", uri: "a" } }],
 ]) {
-  test(`${name}, paused: Next goes to it, once; without a reaction it holds a waiting Pause 1.5 s, not 5 s`, async (t) => {
-    const p = await player(t, { status: "stop", set });
-    let calls = 0;
-    p.plugins.spop = { next() { calls++; }, previous() {}, pause() {}, stop() {} };
-    const [next, pause] = await Promise.all([p.tap("next"), p.tap("pause")]);
-    assert.equal(next.outcome, "timeout", "whether it still comes isn't known");
-    assert.ok(next.ms >= 140 && pause.ms < 250, `${next.ms} ms, ${pause.ms} ms`);
-    assert.equal(pause.outcome, "ok");
-    assert.equal(calls, 1);
-    assert.deepEqual(p.log, []);
-  });
+  for (const s of [2, 4]) {
+    test(`${name}, paused: Next goes to it, once, and is done ${s} s later: a Pause behind it waits for that`, async (t) => {
+      const p = await player(t, { status: "stop", set });
+      const did = [];
+      p.plugins.spop = {
+        next() {
+          did.push("next");
+          setTimeout(() => {
+            did.push("skipped");
+            for (let i = 0; i < 2; i++) p.sm.syncState({ status: "play", title: "b", uri: "b", seek: 0, duration: 300, service: "spop" }, "spop");
+          }, s * 100);
+        },
+        previous() {}, stop() {},
+      };
+      const router = p.router;
+      router.servicePause = () => { did.push("pause"); };
+      const [, pause] = await Promise.all([p.tap("next"), p.tap("pause")]);
+      assert.equal(pause.outcome, "ok");
+      assert.deepEqual(did, ["next", "skipped", "pause"]);
+      assert.deepEqual(p.log, []);
+    });
+  }
 }
+
+for (const service of ["qobuz", "mpd"]) {
+  for (const cmd of ["next", "prev"]) {
+    test(`${cmd} on a ${service} song paused in its first second, the player takes 3 s to stop, Play waits behind it: the new song plays, once`, async (t) => {
+      const p = await player(t, { position: 1, queue: [1, 2, 3].map((n) => song(n, service)) });
+      p.sm.currentSeek = 500;
+      p.mpd.stopMs = 300;
+      const [skip, play] = await Promise.all([p.tap(cmd), p.tap("play")]);
+      await wait(TICK);
+      const n = cmd === "next" ? 3 : 1;
+      assert.deepEqual(p.log, ["stop", `play ${service}://${n}`]);
+      assert.deepEqual(p.now(), ["play", n - 1, `${service}://${n}`]);
+      assert.equal(play.outcome, "ok");
+      assert.ok(skip.outcome === "ok" || skip.outcome === "timeout", skip.outcome); // (at the edge of its deadline)
+    });
+  }
+}
+
+test("Next on the last song, paused, with a slow stop and Play behind it: Volumio's reset to the first song comes first, then that one plays", async (t) => {
+  for (const queue of [[song(1), song(2)], [song(1)]]) {
+    const p = await player(t, { position: queue.length - 1, queue });
+    p.sm.currentSeek = 500;
+    p.mpd.stopMs = 250;
+    const [next, play] = await Promise.all([p.tap("next"), p.tap("play")]);
+    await wait(2 * TICK);
+    assert.equal(next.outcome, "ok");
+    assert.equal(play.outcome, "ok");
+    assert.deepEqual(p.log, ["stop", "play qobuz://1"]);
+    assert.deepEqual(p.now(), ["play", 0, "qobuz://1"]);
+  }
+});
