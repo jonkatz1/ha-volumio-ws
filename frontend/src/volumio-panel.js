@@ -80,7 +80,7 @@ class VolumioPanel extends LitElement {
       narrow: { type: Boolean },
       route: { type: Object },
       panel: { type: Object },
-      // Phone app (`app` attribute, P9-A): { litnet, playerId, cache }, set before connecting
+      // Phone app (`app` attribute, P9-A): { litnet, playerId, cache, anchor }, set before connecting
       appPlayer: { attribute: false },
       _pull: { type: String, state: true },
       // Internal state
@@ -978,7 +978,7 @@ class VolumioPanel extends LitElement {
   // ── Phone app (P9-A) ──────────────────────────────────────
 
   _connectApp() {
-    const { litnet, playerId, cache } = this.appPlayer;
+    const { litnet, playerId, cache, anchor } = this.appPlayer;
     this._historyKey = appHistoryKey(playerId);
     this._history = readHistory(this._historyKey);
     this._adapter.onPlayerSelect = (id) =>
@@ -998,7 +998,7 @@ class VolumioPanel extends LitElement {
       onChange: (phase) => { this._pull = phase; },
       refresh: () => this._reloadPage(this._shownPage(), true),
     });
-    this._adapter.connect({ litnet, playerId, cache }).catch((err) => {
+    this._adapter.connect({ litnet, playerId, cache, anchor }).catch((err) => {
       console.error("[volumio-panel] App connect failed:", err);
     });
     this._adapterConnected = true;

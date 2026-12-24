@@ -36,11 +36,16 @@ const LINK_ERRORS = {
   no_browser: "No browser was found on this phone.",
 };
 
-export const NOT_TOLD = "This phone dropped the link, but LitGUI couldn't be told. Remove the phone on your LitGUI dashboard too.";
+const NOT_TOLD = "This phone dropped the link, but LitGUI couldn't be told. Remove the phone on your LitGUI dashboard too.";
 
 export const NOT_STORED = "This phone couldn't store the change. Try again.";
 
 export const OLD_PHONE = "This phone was linked before, as another phone. Remove the old one on your LitGUI dashboard.";
+
+const LINKED_AGAIN = "This player was linked again meanwhile, so it is still linked. Unlink it once more if you don't want that.";
+
+/** What unlinking left to say ({ unlinked, linkedAgain }), or "". */
+export const unlinkNote = (done) => (done?.linkedAgain ? LINKED_AGAIN : done?.unlinked === false ? NOT_TOLD : "");
 
 const START_OVER = "This phone will forget all its links, and each player has to be linked again. LitGUI can't be told, so remove this phone on your LitGUI dashboard as well.";
 

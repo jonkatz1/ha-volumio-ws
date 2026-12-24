@@ -244,7 +244,7 @@ test("a linked player opened before its own id was known stays the open one when
 test("another player that takes the open one's id is not opened in its place", () => {
   storage.reset();
   const { el, litnet } = app();
-  const row = (id, was) => ({ id, was, plugin: "current", name: was, remote: { state: "ok" } });
+  const row = (id, was) => ({ id, was, plugin: "current", name: was, address: "", remote: { state: "ok" } });
   el._start();
   litnet.tell([row("uuid-1", "cloud-1"), row("uuid-2", "cloud-2")]);
   el._open("uuid-1");
@@ -258,43 +258,66 @@ test("another player that takes the open one's id is not opened in its place", (
   assert.equal(el._player, null);
 });
 
-test("the open player stays open when it is found at home before it has named its link", () => {
-  storage.reset();
+test("two players with one id: what was opened stays open, in either order, also after a restart", () => {
   const link = { id: "uuid-1", was: "cloud-1", plugin: "current", name: "Cabin", address: "", remote: { state: "ok" } };
-  const home = { id: "uuid-1", plugin: "current", name: "Cabin", address: "192.168.1.20", home: true };
   const apart = { ...link, id: "cloud-1", remote: { state: "conflict" } };
-  const { el, litnet } = app();
-  el._start();
-  litnet.tell([link]);
+  const other = { id: "uuid-1", plugin: "current", name: "Kitchen", address: "192.168.1.20", home: true };
+  const open = () => [el._player?.playerId, el._player?.anchor];
+  let el, litnet;
+  const start = (players) => {
+    ({ el, litnet } = app());
+    el._start();
+    litnet.tell(players);
+  };
+  // Opened through the link; then the other one is found at home.
+  storage.reset();
+  start([link]);
   el._open("uuid-1");
-  litnet.tell([{ ...home, unnamed: true }, apart]);
-  assert.equal(el._player.playerId, "uuid-1");
-  litnet.tell([{ ...home, was: "cloud-1", remote: { state: "ok" } }]);
-  assert.deepEqual([el._player.playerId, el._player.was], ["uuid-1", "cloud-1"], "one row again");
-  litnet.tell([home, apart]);
-  assert.equal(el._player.playerId, "cloud-1", "it names another link: not the same player");
+  litnet.tell([other, apart]);
+  assert.deepEqual(open(), ["cloud-1", "cloud-1"], "its own row, which says why it can't be opened");
+  start([other, apart]);
+  assert.deepEqual(open(), ["cloud-1", "cloud-1"]);
+  litnet.tell([link]);
+  assert.deepEqual(open(), ["uuid-1", "cloud-1"]);
+  litnet.tell([other]);
+  assert.deepEqual([el._player, el._players.length], [null, 1], "unlinked: the list, not the other one");
+
+  // Opened at home; then the link comes, and the one at home goes.
+  storage.reset();
+  start([other]);
+  el._open("uuid-1");
+  litnet.tell([apart, other]);
+  assert.deepEqual(open(), ["uuid-1", "uuid-1"]);
+  start([apart, other]);
+  assert.deepEqual(open(), ["uuid-1", "uuid-1"]);
+  litnet.tell([link]);
+  assert.equal(el._player, null, "the link's player was never opened");
+  start([link]);
+  assert.equal(el._player, null);
+
+  // The same player, linked while it is open at home.
+  storage.reset();
+  start([other]);
+  el._open("uuid-1");
+  litnet.tell([{ ...other, was: "cloud-1", remote: { state: "ok" } }]);
+  assert.deepEqual(open(), ["uuid-1", "uuid-1"]);
 });
 
-test("unlinking the open player leads to the list, unless it is there at home", async () => {
+test("unlinking the open player leads to the list, which says what is left to do", async () => {
   storage.reset();
-  const linked = { id: "uuid-1", was: "cloud-1", plugin: "current", name: "Cabin", remote: { state: "ok" } };
+  const linked = { id: "uuid-1", was: "cloud-1", plugin: "current", name: "Cabin", address: "", remote: { state: "ok" } };
   const { el, litnet, calls } = app();
   el._start();
-  litnet.tell([linked]);
-  el._open("uuid-1");
-  litnet.tell([{ id: "uuid-1", plugin: "current", name: "Cabin", home: true }]);
-  assert.equal(el._player.playerId, "uuid-1");
-  assert.equal(storage.map.get("litgui-app-player"), "uuid-1");
-  for (const toldFirst of [true, false]) {
+  for (const [done, note] of [[{ unlinked: false }, /couldn't be told/], [{ unlinked: null, linkedAgain: true }, /linked again.*still linked/]]) for (const toldFirst of [true, false]) {
     litnet.tell([linked]);
     el._open("uuid-1");
     calls.length = 0;
-    const said = () => el._onUnlink({ detail: { result: Promise.resolve({ unlinked: false }) } });
+    const said = () => el._onUnlink({ detail: { result: Promise.resolve(done) } });
     if (toldFirst) await said();
     litnet.tell([]);
     if (!toldFirst) await said();
     assert.deepEqual([el._player, calls], [null, ["startDiscovery"]]);
-    assert.match(el._note, /couldn't be told/, "the panel that would say so is gone");
+    assert.match(el._note, note, "the panel that would say so is gone");
   }
 });
 
@@ -358,7 +381,7 @@ test("the remote access card: every state in words, no prices, no way to buy", a
   assert.match(shown.waiting, />Enter code<.*>Cancel</s);
   assert.match(shown["failed: busy"], />Try again<.*>Start again</s);
   for (const e of ["no_answer", "no_link", "unexpected"]) assert.match(shown[`failed: ${e}`], /dashboard/, "the server may have linked it");
-  assert.match(card(linked("ok"), { phase: "done", players: ["Office"], oldPhone: true }), /Linked: Office.*Remove the old one on your LitGUI dashboard/s);
+  assert.match(card(linked("ok"), { phase: "done", players: ["Office"], oldPhone: true }), /Linked: Office.*Remove the old one on your LitGUI dashboard.*>Got it</s);
   assert.match(shown["failed: not_saved"], />Try again</);
   assert.match(shown["failed: not_cancelled"], />Cancel</);
   assert.match(shown["failed: code_shape"], /8 letters and digits.*>Enter code</s);
@@ -400,4 +423,9 @@ test("unlink asks once more, then says when LitGUI couldn't be told", async () =
   await press();
   assert.deepEqual(asked, ["cloud-1"], "the link, not the id the player gives itself");
   assert.match(el._note, /couldn't be told/);
+  el.litnet.unlink = async () => ({ unlinked: null, linkedAgain: true });
+  await press();
+  await press();
+  assert.match(el._note, /still linked/);
+  assert.doesNotMatch(el._note, /dropped/);
 });

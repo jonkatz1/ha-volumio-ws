@@ -13,7 +13,8 @@
  *   retryLink() / cancelLink()
  *   onLink(cb) -> unsubscribe            cb({ phase, error, retry, startOver, players, oldPhone }) now and on every change
  *   startOver() -> { done }              forgets every link, when onLink offers it (startOver)
- *   unlink(was) -> { unlinked }          false: the phone forgot the player, but LitGUI couldn't be told; rejects
+ *   oldPhoneSeen()                       the user has read what onLink says with `oldPhone`
+ *   unlink(was) -> { unlinked, linkedAgain }  false: the phone forgot the player, but LitGUI couldn't be told; rejects
  *                                        when the phone couldn't store it, and still has the link
  * and `version`, and calls handleBack() for the phone's back button.
  *
@@ -26,10 +27,16 @@ import { keyed } from "lit/directives/keyed.js";
 import { appHistoryKey } from "./volumio-panel.js";
 import { isOnlyLink } from "./components/app-players.js";
 import { AppCache } from "./utils/app-cache.js";
-import { NOT_STORED, NOT_TOLD } from "./utils/remote-access.js";
+import { NOT_STORED, unlinkNote } from "./utils/remote-access.js";
 import { safeGet, safeSet, safeRemove } from "./utils/storage-utils.js";
 
 const LAST_PLAYER_KEY = "litgui-app-player";
+
+/**
+ * The row of what the user opened. `anchor` is a link (a row's `was`) or, without one, a player at home (its id).
+ * Two players can give the same id, so an id alone never leads from the one to the other.
+ */
+const rowOf = (players, anchor) => players.find((p) => anchor && (p.was === anchor || (p.id === anchor && p.address)));
 
 export class LitguiApp extends LitElement {
   static get properties() {
@@ -60,7 +67,7 @@ export class LitguiApp extends LitElement {
     this.version = "";
     this.cache = new AppCache();
     this._players = [];
-    this._player = null; // { litnet, playerId, cache, was } of the open player; null = the player list
+    this._player = null; // { litnet, playerId, cache, anchor } of the open player; null = the player list
     this._last = new Map();
     this._adding = false;
     this._addError = "";
@@ -78,34 +85,27 @@ export class LitguiApp extends LitElement {
       if (first) {
         first = false;
         const last = safeGet(LAST_PLAYER_KEY);
-        const player = players.find((p) => last && (p.was || p.id) === last);
+        const player = rowOf(players, last);
         if (player?.plugin === "current") this._open(player.id);
         else this._showPlayers();
       } else if (this._player) this._follow();
     });
   }
 
-  /**
-   * The open player in the new list. A linked one is known by its link (`was`), which never changes, not by the
-   * Volumio id it gives itself; without its link it is still the same player when it is there at home. So it is
-   * while that player hasn't named its cloud id yet (`unnamed`), which keeps the link a row of its own.
-   */
+  /** What the user opened stays open, wherever it is in the new list; no other row takes its place. */
   _follow() {
-    const { playerId, was } = this._player;
-    const player =
-      this._players.find((p) => p.id === playerId && p.unnamed) ||
-      (was && this._players.find((p) => p.was === was)) ||
-      this._players.find((p) => p.id === playerId && !(was && p.was));
-    if (!player) {
+    const { playerId, anchor } = this._player;
+    const row = rowOf(this._players, anchor);
+    if (!row) {
       const note = this._note;
       this._showPlayers();
       this._note = note;
-    } else if (player.id !== playerId || player.was !== was) this._open(player.id);
+    } else if (row.id !== playerId) this._open(row.id, anchor);
   }
 
   render() {
     if (this._player) {
-      return keyed(this._player.playerId, html`
+      return keyed(`${this._player.anchor} ${this._player.playerId}`, html`
         <volumio-panel
           app
           .appPlayer=${this._player}
@@ -143,12 +143,11 @@ export class LitguiApp extends LitElement {
     this._open(e.detail.id);
   }
 
-  _open(playerId) {
-    const was = this._players.find((p) => p.id === playerId)?.was;
-    safeSet(LAST_PLAYER_KEY, was || playerId);
+  _open(playerId, anchor = this._players.find((p) => p.id === playerId)?.was || playerId) {
+    safeSet(LAST_PLAYER_KEY, anchor);
     this.litnet.stopDiscovery();
     this._note = "";
-    this._player = { litnet: this.litnet, playerId, cache: this.cache, was };
+    this._player = { litnet: this.litnet, playerId, cache: this.cache, anchor };
   }
 
   async _showPlayers() {
@@ -181,8 +180,7 @@ export class LitguiApp extends LitElement {
 
   /** Unlinked in the panel, which closes when that was the only way to the player: what it can't say then is said here. */
   async _onUnlink(e) {
-    const done = await e.detail.result.catch(() => null); // the panel stays, and says so
-    if (done?.unlinked === false) this._note = NOT_TOLD;
+    this._note = unlinkNote(await e.detail.result.catch(() => null)); // failed: the panel stays, and says so
   }
 
   async _onRemove(e) {
@@ -191,8 +189,7 @@ export class LitguiApp extends LitElement {
     if (!player) return;
     const { was } = player;
     try {
-      const done = await (isOnlyLink(player) ? this.litnet.unlink(was) : this.litnet.removePlayer(id));
-      this._note = done?.unlinked === false ? NOT_TOLD : "";
+      this._note = unlinkNote(await (isOnlyLink(player) ? this.litnet.unlink(was) : this.litnet.removePlayer(id)));
     } catch {
       this._note = NOT_STORED;
       return;

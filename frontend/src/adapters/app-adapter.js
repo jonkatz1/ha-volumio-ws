@@ -10,11 +10,14 @@
  * its whole life: switching players mounts a new panel, so a multi-step command can't cross over.
  *
  * LitNet (built by the app from its native plugin; a fake in the tests):
- *   openSocket(id)            -> { readyState, send(text), close(), addEventListener(type, fn) }:
+ *   openSocket(id, anchor)    -> { readyState, send(text), close(), addEventListener(type, fn) }:
  *                                the player's socket.io WebSocket, frames as they are
  *                                It opens only once the device at the other end proved to be this
- *                                player; taps, rest and art need that socket open. Close code 4900:
- *                                the phone is on another network, connect again at once
+ *                                player; taps, rest and art need that socket open. `anchor`: what the
+ *                                user opened, a link (a row's `was`) or a player at home (its id); it
+ *                                doesn't open when `id` is another row by now. Close code 4900: the
+ *                                phone is on another network, or taps can't leave this way any more:
+ *                                connect again at once
  *   tap(id, body, socket)     -> { status, body, cloud }; rejects with code "not_sent" when nothing left
  *                                the phone, "other_way" when an earlier try with that id may have
  *                                reached the player at home and this one would go through the cloud, or
@@ -35,7 +38,7 @@
  *
  * Usage:
  *   const adapter = new AppAdapter();
- *   await adapter.connect({ litnet, playerId, cache });
+ *   await adapter.connect({ litnet, playerId, cache, anchor });
  */
 
 import { VolumioAdapter } from "./volumio-adapter.js";
@@ -82,7 +85,7 @@ const HOSTED_ART = /"https?:\/\/[^"/]+(\/albumart["?])/g;
 // What the native layer puts in place of a message over its limit: ["litgui:tooLarge", event].
 const TOO_LARGE = '42["litgui:tooLarge",';
 
-// The native layer's close code for a socket that ended with the network it was on.
+// The native layer's close code for a socket whose way to the player has to be chosen anew.
 const MOVED = 4900;
 
 // Every entry is a row on screen, however short it is.
@@ -93,6 +96,7 @@ export class AppAdapter extends VolumioAdapter {
     super();
     this._litnet = null;
     this._playerId = "";
+    this._anchor = "";              // what the user opened: a link or a player at home (openSocket)
     this._cache = null;
     this._players = [];
     this._offPlayers = null;
@@ -117,9 +121,10 @@ export class AppAdapter extends VolumioAdapter {
     this.onPlayerSelect = null;     // (id): another player was picked
   }
 
-  async connect({ litnet, playerId, cache }) {
+  async connect({ litnet, playerId, cache, anchor }) {
     this._litnet = litnet;
     this._playerId = playerId;
+    this._anchor = anchor;
     this._cache = cache;
     const base = litnet.artBase(playerId);
     setArtFetch((url, init) =>
@@ -153,7 +158,7 @@ export class AppAdapter extends VolumioAdapter {
   }
 
   _newSocket() {
-    const socket = this._litnet.openSocket(this._playerId);
+    const socket = this._litnet.openSocket(this._playerId, this._anchor);
     // Before the base adapter's own listener, which reads the delay.
     socket.addEventListener("close", (e) => {
       if (e.code === MOVED && this._ws === socket) this._afterCloseDelay = 0;

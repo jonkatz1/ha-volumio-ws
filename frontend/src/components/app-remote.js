@@ -8,7 +8,7 @@
  *   player: string - only this player, or "" for all of them
  */
 import { LitElement, html, css } from "lit";
-import { NOT_STORED, NOT_TOLD, OLD_PHONE, STARTED_OVER, linkView, needsRelink, remoteProblem, remoteStatus } from "../utils/remote-access.js";
+import { NOT_STORED, OLD_PHONE, STARTED_OVER, linkView, needsRelink, remoteProblem, remoteStatus, unlinkNote } from "../utils/remote-access.js";
 
 const BUTTONS = { link: "Link this phone", code: "Enter code", retry: "Try again", cancel: "Cancel", over: "Forget links…", forget: "Forget links", keep: "Keep them" };
 
@@ -138,7 +138,10 @@ export class LitguiAppRemote extends LitElement {
       ${shown.map((p) => this._renderPlayer(p))}
       ${this._note ? html`<p class="error" role="alert">${this._note}</p>` : ""}
       <p class=${error ? "error" : ""} role="status">${text}</p>
-      ${this._progress.oldPhone ? html`<p class="error" role="alert">${OLD_PHONE}</p>` : ""}
+      ${this._progress.oldPhone ? html`
+        <p class="error" role="alert">${OLD_PHONE}</p>
+        <div class="buttons"><button class="plain" @click=${() => this._onOldPhoneSeen()}>Got it</button></div>
+      ` : ""}
       <div class="buttons">
         ${buttons.map((b, i) => html`<button class=${i ? "plain" : ""} @click=${() => this._onButton(b)}>${b === "link" && (error || linked.length) ? (error ? "Start again" : "Link players") : BUTTONS[b]}</button>`)}
       </div>
@@ -175,6 +178,14 @@ export class LitguiAppRemote extends LitElement {
     else if (button === "link") litnet.link();
   }
 
+  async _onOldPhoneSeen() {
+    try {
+      await this.litnet.oldPhoneSeen();
+    } catch {
+      this._note = NOT_STORED;
+    }
+  }
+
   /** `id`: the link's own name. The id the player gives itself could be another's by now. */
   async _onUnlink(id) {
     if (this._confirm !== id) {
@@ -185,8 +196,7 @@ export class LitguiAppRemote extends LitElement {
     try {
       const result = this.litnet.unlink(id);
       this.dispatchEvent(new CustomEvent("litgui-app-unlink", { detail: { result }, bubbles: true, composed: true }));
-      const { unlinked } = await result;
-      this._note = unlinked === false ? NOT_TOLD : "";
+      this._note = unlinkNote(await result);
     } catch {
       this._note = NOT_STORED;
     }

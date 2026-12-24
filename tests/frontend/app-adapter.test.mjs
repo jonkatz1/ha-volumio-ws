@@ -53,9 +53,9 @@ class FakePipe extends EventTarget {
 
 function fakeLitNet() {
   const net = {
-    pipes: [], taps: [], tapPipes: [], rests: [], arts: [], artCleared: 0, watchers: new Set(), players: [ME],
+    pipes: [], anchors: [], taps: [], tapPipes: [], rests: [], arts: [], artCleared: 0, watchers: new Set(), players: [ME],
     onTap: async (body) => ({ status: 200, body: { id: body.id, outcome: "ok", state: null } }),
-    openSocket(id) { assert.equal(id, ME.id); const p = new FakePipe(); net.pipes.push(p); return p; },
+    openSocket(id, anchor) { assert.equal(id, ME.id); net.anchors.push(anchor); const p = new FakePipe(); net.pipes.push(p); return p; },
     tap(id, body, pipe) { assert.equal(id, ME.id); net.taps.push(body); net.tapPipes.push(net.pipes.indexOf(pipe)); return net.onTap(body); },
     async rest(id, endpoint, data) { net.rests.push([id, endpoint, data]); return { status: 200, body: { success: true, data: { success: true, value: "bio" } } }; },
     artBase: (id) => `https://localhost/_litnet/art/${id}`,
@@ -78,7 +78,7 @@ afterEach(async () => {
 async function start({ net = fakeLitNet(), cache = new AppCache(new MemoryStore()) } = {}) {
   const a = createAdapter("app");
   adapters.push(a);
-  a.connect({ litnet: net, playerId: ME.id, cache }).catch(() => {});
+  a.connect({ litnet: net, playerId: ME.id, cache, anchor: "cloud-1" }).catch(() => {});
   await flush();
   return { a, net, cache };
 }
@@ -315,6 +315,27 @@ test("home to cloud with a tap out: it is not made twice, and the user is told t
   net.onTap = async (body) => ({ status: 200, body: { id: body.id, outcome: "ok", state: null }, cloud: false });
   assert.equal(await a._tap("next"), "ok");
   assert.equal(net.taps.length, 3);
+});
+
+test("home takes no taps any more: the socket is replaced at once, the same tap goes out on the new one", async () => {
+  const { a, net } = await connected();
+  net.onTap = async (body) => {
+    if (net.taps.length > 1) return { status: 200, body: { id: body.id, outcome: "ok", state: null }, cloud: true };
+    net.pipe.drop(4900); // LitNet retires that way before it answers
+    throw Object.assign(new Error("not sent"), { code: "not_sent" });
+  };
+  const tap = a._tap("pause");
+  await flush();
+  mock.timers.tick(0);
+  await flush();
+  assert.equal(net.pipes.length, 2);
+  assert.deepEqual(net.anchors, ["cloud-1", "cloud-1"], "still what the user opened");
+  net.pipe.accept();
+  mock.timers.tick(1000);
+  await flush();
+  assert.equal(await tap, "ok");
+  assert.deepEqual(net.tapPipes, [0, 1]);
+  assert.equal(net.taps[0].id, net.taps[1].id);
 });
 
 test("another network while still connecting: connect again at once as well", async () => {
