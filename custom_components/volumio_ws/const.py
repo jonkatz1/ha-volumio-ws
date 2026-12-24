@@ -41,6 +41,24 @@ WS_REPLACE_AND_PLAY = "replaceAndPlay"
 WS_PLAY_PLAYLIST = "playPlaylist"
 WS_ENQUEUE = "enqueue"
 WS_SAVE_QUEUE_TO_PLAYLIST = "saveQueueToPlaylist"
+WS_GET_COLLECTION_STATS = "getMyCollectionStats"
+
+# Volumio takes connections before its MPD plugin has started, and a request
+# that makes it look up songs in those seconds ends its process. These wait
+# until MPD answers (coordinator._watch_start). browseLibrary: Volumio looks
+# up the songs of every list it sends, whatever the source.
+WS_MUSIC_EVENTS = frozenset(
+    {
+        WS_BROWSE_LIBRARY,
+        WS_SEARCH,
+        WS_ADD_TO_QUEUE,
+        WS_REPLACE_AND_PLAY,
+        WS_PLAY_PLAYLIST,
+        WS_ENQUEUE,
+        WS_ADD_TO_FAVOURITES,
+        WS_ADD_TO_PLAYLIST,
+    }
+)
 
 # ── Future / not yet wired ───────────────────────────────────────────
 # Captured Volumio WS event names with no current caller. Move into the
@@ -63,6 +81,7 @@ WS_PUSH_BROWSE_LIBRARY = "pushBrowseLibrary"
 WS_PUSH_BROWSE_SOURCES = "pushBrowseSources"
 WS_PUSH_LIST_PLAYLIST = "pushListPlaylist"
 WS_PUSH_MULTI_ROOM = "pushMultiRoomDevices"
+WS_PUSH_COLLECTION_STATS = "pushMyCollectionStats"
 
 # State mapping: Volumio status -> HA MediaPlayerState
 VOLUMIO_STATE_MAPPING = {

@@ -33,6 +33,9 @@ from .const import (
     WS_SAVE_QUEUE_TO_PLAYLIST,
     WS_ADD_TO_FAVOURITES,
     WS_REMOVE_FROM_FAVOURITES,
+    WS_GET_COLLECTION_STATS,
+    WS_MUSIC_EVENTS,
+    WS_PUSH_COLLECTION_STATS,
     WS_PUSH_STATE,
     WS_PUSH_QUEUE,
     WS_PUSH_BROWSE_LIBRARY,
@@ -43,6 +46,12 @@ from .const import (
 from .transport import EIO3Transport
 
 _LOGGER = logging.getLogger(__name__)
+
+# Is Volumio's MPD plugin up (see _watch_start)? Seconds.
+START_ASK = 1.0  # "not yet": asked again after this
+START_SILENT = 3.0  # no answer: asked again after this
+START_SILENT_MAX = 7  # never an answer, this often: this Volumio can't say; don't hold requests
+START_WAIT = 30.0  # a request waits this long at most; it is then not sent
 
 
 class VolumioWebSocketCoordinator:
@@ -84,6 +93,12 @@ class VolumioWebSocketCoordinator:
         # _on_push_browse_library).
         self._pending_responses: dict[str, "deque[asyncio.Future]"] = {}
 
+        # This connection: True once WS_MUSIC_EVENTS may be sent, False when
+        # it ended before that.
+        self._started: asyncio.Future[bool] | None = None
+        self._start_answer: asyncio.Future[Any] | None = None
+        self._start_task: asyncio.Task | None = None
+
         # Register event handlers on transport
         self._register_handlers()
 
@@ -99,6 +114,7 @@ class VolumioWebSocketCoordinator:
         self._transport.on(WS_PUSH_MULTI_ROOM, self._on_push_multiroom)
         self._transport.on(WS_PUSH_BROWSE_LIBRARY, self._on_push_browse_library)
         self._transport.on("pushMethod", self._on_push_method)
+        self._transport.on(WS_PUSH_COLLECTION_STATS, self._on_push_collection_stats)
 
     # ── Transport event handlers ─────────────────────────────────────
 
@@ -108,9 +124,63 @@ class VolumioWebSocketCoordinator:
         # Request initial state and browse sources
         await self._transport.emit(WS_GET_STATE)
         await self._transport.emit(WS_GET_BROWSE_SOURCES)
+        # A new connection may be a Volumio that was just restarted
+        self._end_start()
+        self._started = self.hass.loop.create_future()
+        self._start_task = self.hass.async_create_background_task(
+            self._watch_start(self._started), "volumio_ws_start"
+        )
+
+    async def _watch_start(self, started: asyncio.Future[bool]) -> None:
+        """Resolve `started` once Volumio's MPD plugin is up.
+
+        getMyCollectionStats is the one question about MPD that is safe at any
+        time: Volumio answers "" until its MPD connection is up, then counts.
+        """
+        not_yet = False
+        silent = 0
+        while not_yet or silent < START_SILENT_MAX:
+            self._start_answer = self.hass.loop.create_future()
+            if not await self._transport.emit(WS_GET_COLLECTION_STATS):
+                return
+            try:
+                answer = await asyncio.wait_for(self._start_answer, START_SILENT)
+            except asyncio.TimeoutError:
+                silent += 1
+                continue
+            if answer != "":
+                break
+            not_yet = True
+            await asyncio.sleep(START_ASK)
+        if not started.done():
+            started.set_result(True)
+
+    def _on_push_collection_stats(self, data: Any) -> None:
+        """Handle pushMyCollectionStats event."""
+        if self._start_answer and not self._start_answer.done():
+            self._start_answer.set_result(data)
+
+    def _end_start(self) -> None:
+        """The connection is gone: requests held for it are not sent."""
+        if self._start_task:
+            self._start_task.cancel()
+            self._start_task = None
+        if self._started and not self._started.done():
+            self._started.set_result(False)
+        self._started = None
+
+    async def _await_started(self) -> bool:
+        """Wait until WS_MUSIC_EVENTS may be sent; False if that doesn't come."""
+        if self._started is None:
+            return False
+        try:
+            return await asyncio.wait_for(asyncio.shield(self._started), START_WAIT)
+        except asyncio.TimeoutError:
+            return False
 
     def _on_disconnect(self) -> None:
         """Handle transport connection lost."""
+        self._end_start()
         _LOGGER.warning("Disconnected from Volumio at %s", self.base_url)
         self._notify_state_listeners()
 
@@ -305,6 +375,7 @@ class VolumioWebSocketCoordinator:
 
     async def async_disconnect(self) -> None:
         """Disconnect from Volumio."""
+        self._end_start()
         await self._transport.disconnect()
 
     # ── Emit methods (signatures: emit returns bool) ──────────────────
@@ -312,11 +383,16 @@ class VolumioWebSocketCoordinator:
     async def async_emit(self, event: str, data: Any = None) -> bool:
         """Emit an event to Volumio.
 
+        WS_MUSIC_EVENTS wait while Volumio is still starting.
+
         Returns:
             True if sent, False if the transport is disconnected or the
             send failed. Mutation methods use this to surface failures to
             callers rather than silently dropping commands.
         """
+        if event in WS_MUSIC_EVENTS and not await self._await_started():
+            _LOGGER.warning("Not sent, Volumio isn't ready: %s", event)
+            return False
         return await self._transport.emit(event, data)
 
     async def async_emit_and_wait(

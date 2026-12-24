@@ -48,6 +48,25 @@ const RESPONSE_TIMEOUT_MS = 10000;
 const RECONNECT_BASE_MS = 5000;
 const RECONNECT_MAX_MS = 60000;
 
+// Volumio takes connections before its MPD plugin has started, and a request that makes it look up
+// songs in those seconds ends its process ("Cannot read property 'then' of undefined", V3 and V4).
+// These events wait until MPD answers (_awaitStarted). browseLibrary: Volumio looks up the songs of
+// every list it sends, whatever the source.
+const MUSIC_EVENTS = new Set([
+  "browseLibrary",
+  "search",
+  "addToQueue",
+  "replaceAndPlay",
+  "playPlaylist",
+  "enqueue",
+  "addToFavourites",
+  "addToPlaylist",
+]);
+const START_ASK_MS = 1000;        // "not yet" -> asked again after this
+const START_SILENT_MS = 3000;     // no answer -> asked again after this
+const START_SILENT_MAX = 7;       // never an answer, this often: this Volumio can't say; don't hold requests
+const START_WAIT_MS = 30000;      // a request waits this long at most; it is then not sent
+
 // T70-W (stale state after idle): page resume. A phone that sleeps drops the socket while the page
 // still thinks it is open; on resume the adapter re-asks for the state and probes the socket.
 const RESUME_DEBOUNCE_MS = 500;   // one resume per window (visibilitychange + focus + pageshow arrive together)
@@ -322,6 +341,13 @@ export class VolumioAdapter {
     this._pingSeq = 0;
     this._pongSeq = 0;
     this._probeSeq = 0;
+
+    // Has Volumio's MPD plugin started? Asked once per connection (_askStarted).
+    this._started = false;
+    this._startTimer = null;
+    this._startNotYet = false;        // it said "not yet" on this connection
+    this._startSilent = 0;            // questions without an answer on this connection
+    this._startWaiters = new Set();   // (started) => void, requests held meanwhile
 
     // Connect promise — resolved when "40" handshake ack arrives
     this._connectResolve = null;
@@ -1388,6 +1414,8 @@ export class VolumioAdapter {
     this._wt("getState sent");
     this._emit("getState");
     this._emit("getBrowseSources");
+    this._endStart(false); // a new connection may be a Volumio that was just restarted
+    this._askStarted();
     // T70-W round 2: after a reconnect the stale mark lifts only with a pushState: bound the wait.
     this._afterCloseDelay = null;
     if (this._stale) this._awaitFresh();
@@ -1421,6 +1449,9 @@ export class VolumioAdapter {
         break;
       case "pushBrowseLibrary":
         this._onPushBrowseLibrary(data);
+        break;
+      case "pushMyCollectionStats":
+        this._onStartAnswer(data);
         break;
       case "pushMethod":
         this._resolvePending("callMethod", data);
@@ -1497,6 +1528,60 @@ export class VolumioAdapter {
     this._resolvePending(key, data);
   }
 
+  // ── Volumio still starting ────────────────────────────────
+
+  /**
+   * getMyCollectionStats is the one question about MPD that is safe at any time: Volumio answers ""
+   * until its MPD connection is up, then counts. Sent with the first requests of a connection, so on
+   * a running player the answer is there before a list is asked for.
+   */
+  _askStarted() {
+    this._startTimer = setTimeout(() => {
+      this._startSilent += 1;
+      if (!this._startNotYet && this._startSilent >= START_SILENT_MAX) this._endStart(true);
+      else this._askStarted();
+    }, START_SILENT_MS);
+    this._send("getMyCollectionStats");
+  }
+
+  _onStartAnswer(stats) {
+    if (this._started) return;
+    if (stats !== "") {
+      this._endStart(true);
+      return;
+    }
+    this._startNotYet = true;
+    clearTimeout(this._startTimer);
+    this._startTimer = setTimeout(() => this._askStarted(), START_ASK_MS);
+  }
+
+  /** started: held requests go out. Not started (connection gone): they are refused. */
+  _endStart(started) {
+    clearTimeout(this._startTimer);
+    this._startTimer = null;
+    this._started = started;
+    this._startNotYet = false;
+    this._startSilent = 0;
+    const waiters = [...this._startWaiters];
+    this._startWaiters.clear();
+    for (const settle of waiters) settle(started);
+  }
+
+  /** Resolves true once MUSIC_EVENTS may be sent, false when the connection ends or it takes too long. */
+  _awaitStarted() {
+    if (this._started) return Promise.resolve(true);
+    if (!this._handshakeComplete) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      const settle = (started) => {
+        clearTimeout(timer);
+        this._startWaiters.delete(settle);
+        resolve(started);
+      };
+      const timer = setTimeout(() => settle(false), START_WAIT_MS);
+      this._startWaiters.add(settle);
+    });
+  }
+
   // ── Emit / pending response (FIFO) ────────────────────────
 
   /**
@@ -1504,6 +1589,7 @@ export class VolumioAdapter {
    * callers use this to surface failures via _fireAndAck.
    */
   async _emit(event, data) {
+    if (MUSIC_EVENTS.has(event) && !(await this._awaitStarted())) return false;
     return this._send(event, data);
   }
 
@@ -1543,6 +1629,7 @@ export class VolumioAdapter {
       );
       return null;
     }
+    if (MUSIC_EVENTS.has(event) && !(await this._awaitStarted())) return null;
 
     const key = responseKey || event;
 
@@ -1667,6 +1754,7 @@ export class VolumioAdapter {
     this._wt(`connection lost${reconnectIn === undefined ? "" : ` (reconnect in ${reconnectIn}ms wanted)`}`);
 
     this._handshakeComplete = false;
+    this._endStart(false);
     this._stopPingLoop();
     this._clearProbe();
     // T70-W: the last state stays on screen, marked stale until a fresh pushState. T70-T (T7): it
@@ -2042,6 +2130,7 @@ export class VolumioAdapter {
     this._ws = null;
     this._replacedWs = ws; // T70-L round 2: its late session close still counts (_onReplacedClose)
     this._handshakeComplete = false;
+    this._endStart(false);
     this._stopPingLoop();
     this._setStale(true);
     this._verifyPending = true; // T70-T (P2): cleared by the new socket's handshake
@@ -2127,6 +2216,7 @@ export class VolumioAdapter {
   }
 
   _clearTimers() {
+    this._endStart(false);
     this._stopPingLoop();
     this._clearProbe();
     if (this._resumeTrailTimer) {
