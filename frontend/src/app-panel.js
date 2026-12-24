@@ -86,7 +86,7 @@ export class LitguiApp extends LitElement {
         first = false;
         const last = safeGet(LAST_PLAYER_KEY);
         const player = rowOf(players, last);
-        if (player?.plugin === "current") this._open(player.id);
+        if (player?.plugin === "current") this._open(player.id, last);
         else this._showPlayers();
       } else if (this._player) this._follow();
     });
@@ -189,7 +189,9 @@ export class LitguiApp extends LitElement {
     if (!player) return;
     const { was } = player;
     try {
-      this._note = unlinkNote(await (isOnlyLink(player) ? this.litnet.unlink(was) : this.litnet.removePlayer(id)));
+      const done = await (isOnlyLink(player) ? this.litnet.unlink(was) : this.litnet.removePlayer(id));
+      this._note = unlinkNote(done);
+      if (done?.linkedAgain) return; // it is still there, and so is what is known of it
     } catch {
       this._note = NOT_STORED;
       return;

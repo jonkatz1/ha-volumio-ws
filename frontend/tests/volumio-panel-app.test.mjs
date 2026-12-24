@@ -3,7 +3,7 @@
 // Run: npm test   (in frontend/)
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import "../src/volumio-panel.js";
+import { appHistoryKey } from "../src/volumio-panel.js";
 import "../src/app-panel.js";
 import { bare, storage } from "./helpers/fake-hass.mjs";
 
@@ -301,6 +301,9 @@ test("two players with one id: what was opened stays open, in either order, also
   el._open("uuid-1");
   litnet.tell([{ ...other, was: "cloud-1", remote: { state: "ok" } }]);
   assert.deepEqual(open(), ["uuid-1", "uuid-1"]);
+  start([{ ...other, was: "cloud-1", remote: { state: "ok" } }]);
+  assert.deepEqual(open(), ["uuid-1", "uuid-1"], "after a restart too");
+  assert.equal(storage.map.get("litgui-app-player"), "uuid-1");
 });
 
 test("unlinking the open player leads to the list, which says what is left to do", async () => {
@@ -355,6 +358,22 @@ test("removing a linked player: said so when LitGUI couldn't be told", async () 
   await el._onRemove({ detail: { id: "a" } });
   assert.match(el._note, /couldn't store the change/);
   assert.equal(storage.map.get("litgui-app-player"), "a", "nothing was removed");
+});
+
+test("removing a player that was linked again meanwhile forgets nothing of it", async () => {
+  storage.reset();
+  const { el, litnet } = app({ _players: [{ id: "a", was: "cloud-1", address: "", remote: { state: "ok" } }] });
+  const cleared = [];
+  el.cache.clearPlayer = async (id) => { cleared.push(id); };
+  const kept = { "litgui-app-player": "cloud-1", [appHistoryKey("a")]: "[1]" };
+  for (const [k, v] of Object.entries(kept)) storage.map.set(k, v);
+  litnet.unlink = async () => ({ unlinked: null, linkedAgain: true });
+  await el._onRemove({ detail: { id: "a" } });
+  assert.match(el._note, /still linked/);
+  assert.deepEqual([Object.fromEntries(storage.map), cleared], [kept, []]);
+  litnet.unlink = async () => ({ unlinked: true });
+  await el._onRemove({ detail: { id: "a" } });
+  assert.deepEqual([storage.map.size, cleared], [0, ["a"]]);
 });
 
 test("the remote access card: every state in words, no prices, no way to buy", async () => {
