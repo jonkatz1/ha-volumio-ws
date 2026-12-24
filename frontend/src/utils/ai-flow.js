@@ -75,6 +75,7 @@ export const COPY = {
   gone: "This playlist is no longer available. Build it again.",
   replaceHint: "Clear and add removes the other songs from the queue and keeps the one that is playing.",
   replaceFailed: "The tracks aren't in the queue yet, so it wasn't cleared. Check the queue before building again.",
+  stillAdding: "The player is still adding the earlier tracks. Wait up to a minute, then choose again.",
   stale: "Something changed on this player. Check and try again.",
   cleared: "AI history cleared.",
   off: "AI is off on this player.",
@@ -136,7 +137,10 @@ export function errorCopy(code, nowMs = Date.now()) {
 
 /** What a placement did, for the sheets that stay open. */
 function placedCopy(job) {
-  if (job.error === "not_cleared") return `Added ${job.added} tracks, but the queue wasn't cleared: the songs from before are still in it.`;
+  if (job.error === "not_cleared") {
+    if (!job.added) return "The new tracks aren't in the queue any more, so it wasn't cleared.";
+    return `The queue has ${job.added} of the new tracks. It wasn't cleared: the songs from before are still in it.`;
+  }
   return `Added ${job.added} tracks to the queue.`;
 }
 
@@ -208,8 +212,8 @@ export function uncertainApplied(op, expect, gens) {
 
 /**
  * One AI sheet. `request(body)` -> Promise<{status, body}>; `setTimer(fn, ms)` / `clearTimer`;
- * `onChange()` after every state change; `onPlaced(added, count)` when this sheet's own Add put
- * `added` of the card's `count` tracks in the queue (never for a placement it only reads about in
+ * `onChange()` after every state change; `onPlaced(added, count, at)` when this sheet's own Add
+ * put `added` of the card's `count` tracks in the queue, the first at position `at` (never for a placement it only reads about in
  * status); `onMissed(message)` for how its own Add or Discard ended when the sheet was closed
  * meanwhile. State:
  *   view: loading | unavailable | disclosure | form | progress | ready | checking
@@ -228,6 +232,7 @@ export class AiSession {
     this.onPlaced = onPlaced;
     this.onMissed = onMissed;
     this.latePolls = 0;
+    this.pollGen = 0; // bumped when polling stops or is set again: a poll still under way is then void
     this.view = "loading";
     this.status = null;
     this.job = null;
@@ -328,13 +333,15 @@ export class AiSession {
    * already applied; any other reply (it may describe a previous item, or predate a newer snapshot)
    * keeps the cached current item and the seeds, while its job and other fields apply. An applied
    * status with no current item drops the confirmed and pending seeds and any confirmation in flight,
-   * before Build can read a marker. Returns the _send result (data = the status as applied) and
+   * before Build can read a marker. A poll passes its generation `gen`; if that is over by the time
+   * the reply comes, nothing of it is applied ({stale}). Returns the _send result (data = the status as applied) and
    * whether a seed was dropped.
    */
-  async _readStatus() {
+  async _readStatus(gen = null) {
     const rev = this.trackRev;
     const seq = ++this.statusSeq;
     const r = await this._send({ op: "status" });
+    if (gen !== null && gen !== this.pollGen) return { stale: true };
     if (!r.ok) return r;
     let s = r.data;
     const radio = s.radio && typeof s.radio === "object" ? s.radio : {};
@@ -397,23 +404,23 @@ export class AiSession {
   _stopPoll() {
     if (this.timer) this.clearTimer(this.timer);
     this.timer = null;
+    this.pollGen++;
   }
 
   _poll() {
     this._stopPoll();
     if (this.closed) return;
+    const gen = this.pollGen;
     this.timer = this.setTimer(() => {
       this.timer = null;
-      return this.refresh(); // (returned so a test can await the real refresh)
+      return this.refresh(gen); // (returned so a test can await the real refresh)
     }, POLL_MS);
   }
 
   /** Read status and derive the view. */
-  async refresh() {
-    const late = this.latePolls > 0;
-    const r = await this._readStatus();
-    if (this.closed) return;
-    if (late && !this.latePolls) return; // a new Build took over while this looked for late tracks
+  async refresh(gen = null) {
+    const r = await this._readStatus(gen);
+    if (this.closed || r.stale) return;
     if (!r.ok) {
       this._stopPoll();
       if (this.view === "checking") return this._poll(); // keep checking through a blip
@@ -599,7 +606,7 @@ export class AiSession {
         if (choice === "discard") return this._set({ view: "form", message: "" });
         if (j.error) return this._set({ view: "form", message: placedCopy(j) });
         this._set({ view: "form", message: "" });
-        return this.onPlaced(j.added, ready.count);
+        return this.onPlaced(j.added, ready.count, j.at);
       }
       if (r.error === "queue_failed") {
         // the card is used up: the form, and a look whether the tracks came late
@@ -610,6 +617,11 @@ export class AiSession {
       if (r.error === "state_changed") {
         await this.refresh();
         return this._set({ message: COPY.queueChanged });
+      }
+      if (r.error === "busy") {
+        // an earlier add is still loading in Volumio; the card stays, with a new confirmation id
+        await this.refresh();
+        return this._set({ message: COPY.stillAdding });
       }
       if (r.error === "already_placed") return this.refresh();
       if (r.error === "job_not_found") {

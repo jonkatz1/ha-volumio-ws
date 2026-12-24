@@ -143,6 +143,8 @@ function makeEnv(opts = {}) {
   env.v = v;
   env.volumio = {
     readState: () => ({ queue: v.queue.map((q) => ({ ...q })), position: v.position, status: v.status, service: v.queue[v.position]?.service }),
+    queueItems: () => v.queue.slice(),
+    newItems: (old) => v.queue.map((q, at) => ({ q, at })).filter(({ q }) => !old.includes(q)).map(({ q, at }) => ({ uri: q.uri, service: q.service, at })),
     addQueueItems(items) {
       v.added.push(items);
       v.queue.push(...items.map(queuedAs));

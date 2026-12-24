@@ -11,7 +11,7 @@
  * {apiBase}/dashboard when the API base is known. No AI call is made.
  *
  * Text is rendered through Lit bindings (escaped). Fires "litgui-ai-close", "litgui-ai-placed"
- * {added, count} when an Add pressed here put tracks in the queue, and "litgui-ai-missed" {message}
+ * {added, count, at} when an Add pressed here put tracks in the queue, and "litgui-ai-missed" {message}
  * for how it ended otherwise when the sheet was closed meanwhile.
  */
 
@@ -73,7 +73,7 @@ class LitguiAiSheet extends LitElement {
           this._session = new AiSession({
             request: (body) => this.adapter.aiRequest(body),
             onChange: () => { this._tick++; },
-            onPlaced: (added, count) => this._tell("litgui-ai-placed", { added, count }),
+            onPlaced: (added, count, at) => this._tell("litgui-ai-placed", { added, count, at }),
             onMissed: (message) => this._tell("litgui-ai-missed", { message }),
             track: this.track,
           });

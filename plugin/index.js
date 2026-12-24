@@ -166,7 +166,19 @@ function ControllerLitGUI(context) {
 ControllerLitGUI.prototype._aiVolumio = function () {
   var self = this;
   var r = function () { return self.commandRouter; };
+  /** The queue's items that aren't `old`'s, by object: [{uri, service, at: queue position}]. */
+  var newItems = function (old) {
+    var left = old.slice();
+    var out = [];
+    r().stateMachine.playQueue.arrayQueue.forEach(function (q, i) {
+      var o = left.indexOf(q);
+      if (o !== -1) left.splice(o, 1);
+      else if (q) out.push({ uri: q.uri, service: q.service, at: i });
+    });
+    return out;
+  };
   return {
+    newItems: newItems,
     readState: function () {
       var sm = r().stateMachine;
       if (!sm || !sm.playQueue || !Array.isArray(sm.playQueue.arrayQueue)) throw new Error('state machine unavailable');
@@ -183,7 +195,7 @@ ControllerLitGUI.prototype._aiVolumio = function () {
       };
     },
     addQueueItems: function (items) { return r().addQueueItems(items); },
-    // The queue's own item objects, for removeOld.
+    // The queue's own item objects, for newItems and removeOld.
     queueItems: function () { return r().stateMachine.playQueue.arrayQueue.slice(); },
     /**
      * Clear and add: takes the `old` items out of the queue, except the current one. Not through
@@ -205,13 +217,11 @@ ControllerLitGUI.prototype._aiVolumio = function () {
         if (!p[0] || typeof p[0][p[1]] !== 'function') throw new Error('this Volumio has no ' + p[1]);
       });
       var cur = currentItem(sm);
-      var left = old.slice();
+      var stays = new Set(newItems(old).map(function (n) { return n.at; }));
       var position = 0;
       var queue = [];
       sm.playQueue.arrayQueue.forEach(function (q, i) {
-        var o = left.indexOf(q);
-        if (o !== -1) left.splice(o, 1);
-        if (o !== -1 && i !== cur) return;
+        if (i !== cur && !stays.has(i)) return;
         if (i === cur) position = queue.length;
         queue.push(q);
       });

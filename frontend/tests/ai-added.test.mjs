@@ -32,7 +32,7 @@ function panel(fields = {}) {
   p.list = list;
   return p;
 }
-const placed = (added, count = added) => ({ detail: { added, count } });
+const placed = (added, count = added, at = undefined) => ({ detail: { added, count, at } });
 const songs = (n) => Array.from({ length: n }, (_, i) => ({ uri: `u${i}` }));
 
 test("AI add: the sheet closes, the queue opens at the first new song, a toast says how many", () => {
@@ -52,6 +52,13 @@ test("AI add: some of the tracks couldn't be loaded -> the same, and the toast s
   p._onAiPlaced(placed(24, 25));
   assert.equal(p._showQueue, true);
   assert.equal(p._toastMessage, "Added 24 of 25 songs to the queue");
+});
+
+test("AI add: someone else's songs after the new ones -> still scrolled to the first new one, where the plugin says it is", () => {
+  const p = panel({ _queue: songs(30) });
+  p._onAiPlaced(placed(10, 10, 1));
+  p._scrollToAdded();
+  assert.equal(p.list.scrollTop, ROW);
 });
 
 test("AI add: the new queue arrives after the answer -> scrolled again; the user's own scrolling is left alone", () => {

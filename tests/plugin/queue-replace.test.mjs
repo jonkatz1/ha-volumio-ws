@@ -268,6 +268,107 @@ test("replace: Volumio refuses the call -> queue_failed and the queue is as it w
   assert.deepEqual(v.uris(), queued(queue));
 }));
 
+for (const [name, volumio, left] of [
+  ["8 of the 10 new songs while the clear waits for the next song", { queue: olds(6), position: 1 }, 2],
+  ["all new songs while the clear waits on a stopped player", { queue: olds(6), position: 1, playing: "stop" }, 0],
+]) {
+  test(`replace: someone removes ${name} -> nothing is cleared, and the answer has what is there`, withEnv(async (env) => {
+    const stopped = volumio.playing === "stop";
+    const { v, press } = await card(env, volumio, (v) => { if (!stopped) v.prefetch(); });
+    const p = press("replace");
+    await flush();
+    await env.advance(500);
+    assert.equal(v.uris().length, 16);
+    for (let i = 15; i >= 6 + left; i--) v.sm.playQueue.arrayQueue.splice(i, 1);
+    if (!stopped) v.songEnds();
+    const r = await settled(env, p);
+    assert.deepEqual([r.ok?.job.added, r.ok?.job.at, r.ok?.job.error], [left, left ? 6 : undefined, "not_cleared"]);
+    assert.deepEqual(v.uris(), [...queued(volumio.queue), ...v.sent.slice(0, left)]);
+  }));
+}
+
+test("replace: the same songs among the old ones don't count as new", withEnv(async (env) => {
+  const { v, press, picks } = await card(env, { queue: olds(3), position: 0 });
+  // someone queued the picks too: they go with the old queue, whatever they are called
+  const items = v.sm.playQueue.arrayQueue;
+  for (const uri of [...picks].reverse()) items.push({ uri: queued([{ uri, service: "mpd" }])[0], service: "mpd", name: "x", artist: "y" });
+  assert.equal((await press("replace")).err, "state_changed");
+  v.prefetch();
+  const p = press("replace");
+  await flush();
+  await env.advance(500);
+  const n = v.uris().length;
+  v.sm.playQueue.arrayQueue.length = 13; // the new ones are taken out again
+  v.songEnds();
+  const r = await settled(env, p);
+  assert.ok(n > 13);
+  assert.deepEqual([r.ok?.job.added, r.ok?.job.error], [0, "not_cleared"]);
+  assert.equal(v.uris().length, 13);
+}));
+
+test("replace: a timer that runs after the cutoff doesn't clear any more", withEnv(async (env) => {
+  const queue = olds(5);
+  const { v, press } = await card(env, { queue, position: 2 });
+  const p = press("replace");
+  await flush();
+  env.mono += 6500; // the device was busy: the first look comes this late
+  const r = await settled(env, p);
+  assert.deepEqual([r.ok?.job.added, r.ok?.job.error], [10, "not_cleared"]);
+  assert.deepEqual(v.uris(), [...queued(queue), ...v.sent]);
+}));
+
+for (const choice of ["append", "replace"]) {
+  test(`${choice}: the answer says where the first new song is, also with someone else's songs around the new ones`, withEnv(async (env) => {
+    const { v, press } = await card(env, { queue: olds(3), position: 1 });
+    let load;
+    v.hold = new Promise((r) => { load = r; });
+    const p = press(choice);
+    await flush();
+    v.hold = null;
+    const { sent } = v;
+    await v.router.addQueueItems([old(50)]);
+    load();
+    await flush(2);
+    if (choice === "replace") await v.router.addQueueItems([old(51), old(52)]);
+    const r = await settled(env, p);
+    assert.equal(r.ok?.job.added, 10);
+    assert.equal(v.uris()[r.ok.job.at], sent[0]);
+    assert.equal(r.ok.job.at, choice === "append" ? 4 : 2);
+  }));
+}
+
+test("a second list while Volumio still loads the first: its card stays and is refused until that is done; then the queue is read again and nothing is there twice", withEnv(async (env) => {
+  const { v, add } = await card(env, { queue: olds(3), position: 1 });
+  let load;
+  v.hold = new Promise((r) => { load = r; });
+  assert.equal((await add("append")).err, "queue_failed");
+  const { job } = await env.ready();
+  const again = async () => env.send("place", { jobId: job.id, jobToken: job.token, choice: "append", stateToken: (await env.status()).job.ready.stateToken });
+  assert.equal((await again()).err, "busy");
+  assert.equal((await again()).err, "busy");
+  assert.equal((await env.status()).job.phase, "ready");
+  v.hold = null;
+  load();
+  await flush();
+  assert.equal(v.uris().length, 13);
+  assert.equal((await again()).err, "state_changed");
+  assert.equal((await env.status()).job.ready.count, 0, "the second list has the same songs");
+  assert.equal(new Set(v.uris()).size, 13);
+}));
+
+test("an add Volumio never finishes holds the next one back for a minute, not longer", withEnv(async (env) => {
+  const { v, add } = await card(env, { queue: olds(3), position: 1 });
+  v.hold = new Promise(() => {});
+  assert.equal((await add("append")).err, "queue_failed"); // 5 s
+  const { job } = await env.ready();
+  const again = async () => env.send("place", { jobId: job.id, jobToken: job.token, choice: "append", stateToken: (await env.status()).job.ready.stateToken });
+  await env.advance(54000);
+  assert.equal((await again()).err, "busy");
+  v.hold = null;
+  await env.advance(1000);
+  assert.equal((await settled(env, again())).ok?.job.added, 10);
+}));
+
 test("replace: only 3 of 10 load -> no old song is given up for them, and the answer says so", withEnv(async (env) => {
   const queue = olds(5);
   const { v, add, picks } = await card(env, { queue, position: 2 });
@@ -331,7 +432,7 @@ test("an older panel (append only) with this plugin: Add to queue as before, no 
   const { v, add } = await card(env, { queue, position: 2 });
   assert.deepEqual((await env.status()).job.ready.choices, ["append", "replace"]);
   const r = await add("append");
-  assert.deepEqual(Object.keys(r.ok.job).sort(), ["added", "id", "phase"]);
+  assert.deepEqual(Object.keys(r.ok.job).sort(), ["added", "at", "id", "phase"]);
   assert.deepEqual(v.uris(), [...queued(queue), ...v.sent]);
   assert.equal(v.sm.currentPosition, 2);
 }));

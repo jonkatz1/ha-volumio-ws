@@ -80,7 +80,7 @@ test("68 (UI): build -> progress phases -> Ready; Add to queue appends once; Pla
 async function readySheet(env) {
   const s = await consented(env);
   s.placed = [];
-  s.onPlaced = (n, of) => s.placed.push(n, of);
+  s.onPlaced = (n, of, at) => { s.placed.push(n, of); s.at = at; };
   s.missed = [];
   s.onMissed = (m) => s.missed.push(m);
   await s.build({ prompt: "chill jazz", count: 10, useSeed: false });
@@ -134,7 +134,7 @@ test("after the add: tracks Volumio couldn't load are named in the count; with n
 
 for (const [choice, first, later, length] of [
   ["append", errorCopy("queue_failed"), "Added 10 tracks to the queue.", 12],
-  ["replace", COPY.replaceFailed, "Added 10 tracks, but the queue wasn't cleared: the songs from before are still in it.", 12],
+  ["replace", COPY.replaceFailed, "The queue has 10 of the new tracks. It wasn't cleared: the songs from before are still in it.", 12],
 ]) {
   test(`${choice}: tracks that come after the answer was due -> the form says they aren't there yet, then that they came`, withEnv(async (env) => {
     const v = await volumioQueue(env, { queue: [other, playing], position: 1 });
@@ -165,27 +165,56 @@ test("tracks that never come: the open form looks for them for a while and stops
   await s.pump(30);
   assert.equal(s.timers.length, 0);
   assert.deepEqual([s.view, s.message], ["form", errorCopy("queue_failed")]);
+  await env.advance(60000); // (the lost add holds back the next one for a minute)
   s = await readySheet(env);
   await settled(env, s.place("append").then(() => true));
-  // a look is on its way when Build is pressed; its answer about the old list comes last
+  // a look is on its way when Build is pressed; its answer about the old list comes when the new
+  // card is there: nothing of it is applied, neither the job nor "no current track"
   const real = s.request;
   let answer;
-  s.request = (b) => new Promise((r) => { answer = () => r(real(b)); });
+  const { body } = await real({ op: "status" });
+  assert.equal(body.job.error, "queue_failed");
+  delete body.radio.current;
+  s.request = () => new Promise((r) => { answer = () => r({ status: 200, body }); });
   s.timers.splice(0).forEach((t) => t.fn());
   s.request = real;
   await s.build({ prompt: "calm piano", count: 10, useSeed: false });
-  answer();
   await flush();
-  assert.equal(s.view, "progress");
   await s.pump();
   assert.equal(s.view, "ready");
+  const { status } = s;
+  s.seed = { marker: "a1b2c3d4e5f6" };
+  answer();
+  await flush();
+  assert.equal(s.status, status);
+  assert.ok(s.seed, "the starting track stays");
+  assert.equal(s.view, "ready");
+}));
+
+test("Add while the player still loads the earlier list -> refused with its own line, the card stays; when that is done the queue is read again and Add works", withEnv(async (env) => {
+  const v = await volumioQueue(env, { queue: [other, playing], position: 1 });
+  env.start();
+  const first = await readySheet(env);
+  let load;
+  v.hold = new Promise((r) => { load = r; });
+  await settled(env, first.place("append").then(() => true));
+  const s = await readySheet(env);
+  await s.place("append");
+  assert.deepEqual([s.view, s.message], ["ready", COPY.stillAdding]);
+  assert.equal(v.uris().length, 2);
+  v.hold = null;
+  load();
+  await flush();
+  assert.equal(v.uris().length, 12);
+  await s.place("append");
+  assert.deepEqual([s.view, s.message], ["ready", COPY.queueChanged]);
 }));
 
 test("the sheet closed while the add runs: how it ended comes as a message; a full add stays the add it is", withEnv(async (env) => {
   const v = await volumioQueue(env, { queue: [other, playing], position: 1 });
   env.start();
   for (const [loads, missed, placed] of [
-    [3, ["Added 3 tracks, but the queue wasn't cleared: the songs from before are still in it."], []],
+    [3, ["The queue has 3 of the new tracks. It wasn't cleared: the songs from before are still in it."], []],
     [0, [COPY.replaceFailed], []],
     [10, [], [10, 10]],
   ]) {
@@ -211,6 +240,7 @@ test("Clear and add: the queue is the playing song and the new ones, reported li
   assert.deepEqual(s.placed, [10, 10]);
   assert.equal(v.uris().length, 11);
   assert.equal(v.uris()[0], "mnt/NAS/now/playing.flac");
+  assert.equal(s.at, 1);
 }));
 
 test("Clear and add that doesn't work out says what is left: nothing added -> not cleared; too few -> the old songs are still there", withEnv(async (env) => {
@@ -218,7 +248,7 @@ test("Clear and add that doesn't work out says what is left: nothing added -> no
   env.start();
   for (const [loads, message, length] of [
     [0, COPY.replaceFailed, 2],
-    [3, "Added 3 tracks, but the queue wasn't cleared: the songs from before are still in it.", 5],
+    [3, "The queue has 3 of the new tracks. It wasn't cleared: the songs from before are still in it.", 5],
   ]) {
     v.unloadable.clear();
     const s = await readySheet(env);

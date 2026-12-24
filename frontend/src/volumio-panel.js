@@ -817,7 +817,7 @@ class VolumioPanel extends LitElement {
     // Queue panel state
     this._queueConfirmClear = false;
     this._aiOpen = false;
-    this._queueScroll = null; // {added, queue: the last _queue scrolled, focused} after an AI add
+    this._queueScroll = null; // {added, at, queue: the last _queue scrolled, focused} after an AI add
     this._queueSaveOpen = false;
     this._queueSaveName = "";
     this._dragIndex = -1;
@@ -1608,16 +1608,16 @@ class VolumioPanel extends LitElement {
    * closed while the add ran doesn't open the queue over what they went on to; the toast says it.
    */
   _onAiPlaced(e) {
-    const { added, count } = e.detail;
+    const { added, count, at } = e.detail;
     this._showToast(added < count
       ? `Added ${added} of ${count} songs to the queue`
       : `Added ${added} song${added === 1 ? "" : "s"} to the queue`);
     if (!this._aiOpen) return;
     this._aiOpen = false;
     this._showQueue = true;
-    // The new songs are the last ones. The pushed queue can arrive after the answer, and Clear and
+    // The plugin says where the first new song is (an older one doesn't: then they are the last ones). The pushed queue can arrive after the answer, and Clear and
     // add pushes twice: until this expires every queue that comes in is scrolled once.
-    const scroll = { added, queue: null, focused: false };
+    const scroll = { added, at, queue: null, focused: false };
     this._queueScroll = scroll;
     setTimeout(() => { if (this._queueScroll === scroll) this._queueScroll = null; }, 3000);
   }
@@ -1631,7 +1631,7 @@ class VolumioPanel extends LitElement {
       list.focus({ preventScroll: true });
       scroll.focused = true;
     }
-    const row = list?.querySelectorAll(".queue-item")[Math.max(0, this._queue.length - scroll.added)];
+    const row = list?.querySelectorAll(".queue-item")[scroll.at ?? Math.max(0, this._queue.length - scroll.added)];
     if (!row) return;
     scroll.queue = this._queue;
     list.scrollTop += row.getBoundingClientRect().top - list.getBoundingClientRect().top;
