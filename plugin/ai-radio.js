@@ -238,6 +238,11 @@ function normArtist(artist) {
   return finish(a);
 }
 
+/** Whether a title marks a live recording, in a part normTitle takes off: "(Live at Reading)", "- Live". */
+function isLive(title) {
+  return fold(title).split(/[()[\]]|\s+-\s+/).slice(1).some(function (p) { return /^live\b/.test(p.trim()) && isQualifier(p); });
+}
+
 function songKey(artist, title) {
   return normArtist(artist) + '|' + normTitle(title);
 }
@@ -1300,14 +1305,22 @@ function noteYear(years, service, artist, album, year) {
 }
 
 /**
- * Candidate key -> the earliest year among its copies, each copy's own or else its album's: the copy
- * dedupe keeps (local first) is mostly one without a year. A key for want.versions is one recording's.
+ * The copies of a song that can share a year: a candidate's key, live recordings apart from the others
+ * (one key covers both without want.versions).
+ */
+function yearKey(c) {
+  return c.key + (isLive(c.full.title) ? '\u0000live' : '');
+}
+
+/**
+ * yearKey -> the earliest year among those copies, each copy's own or else its album's: the copy dedupe
+ * keeps (local first) is mostly one without a year.
  */
 function songYears(cands, albumYears) {
   var years = new Map();
   cands.forEach(function (c) {
     var y = c.year !== undefined ? c.year : albumYears.get(albumKey(c.service, c.full.artist, c.full.album));
-    if (y !== undefined) keepEarliest(years, c.key, y);
+    if (y !== undefined) keepEarliest(years, yearKey(c), y);
   });
   return years;
 }
@@ -1565,7 +1578,7 @@ AiRadio.prototype._runJob = function (job) {
       var room = Math.floor((PICK_BYTES_MAX - Buffer.byteLength(JSON.stringify(body), 'utf8')) / YEAR_BYTES);
       rows.forEach(function (row) {
         if (row.y !== undefined || room < 1) return;
-        var y = borrowed.get(map.get(row.id).key);
+        var y = borrowed.get(yearKey(map.get(row.id)));
         if (y !== undefined) { row.y = y; room--; }
       });
       if (rows.length < MIN_PICKS) throw new JobStop('not_enough_matches');

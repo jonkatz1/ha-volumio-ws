@@ -1025,6 +1025,20 @@ test("years: the kept copy of a song gets the earliest year among its copies; it
   assert.deepEqual(seen, { Local: 1991, Reversed: 1991, Streamed: 1991, Own: 1993, "Twin's own": 1989, None: undefined });
 }));
 
+test("years: without want.versions too, live and other copies of a song don't share a year; other editions do", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const nirvana = (service, album, title) => songOf(service, "Nirvana", album, { title });
+  const y = await yearsFor(env, { "jazz one": answer(
+    nirvana("mpd", "Mine", "Lithium (Live at Reading)"), nirvana("tidal", "Nevermind", "Lithium"),
+    nirvana("mpd", "Mine", "Polly - Live"), nirvana("qobuz", "Live at Reading", "Polly [Live]"), nirvana("tidal", "Nevermind", "Polly"),
+    nirvana("mpd", "Mine", "Breed"), nirvana("qobuz", "Live at Reading", "Breed (Live)"),
+    nirvana("mpd", "Mine", "Drain You (Remastered 2011)"), nirvana("tidal", "Nevermind", "Drain You"),
+    nirvana("mpd", "Mine", "Live Forever"), nirvana("tidal", "Nevermind", "Live Forever"),
+    albumOf("tidal", "Nirvana", "Nevermind", 1991), albumOf("qobuz", "Nirvana", "Live at Reading", 2009)) });
+  assert.deepEqual(["Lithium (Live at Reading)", "Polly - Live", "Breed", "Drain You (Remastered 2011)", "Live Forever"].map((k) => y[k]), [undefined, 2009, undefined, 1991, 1991]);
+}));
+
 test("years: with want.versions a live version doesn't take the studio year, only that of its own recording's copies", withEnv(async (env) => {
   env.start();
   await env.consent();
