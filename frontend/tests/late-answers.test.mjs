@@ -198,7 +198,7 @@ function panel() {
   p.asked = [];
   p._adapter = {
     ready: true, getState: () => ({}), getVolumioUrl: () => "",
-    call: (service, data) => new Promise((resolve) => p.asked.push({ service, ...data, answer: (r) => resolve(r) })),
+    call: (service, data) => new Promise((resolve) => p.asked.push({ ...data, service, answer: (r) => resolve(r) })),
   };
   p._fetchAlbumMetadata = p._fetchArtistMetadata = () => {}; // story, credits, biography: not lists
   p._activeView = "browse";
@@ -254,6 +254,24 @@ timed("panel: a song that couldn't be sent to play says so, one a newer choice r
   p.asked[1].answer({ response: { success: false } });
   await tick();
   assert.equal(p._toastMessage, "Failed to play");
+});
+
+timed("panel: clearing the queue is one request, and says it is cleared only when it was sent", async () => {
+  for (const [state, service, failed] of [
+    [{ state: "playing", uri: "now" }, "replace_and_play", "Failed to play"],
+    [{ state: "idle" }, "queue_clear", "Failed to clear queue"],
+  ]) {
+    for (const success of [true, false]) {
+      const p = panel();
+      p._refreshQueue = () => {};
+      p._adapter.getState = () => state;
+      p._onQueueClear();
+      p.asked[0].answer({ response: { success } });
+      await tick();
+      assert.deepEqual(p.asked.map((a) => a.service), [service]);
+      assert.equal(p._toastMessage, success ? "Queue cleared" : failed);
+    }
+  }
 });
 
 timed("panel: an answer to a list the user left isn't shown", async () => {

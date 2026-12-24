@@ -213,6 +213,19 @@ class Waiting(Base):
         self.assertNotIn("replaceAndPlay", self.events)
         self.assertTrue(await self.coordinator.async_emit("replaceAndPlay", SONG))
 
+    async def test_ready_just_before_the_connection_ends(self):
+        await self.coordinator.async_connect()
+        calls = [
+            asyncio.create_task(call)
+            for call in (self.coordinator.async_search("abc"), self.coordinator.async_add_to_queue(SONG))
+        ]
+        await asyncio.sleep(0.05)
+        self.coordinator._started.set_result(True)
+        await self.coordinator.async_disconnect()
+        found, added = await asyncio.wait_for(asyncio.gather(*calls), 1)
+        self.assertIsNone(found)
+        self.assertFalse(added["success"])
+
     async def test_browse_without_uri(self):
         self.stats = {"songs": 1}
         await self.coordinator.async_connect()
@@ -318,6 +331,7 @@ class Late(Waiting):
     test_running_player = test_starting_player = test_mpd_never_starts = None
     test_question_never_answered = test_connection_lost_while_waiting = test_browse_without_uri = None
     test_silence_after_not_yet_is_not_ready = test_nothing_held_plays_after_a_stop = None
+    test_ready_just_before_the_connection_ends = None
 
 
 DIRS = [d for d in os.environ.get("LITGUI_VOLUMIO_DIRS", "").split(";") if d]

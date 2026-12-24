@@ -993,15 +993,20 @@ class VolumioPanel extends LitElement {
     return result;
   }
 
-  /** Replace what plays. A song not sent because a newer one was chosen meanwhile is no failure. */
+  /**
+   * Replace what plays. Resolves whether it was sent. A song not sent because a newer one was chosen
+   * meanwhile is no failure to tell the user.
+   */
   async _playNow(service, data) {
     const ask = (this._playAsks += 1);
     try {
       await this._callService(service, data);
       this._refreshQueue();
+      return true;
     } catch (err) {
       console.error(`[volumio-panel] ${service} failed:`, err);
       if (ask === this._playAsks) this._showToast("Failed to play");
+      return false;
     }
   }
 
@@ -2920,7 +2925,7 @@ class VolumioPanel extends LitElement {
 
     try {
       if (wasPlaying && s.uri) {
-        // Keep current track: clear then re-add and resume
+        // Keep the current track. Volumio clears the queue itself before it plays the track.
         const currentTrack = {
           uri: s.uri,
           title: s.title,
@@ -2928,15 +2933,15 @@ class VolumioPanel extends LitElement {
           album: s.album,
           service: s.source,
         };
-        await this._callService("queue_clear", {});
-        await this._playNow("replace_and_play", currentTrack);
+        if (!(await this._playNow("replace_and_play", currentTrack))) return;
       } else {
         await this._callService("queue_clear", {});
+        this._refreshQueue();
       }
-      this._refreshQueue();
       this._showToast("Queue cleared");
     } catch (err) {
       console.error("[volumio-panel] Queue clear failed:", err);
+      this._showToast("Failed to clear queue");
     }
   }
 

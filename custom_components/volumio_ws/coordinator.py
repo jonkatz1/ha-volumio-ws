@@ -194,12 +194,14 @@ class VolumioWebSocketCoordinator:
 
     async def _await_started(self) -> bool:
         """Wait until WS_MUSIC_EVENTS may be sent; False if that doesn't come."""
-        if self._started is None:
+        started = self._started
+        if started is None:
             return False
         try:
-            return await asyncio.wait_for(asyncio.shield(self._started), START_WAIT)
+            ready = await asyncio.wait_for(asyncio.shield(started), START_WAIT)
         except asyncio.TimeoutError:
             return False
+        return ready and self._started is started  # the connection may be gone by now
 
     def _end_requests(self) -> None:
         """The connection is gone: what was asked on it is never answered."""
