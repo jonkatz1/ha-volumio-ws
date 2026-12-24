@@ -29,6 +29,7 @@
  *   artBase(id)               -> URL prefix the native layer serves this player's /albumart under
  *   art(id, ref, { signal })  -> Response for a player-relative art ref ("/albumart?…")
  *   clearArt()                -> forget every cached picture
+ *   look()                    -> look for the players for a moment, while a panel is open
  *   onPlayers(cb)             -> unsubscribe; cb(players, vpn), players [{ id, name, address, home, online, plugin, remote?, … }],
  *                                now and on every change (components/app-players.js)
  *
@@ -45,6 +46,7 @@ import { VolumioAdapter } from "./volumio-adapter.js";
 import { cloudTapOutcome } from "./cloud-adapter.js";
 import { remoteProblem, needsRelink } from "../utils/remote-access.js";
 import { setArtFetch } from "../utils/art-loader.js";
+import { canOpen, playerStatus } from "../utils/player-status.js";
 
 // Read services whose answers are cached, and their cache key.
 const PAGES = {
@@ -105,6 +107,7 @@ export class AppAdapter extends VolumioAdapter {
     this._anchor = "";              // what the user opened: a link or a player at home (openSocket)
     this._cache = null;
     this._players = [];
+    this._vpn = false;
     this._offPlayers = null;
     this._offline = false;
     this._wrongPlayer = false;      // the last tap reached another player, which refused it
@@ -136,9 +139,10 @@ export class AppAdapter extends VolumioAdapter {
     setArtFetch((url, init) =>
       url.startsWith(`${base}/`) ? litnet.art(playerId, url.slice(base.length), init) : fetch(url, init)
     );
-    this._offPlayers = litnet.onPlayers((players) => {
+    this._offPlayers = litnet.onPlayers((players, vpn) => {
       const was = this._players.find((p) => p.id === playerId);
       this._players = players;
+      this._vpn = vpn;
       this._fireDevices();
       if (this._offline) this._fireState(this.getState()); // what is said about it may have changed
       // The native side just found the player again (maybe elsewhere), or its link works again: don't wait
@@ -244,17 +248,29 @@ export class AppAdapter extends VolumioAdapter {
 
   // ── Players (the panel's picker) ──────────────────────────
 
-  /** This player, plus the others the app can control. */
+  /**
+   * Every player on the app's list. One that can't be opened now is `disabled`, with the reason in `note`; two with
+   * the same name say there where each is.
+   */
   getDevices() {
-    return this._players
-      .filter((p) => p.id === this._playerId || p.plugin === "current")
-      .map((p) => ({
+    return this._players.map((p) => {
+      const reason = p.id === this._playerId || canOpen(p) ? "" : playerStatus(p, this._vpn);
+      const twin = this._players.some((o) => o !== p && o.name === p.name);
+      return {
         config_entry_id: p.id,
         name: p.name,
         host: p.address,
         available: p.id === this._playerId ? !this._offline : p.online,
         last_seen: p.lastSeen,
-      }));
+        disabled: !!reason,
+        note: [twin ? p.address || "Away from home" : "", reason].filter(Boolean).join(" · "),
+      };
+    });
+  }
+
+  /** The menu of players was opened: look for them again, as only the list does all the time. */
+  refreshDevices() {
+    this._litnet.look();
   }
 
   getActiveDeviceId() {
@@ -266,7 +282,8 @@ export class AppAdapter extends VolumioAdapter {
   }
 
   async setDevice(id) {
-    if (id !== this._playerId) this.onPlayerSelect?.(id);
+    const player = this._players.find((p) => p.id === id);
+    if (id !== this._playerId && player && canOpen(player)) this.onPlayerSelect?.(id);
   }
 
   _fireDevices() {

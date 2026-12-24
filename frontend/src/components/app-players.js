@@ -17,8 +17,7 @@
  * Events: litgui-app-player { id }, litgui-app-add { address }, litgui-app-remove { id }
  */
 import { LitElement, html, css } from "lit";
-import { formatClock } from "../utils/format-utils.js";
-import { remoteProblem } from "../utils/remote-access.js";
+import { playerStatus } from "../utils/player-status.js";
 import { iconLight } from "../assets/branding/index.js";
 import { unsafeHTML } from "lit/directives/unsafe-html.js";
 import "./litgui-icon.js";
@@ -37,17 +36,6 @@ const ADD_ERRORS = {
 
 /** Not found or added at home: this phone knows it by its link alone. */
 export const isOnlyLink = (p) => !!p.remote && !p.address;
-
-const offline = (p, vpn) => (p.lastSeen ? `Offline since ${formatClock(p.lastSeen)}` : "Offline") + (vpn && p.address ? ". A VPN is on and may block it." : "");
-
-/** The line under a player's name. `vpn`: the phone has one on, which may keep it from the home network. */
-export function playerStatus(p, vpn = false) {
-  if (p.plugin === "none") return "Install LitGUI on this player";
-  if (p.plugin === "outdated") return "Update LitGUI on this player";
-  if (!p.online) return remoteProblem(p) || offline(p, vpn);
-  if (p.plugin !== "current") return "Checking…";
-  return p.home === false ? "Ready, away from home" : "Ready";
-}
 
 class LitguiAppPlayers extends LitElement {
   static get properties() {

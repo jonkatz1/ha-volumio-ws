@@ -462,3 +462,72 @@ test("a VPN that may keep the phone from the players is said, also while none is
   tell([], true);
   assert.equal(said(el.render()).length > 0 && el._vpn, true);
 });
+
+// ── The menu of players ─────────────────────────────────────
+
+const spell = (v) => (v?.strings ? v.strings.reduce((s, x, i) => s + x + spell(v.values[i]), "") : Array.isArray(v) ? v.map(spell).join("") : ["string", "number"].includes(typeof v) ? String(v) : "");
+const TopBar = customElements.get("volumio-top-bar");
+const menuBar = (fields) => {
+  const sent = [];
+  const bar = bare(TopBar, { devices: [], activeDeviceId: "a", allPlayers: true, _deviceMenuOpen: true, _menuTop: 0, shadowRoot: null, dispatchEvent: (e) => { sent.push([e.type, e.detail?.config_entry_id]); }, ...fields });
+  return { bar, sent };
+};
+const office = { config_entry_id: "a", name: "Office", available: true, disabled: false, note: "" };
+
+test("the player menu in the app: with one player too, and it ends with the way to the list", () => {
+  const { bar, sent } = menuBar({ devices: [office], _deviceMenuOpen: false });
+  assert.match(spell(bar._renderDeviceSelector()), /class="device-toggle"/);
+  bar._setDeviceMenu(true);
+  bar._setDeviceMenu(true);
+  assert.deepEqual(sent, [["volumio-device-menu", undefined]], "the players are looked for when it opens");
+  const items = spell(bar._renderDeviceSelector()).split('class="device-menu-item').slice(1);
+  assert.equal(items.length, 2);
+  assert.match(items[1], /^ all"[\s\S]*All players…/);
+  bar._showAllPlayers();
+  assert.equal(bar._deviceMenuOpen, false);
+  assert.deepEqual(sent.at(-1), ["volumio-all-players", undefined]);
+  // From the keyboard: the entry has no id.
+  const e = { key: "Enter", preventDefault() {}, target: { dataset: {}, closest() { return this; } } };
+  bar._onPickerKeydown(e);
+  assert.equal(sent.at(-1)[0], "volumio-all-players");
+});
+
+test("the player menu in the app: a player that can't be opened is grey, says why and stays unpicked", () => {
+  const devices = [office, { config_entry_id: "b", name: "Attic", available: false, disabled: true, note: "Offline since 10:05" }, { config_entry_id: "c", name: "Kitchen", available: true, disabled: false, note: "" }];
+  const { bar, sent } = menuBar({ devices });
+  const [, attic, kitchen] = spell(bar._renderDeviceSelector()).split('class="device-menu-item').slice(1);
+  assert.match(attic, /aria-disabled=true[\s\S]*Attic, offline, Offline since 10:05[\s\S]*device-menu-note">Offline since 10:05</);
+  assert.match(kitchen, /aria-disabled=false/);
+  bar._selectDevice("b");
+  assert.deepEqual([sent, bar._deviceMenuOpen], [[], true]);
+  bar._selectDevice("c");
+  assert.deepEqual([sent, bar._deviceMenuOpen], [[["volumio-device-change", "c"]], false]);
+});
+
+test("the player menu elsewhere is as it was: nothing to look for, no way to a list", () => {
+  const { bar, sent } = menuBar({ devices: [office, { ...office, config_entry_id: "b" }], allPlayers: false, _deviceMenuOpen: false });
+  bar._setDeviceMenu(true);
+  assert.doesNotMatch(spell(bar._renderDeviceSelector()), /All players|device-menu-note/);
+  assert.deepEqual(sent, []);
+});
+
+test("All players… leads to the list, as the settings' button does", () => {
+  const p = panel();
+  const sent = [];
+  p.dispatchEvent = (e) => sent.push([e.type, e.composed]);
+  p._onAllPlayers();
+  assert.deepEqual(sent, [["litgui-app-players", true]]);
+});
+
+test("another player picked in the panel is opened by its own link", () => {
+  storage.reset();
+  const { el, litnet } = app();
+  const row = (id, was, address = "") => ({ id, was, address, plugin: "current", online: true, name: "Office", remote: { state: "ok" } });
+  el._start();
+  litnet.tell([row("uuid-1", "cloud-1"), row("uuid-2", "cloud-2"), { ...row("uuid-3", undefined, "192.168.1.20"), remote: undefined }]);
+  el._open("uuid-1");
+  for (const [id, anchor] of [["uuid-2", "cloud-2"], ["uuid-3", "uuid-3"], ["uuid-1", "cloud-1"]]) {
+    el._onOpen({ detail: { id } });
+    assert.deepEqual([el._player.playerId, el._player.anchor], [id, anchor]);
+  }
+});
