@@ -12,6 +12,12 @@
  * crashing the panel is not.
  */
 
+/** Where the panel keeps its play history. (Not exported by volumio-panel.js: an entry file's exports land in its bundle.) */
+export const HISTORY_KEY = "volumio-ws-history";
+
+/** The phone app keeps a history per player: an entry is replayed on the player it was heard on. */
+export const appHistoryKey = (playerId) => `${HISTORY_KEY}:${playerId}`;
+
 /**
  * Read a string from localStorage. Returns fallback on any error.
  * @param {string} key

@@ -30,6 +30,18 @@ export function formatTimeMs(ms) {
 }
 
 /**
+ * Clock time of a moment, with the date when it is not today (phone app's "offline since").
+ * @param {number} ms - Date.now()-style time
+ * @returns {string}
+ */
+export function formatClock(ms) {
+  const d = new Date(ms);
+  const time = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  if (d.toDateString() === new Date().toDateString()) return time;
+  return `${d.toLocaleDateString([], { month: "short", day: "numeric" })}, ${time}`;
+}
+
+/**
  * Base64url-encode an arbitrary string for safe embedding in a URL.
  *
  * HA's security_filter middleware rejects URLs containing path-traversal

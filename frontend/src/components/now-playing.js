@@ -12,6 +12,7 @@
  *   isFavorite: boolean
  *   stale: boolean - T70-W: state may be out of date (page slept / socket dropped); dims the
  *     view and shows "Updating…" until fresh state arrives
+ *   staleText: string - the text shown while stale (default "Updating…")
  *   duration, position, positionUpdatedAt, trackKey: T70-S — feed the seek bar under the
  *     track info (hidden without a duration, e.g. streams, or when nothing is playing)
  *
@@ -37,6 +38,7 @@ class VolumioNowPlaying extends LitElement {
       source: { type: String },
       isFavorite: { type: Boolean, attribute: "is-favorite" },
       stale: { type: Boolean, reflect: true },
+      staleText: { type: String, attribute: "stale-text" },
       duration: { type: Number },
       position: { type: Number },
       positionUpdatedAt: { type: String, attribute: "position-updated-at" },
@@ -413,6 +415,7 @@ class VolumioNowPlaying extends LitElement {
     this.source = "";
     this.isFavorite = false;
     this.stale = false;
+    this.staleText = "Updating…";
     this.duration = 0;
     this.position = 0;
     this.positionUpdatedAt = "";
@@ -450,7 +453,7 @@ class VolumioNowPlaying extends LitElement {
         <div class="ultra-blur-overlay"></div>
       </div>
 
-      ${this.stale ? html`<div class="stale-hint" role="status">Updating…</div>` : ""}
+      ${this.stale ? html`<div class="stale-hint" role="status">${this.staleText}</div>` : ""}
 
       <div class="container">
         <div class="art-container" @click=${this._toggleLightbox}>
@@ -531,6 +534,13 @@ class VolumioNowPlaying extends LitElement {
         <div class="skeleton-bar album"></div>
       </div>
     `;
+  }
+
+  /** Close the full-size art; false when it wasn't open. */
+  closeOpen() {
+    if (!this._showLightbox) return false;
+    this._showLightbox = false;
+    return true;
   }
 
   // ── UltraBlur: dominant color extraction ───────────────────

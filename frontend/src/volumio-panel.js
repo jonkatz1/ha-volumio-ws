@@ -12,11 +12,12 @@
 import { LitElement, html, css } from "lit";
 import { sharedStyles } from "./styles/shared-styles.js";
 import { detectQuality } from "./utils/quality-utils.js";
-import { resolveArt } from "./utils/format-utils.js";
-import { safeGet, safeSet, safeRemove } from "./utils/storage-utils.js";
+import { formatClock, resolveArt } from "./utils/format-utils.js";
+import { HISTORY_KEY, appHistoryKey, safeGet, safeSet, safeRemove } from "./utils/storage-utils.js";
 import { createAdapter } from "./adapters/index.js";
 import { pairErrorMessage } from "./utils/cloud-labels.js";
 import { siteOrigin } from "./utils/ai-flow.js";
+import { attachPullToRefresh } from "./utils/pull-refresh.js";
 import { APP_VERSION } from "./version.js";
 import "./components/litgui-icon.js";
 import "./components/top-bar.js";
@@ -57,6 +58,16 @@ function serviceLabel(service) {
   return SERVICE_DISPLAY[service] || service.charAt(0).toUpperCase() + service.slice(1);
 }
 
+/** Corrupt-data resilient (issue #40). */
+function readHistory(key) {
+  try {
+    const parsed = JSON.parse(safeGet(key, "[]"));
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
 class VolumioPanel extends LitElement {
   static get properties() {
     return {
@@ -64,6 +75,9 @@ class VolumioPanel extends LitElement {
       narrow: { type: Boolean },
       route: { type: Object },
       panel: { type: Object },
+      // Phone app (`app` attribute, P9-A): { litnet, playerId, cache, anchor }, set before connecting
+      appPlayer: { attribute: false },
+      _pull: { type: String, state: true },
       // Internal state
       _queue: { type: Array, state: true },
       _activeView: { type: String, state: true },
@@ -540,6 +554,26 @@ class VolumioPanel extends LitElement {
         }
 
         /* ── Active device offline (HA) ───────────── */
+        /* ── Phone app: offline / pull-to-refresh bar ── */
+        .app-bar {
+          padding: 6px 16px;
+          text-align: center;
+          font-size: 13px;
+          color: var(--secondary-text-color);
+          background: var(--card-background-color, #1a1a1a);
+          border-bottom: 1px solid var(--divider-color, rgba(255, 255, 255, 0.08));
+        }
+        .app-bar .relink {
+          min-height: 40px;
+          padding: 0 16px;
+          font: inherit;
+          font-weight: 600;
+          color: var(--primary-color, #ef9f27);
+          background: transparent;
+          border: none;
+          cursor: pointer;
+        }
+
         .device-offline {
           display: flex;
           flex-direction: column;
@@ -718,11 +752,16 @@ class VolumioPanel extends LitElement {
     if (cloudHost && !this._cloudHost) {
       console.error("[volumio-panel] Invalid cloud-host attribute — panel inert:", cloudHost);
     }
+    // P9-A: the phone app's shell (app-panel.js) sets the `app` attribute in its template.
     this._mode = this._cloudHost
       ? "cloud"
-      : this.hasAttribute("standalone")
-        ? "volumio"
-        : "ha";
+      : this.hasAttribute("app")
+        ? "app"
+        : this.hasAttribute("standalone")
+          ? "volumio"
+          : "ha";
+    this._pull = "";
+    this._detachPull = null;
     this._adapter = createAdapter(this._mode);
     this._adapterConnected = false;
     this._queue = [];
@@ -791,13 +830,8 @@ class VolumioPanel extends LitElement {
     // Favorites state
     this._favoritesItems = [];
     this._favoritesLoading = false;
-    // History state — corrupt-data resilient (issue #40)
-    try {
-      const parsed = JSON.parse(safeGet("volumio-ws-history", "[]"));
-      this._history = Array.isArray(parsed) ? parsed : [];
-    } catch {
-      this._history = [];
-    }
+    this._historyKey = HISTORY_KEY;
+    this._history = readHistory(this._historyKey);
     // Settings state
     this._settingClickAction = safeGet("volumio-default-click", "play_now");
     this._settingQueueThumbnails = safeGet("volumio-queue-thumbnails") !== "false";
@@ -861,13 +895,7 @@ class VolumioPanel extends LitElement {
     // T70-T: volumio/cloud adapters send each player tap as one HTTPS request and report the ones
     // that did not succeed. The screen only ever shows pushed state; the toast is the tap's feedback.
     this._adapter.onTapFailed = ({ outcome }) => {
-      this._showToast(
-        outcome === "unknown"
-          ? "Your player didn't answer. Check what's playing."
-          : outcome === "plugin_outdated"
-            ? "Update the LitGUI plugin on your player"
-            : "Couldn't reach your player."
-      );
+      this._showToast(this._tapFailedText(outcome));
       this._tapFailures += 1;
     };
     // Round 2: a tap dropped before any request (replaced, queue full, waited too long): the
@@ -911,12 +939,15 @@ class VolumioPanel extends LitElement {
           console.error("[volumio-panel] Adapter connect failed:", err);
         });
       this._adapterConnected = true;
+    } else if (this._mode === "app") {
+      this._connectApp();
     }
   }
 
   disconnectedCallback() {
     super.disconnectedCallback();
     this._adapter.disconnect();
+    this._detachPull?.();
     if (this._cloudPollTimer !== null) {
       clearInterval(this._cloudPollTimer);
       this._cloudPollTimer = null;
@@ -929,6 +960,160 @@ class VolumioPanel extends LitElement {
   _onResize = () => {
     this._applyBreakpoint();
   };
+
+  _tapFailedText(outcome) {
+    if (outcome === "unknown") return "Your player didn't answer. Check what's playing.";
+    if (outcome === "plugin_outdated") {
+      return this._mode === "app" ? "Update LitGUI on this player" : "Update the LitGUI plugin on your player";
+    }
+    // Phone app only.
+    if (this._adapter.wrongPlayer) return "This isn't the player you opened. Reconnecting.";
+    if (this._adapter.remoteProblem) return this._adapter.remoteProblem;
+    return "Couldn't reach your player.";
+  }
+
+  // ── Phone app (P9-A) ──────────────────────────────────────
+
+  _connectApp() {
+    const { litnet, playerId, cache, anchor } = this.appPlayer;
+    this._historyKey = appHistoryKey(playerId);
+    this._history = readHistory(this._historyKey);
+    this._adapter.onPlayerSelect = (id) =>
+      this.dispatchEvent(new CustomEvent("litgui-app-player", { bubbles: true, composed: true, detail: { id } }));
+    this._adapter.onOfflineAction = () => this._showToast("Player offline");
+    this._adapter.onPageRefreshed = (page) => this._applyPage(page);
+    // Every (re)connect: what is on screen may be the cached copy.
+    this._adapter.onConnected = () => {
+      this._reloadPage({ service: "get_browse_sources", data: {} });
+      const shown = this._shownPage();
+      if (shown && !this._adapter.wentUnanswered(shown)) this._reloadPage(shown);
+      this._adapter.call("queue_get");
+    };
+    this._detachPull = attachPullToRefresh(this, {
+      scroller: () => this.shadowRoot?.querySelector(".mobile-main, .center-zone"),
+      enabled: () => !this._adapter.offline && !!this._shownPage(),
+      onChange: (phase) => { this._pull = phase; },
+      refresh: () => this._reloadPage(this._shownPage(), true),
+    });
+    this._adapter.connect({ litnet, playerId, cache, anchor }).catch((err) => {
+      console.error("[volumio-panel] App connect failed:", err);
+    });
+    this._adapterConnected = true;
+  }
+
+  /** The cacheable page now on screen, { service, data }, or null (now playing, settings, …). */
+  _shownPage() {
+    if (this._searchShown) return { service: "search", data: { query: this._searchQuery } };
+    switch (this._activeView) {
+      case "playlists":
+        return { service: "browse", data: { uri: "playlists" } };
+      case "playlist-detail":
+        return this._playlistDetailContext?.uri
+          ? { service: "browse", data: { uri: this._playlistDetailContext.uri } }
+          : null;
+      case "favorites":
+        return { service: "favorites_list", data: {} };
+      case "album-detail":
+      case "artist-detail":
+        return this._browseContext?.uri ? { service: "browse", data: { uri: this._browseContext.uri } } : null;
+      case "browse": {
+        const top = this._browseStack[this._browseStack.length - 1];
+        return top ? { service: "browse", data: { uri: top.uri } } : { service: "get_browse_sources", data: {} };
+      }
+      default:
+        return null;
+    }
+  }
+
+  /** Read a page again and show it in place; `fresh` = from the player, not the cache. */
+  async _reloadPage(page, fresh = false) {
+    if (!page) return;
+    const { service, data } = page;
+    const result = await (fresh ? this._adapter.refreshPage(service, data) : this._adapter.call(service, data));
+    if (!result.missed) this._applyPage({ service, data, response: result.response });
+  }
+
+  /** Show a page that arrived outside its view's own loader, if that page is still on screen. */
+  _applyPage({ service, data, response }) {
+    if (service === "get_browse_sources") {
+      // The player's answer, also when it has none left (a missing answer never gets here).
+      if (response.sources.length || this._browseSources.length) this._browseSources = response.sources;
+      return;
+    }
+    if (service === "favorites_list") {
+      const items = response.items || [];
+      this._favoritesItems = items;
+      this._favoritesCache = items;
+      const uri = this._adapter.getState().uri;
+      this._isFavorite = !!uri && items.some((it) => it?.uri === uri);
+      return;
+    }
+    const shown = this._shownPage();
+    if (shown?.service !== service || !response.navigation) return;
+    if (service === "search") {
+      if (shown.data.query === data.query) this._searchResults = response;
+      return;
+    }
+    if (shown.data.uri !== data.uri) return;
+    const items = (response.navigation.lists || []).flatMap((l) => l.items || []);
+    if (this._activeView === "playlists") this._playlistItems = items;
+    else if (this._activeView === "playlist-detail") this._playlistDetailItems = items;
+    else if (this._activeView === "artist-detail") {
+      this._browseItems = items.filter((it) => it.type !== "song" && it.type !== "track");
+    } else this._browseItems = items;
+  }
+
+  /**
+   * The phone's back button: close what is open, then the in-app back, then Now Playing.
+   * false = nothing left to go back to in this panel.
+   */
+  handleBack() {
+    // Menus the components keep themselves: the player picker, the mini player's popovers, the
+    // full-size art.
+    const children = this.shadowRoot?.querySelectorAll("volumio-top-bar, volumio-player-bar, volumio-now-playing") || [];
+    if (this._ctxOpen) this._ctxOpen = false;
+    else if ([...children].some((c) => c.closeOpen())) return true;
+    else if (this._showNavFlyout) this._showNavFlyout = false;
+    else if (this._isMobile && this._showQueue) this._showQueue = false;
+    else if (this._canGoBack) this._onBack();
+    else if (this._activeView !== "now-playing") this._activeView = "now-playing";
+    else return false;
+    return true;
+  }
+
+  async _onAppClearCache() {
+    await this._adapter.clearCache();
+    this._showToast("Cache cleared");
+  }
+
+  /** Phone app: the offline notice and the pull-to-refresh hint above the content. */
+  _renderAppBar() {
+    if (this._adapter.offline) {
+      const seen = this._adapter.lastSeen;
+      return html`<div class="app-bar" role="status">Player offline${seen ? ` since ${formatClock(seen)}` : ""}${this._renderRemoteProblem()}</div>`;
+    }
+    if (!this._pull) return "";
+    const text = { pull: "Pull to refresh", release: "Release to refresh", busy: "Refreshing…" }[this._pull];
+    return html`<div class="app-bar" role="status">${text}</div>`;
+  }
+
+  /** Phone app: why the player can't be reached away from home either, and the way to link again. */
+  _renderRemoteProblem() {
+    const { remoteProblem, needsRelink } = this._adapter;
+    if (!remoteProblem) return "";
+    const relink = () => this.dispatchEvent(new CustomEvent("litgui-app-link", { bubbles: true, composed: true }));
+    return html`<div>${remoteProblem}</div>${needsRelink ? html`<button class="relink" @click=${relink}>Re-link</button>` : ""}`;
+  }
+
+  /** What the players show next to a state that is not fresh. */
+  get _staleText() {
+    return this._adapter.offline ? "Offline" : "Updating…";
+  }
+
+  /** Album art goes through the HA proxy only in HA mode (the app's device ids are not HA's). */
+  get _artEntryId() {
+    return this._mode === "app" ? "" : this._activeDeviceId;
+  }
 
   // ── Browser back interception ─────────────────────────────
   // Single-armed-sentinel scheme: at most ONE foreign entry lives in the
@@ -1030,7 +1215,8 @@ class VolumioPanel extends LitElement {
       this._lastUri = uri;
       if (uri) {
         this._checkFavorite();
-        this._recordHistory(state);
+        // Phone app: the cached last state is not something played now.
+        if (this._mode !== "app" || !this._adapter.stale) this._recordHistory(state);
       } else {
         this._isFavorite = false;
       }
@@ -1068,7 +1254,7 @@ class VolumioPanel extends LitElement {
   _renderDesktopLayout() {
     const s = this._adapter.getState();
     const qualityInfo = this._getQualityInfo();
-    const artUrl = resolveArt(s.albumArt, "", this._activeDeviceId);
+    const artUrl = resolveArt(s.albumArt, "", this._artEntryId);
 
     const navSources = this._getNavSources();
 
@@ -1085,6 +1271,7 @@ class VolumioPanel extends LitElement {
         @volumio-setting-change=${this._onSettingChange}
         @volumio-set-ui=${this._onSetUi}
         @volumio-cloud-pair=${this._onCloudPair}
+        @litgui-app-clear-cache=${this._onAppClearCache}
       >
         <volumio-top-bar
           active-view="${this._activeView}"
@@ -1100,7 +1287,11 @@ class VolumioPanel extends LitElement {
           @volumio-search=${this._onSearch}
           @volumio-search-clear=${this._onSearchClear}
           @volumio-device-change=${this._onDeviceChange}
+          ?all-players=${this._mode === "app"}
+          @volumio-device-menu=${() => this._adapter.refreshDevices()}
+          @volumio-all-players=${this._onAllPlayers}
         ></volumio-top-bar>
+        ${this._renderAppBar()}
 
         <div class="content-area">
           ${this._renderLeftZone(navSources)}
@@ -1133,6 +1324,7 @@ class VolumioPanel extends LitElement {
         <volumio-player-bar
           player-state="${s.state}"
           ?stale=${!!this._adapter.stale}
+          stale-text="${this._staleText}"
           title="${s.title}"
           artist="${s.artist}"
           album-art="${artUrl}"
@@ -1161,7 +1353,7 @@ class VolumioPanel extends LitElement {
           <volumio-left-nav
             .sources=${navSources}
             mode="flyout"
-            .standalone=${this._mode === "volumio"}
+            .standalone=${this._mode === "volumio" || this._mode === "app"}
             active-view="${this._activeView}"
             active-source="${this._activeSourceUri}"
             @volumio-navigate=${this._onNavigate}
@@ -1226,7 +1418,7 @@ class VolumioPanel extends LitElement {
   _renderMobileLayout() {
     const s = this._adapter.getState();
     const qualityInfo = this._getQualityInfo();
-    const artUrl = resolveArt(s.albumArt, "", this._activeDeviceId);
+    const artUrl = resolveArt(s.albumArt, "", this._artEntryId);
 
     const navSources = this._getNavSources();
 
@@ -1243,6 +1435,7 @@ class VolumioPanel extends LitElement {
         @volumio-setting-change=${this._onSettingChange}
         @volumio-set-ui=${this._onSetUi}
         @volumio-cloud-pair=${this._onCloudPair}
+        @litgui-app-clear-cache=${this._onAppClearCache}
       >
         <volumio-top-bar
           ?mobile=${true}
@@ -1259,7 +1452,11 @@ class VolumioPanel extends LitElement {
           @volumio-search=${this._onSearch}
           @volumio-search-clear=${this._onSearchClear}
           @volumio-device-change=${this._onDeviceChange}
+          ?all-players=${this._mode === "app"}
+          @volumio-device-menu=${() => this._adapter.refreshDevices()}
+          @volumio-all-players=${this._onAllPlayers}
         ></volumio-top-bar>
+        ${this._renderAppBar()}
 
         ${(this._canGoBack || this._mobileHasBreadcrumb) ? html`
           <div class="mobile-row2">
@@ -1299,6 +1496,7 @@ class VolumioPanel extends LitElement {
           mini
           player-state="${s.state}"
           ?stale=${!!this._adapter.stale}
+          stale-text="${this._staleText}"
           .tapFailures=${this._tapFailures}
           title="${s.title}"
           artist="${s.artist}"
@@ -1325,7 +1523,7 @@ class VolumioPanel extends LitElement {
             <volumio-left-nav
               .sources=${navSources}
               mode="flyout"
-              .standalone=${this._mode === "volumio"}
+              .standalone=${this._mode === "volumio" || this._mode === "app"}
               active-view="${this._activeView}"
               active-source="${this._activeSourceUri}"
               @volumio-navigate=${this._onNavigate}
@@ -1370,7 +1568,7 @@ class VolumioPanel extends LitElement {
         <volumio-left-nav
           .sources=${sources}
           mode="${this._navMode}"
-          .standalone=${this._mode === "volumio"}
+          .standalone=${this._mode === "volumio" || this._mode === "app"}
           active-view="${this._activeView}"
           active-source="${this._activeSourceUri}"
           @volumio-navigate=${this._onNavigate}
@@ -1455,11 +1653,11 @@ class VolumioPanel extends LitElement {
       <div class="queue-panel">
         <div class="queue-header">
           <span class="queue-title">Queue</span>
-          <span class="queue-count">${this._queue.length} track${this._queue.length !== 1 ? "s" : ""}</span>
+          <span class="queue-count">${this._adapter.queueTooLarge ? "" : `${this._queue.length} track${this._queue.length !== 1 ? "s" : ""}`}</span>
           <div class="queue-actions">
-            <button class="queue-clear-btn queue-ai-btn" @click=${this._onAiOpen} title="AI playlists">
+            ${this._mode === "app" ? "" : html`<button class="queue-clear-btn queue-ai-btn" @click=${this._onAiOpen} title="AI playlists">
               <litgui-icon icon="mdi:creation"></litgui-icon><span>AI</span>
-            </button>
+            </button>`}
             <button class="queue-clear-btn" @click=${this._onQueueSaveStart} title="Save as playlist">
               <litgui-icon icon="mdi:content-save-outline"></litgui-icon>
             </button>
@@ -1490,7 +1688,9 @@ class VolumioPanel extends LitElement {
           </div>
         ` : ""}
         <div class="queue-list" tabindex="-1" role="region" aria-label="Queue">
-          ${this._queue.length === 0
+          ${this._adapter.queueTooLarge
+            ? html`<div class="queue-empty-state" role="status">Queue too large to show</div>`
+            : this._queue.length === 0
             ? html`
               <div class="queue-empty-state">
                 <litgui-icon icon="mdi:playlist-music-outline"></litgui-icon>
@@ -1514,7 +1714,7 @@ class VolumioPanel extends LitElement {
                 ${this._settingQueueThumbnails ? html`
                   <div class="qi-art">
                     ${item.albumart
-                      ? html`<img src="${resolveArt(item.albumart, volumioUrl, this._activeDeviceId)}" alt="" loading="lazy" />`
+                      ? html`<img src="${resolveArt(item.albumart, volumioUrl, this._artEntryId)}" alt="" loading="lazy" />`
                       : html`<litgui-icon icon="mdi:music-note"></litgui-icon>`}
                   </div>
                 ` : ""}
@@ -1536,9 +1736,14 @@ class VolumioPanel extends LitElement {
     `;
   }
 
+  /** Search results cover every view but the details opened from them. */
+  get _searchShown() {
+    return !!this._searchQuery && this._activeView !== "album-detail" && this._activeView !== "artist-detail";
+  }
+
   _renderCenterContent(s, qualityInfo, artUrl) {
     const volumioUrl = this._adapter.getVolumioUrl();
-    if (this._activeView !== "album-detail" && this._activeView !== "artist-detail" && this._searchQuery) {
+    if (this._searchShown) {
       return this._renderSearchView(s, volumioUrl);
     }
 
@@ -1549,6 +1754,7 @@ class VolumioPanel extends LitElement {
           <volumio-now-playing
             player-state="${s.state}"
             ?stale=${!!this._adapter.stale}
+            stale-text="${this._staleText}"
             title="${s.title}"
             artist="${s.artist}"
             album="${s.album}"
@@ -1593,7 +1799,7 @@ class VolumioPanel extends LitElement {
         <volumio-browse-source-grid
           .sources=${this._browseSources}
           volumio-url="${volumioUrl}"
-          config-entry-id="${this._activeDeviceId}"
+          config-entry-id="${this._artEntryId}"
           @volumio-source-select=${this._onSourceSelect}
         ></volumio-browse-source-grid>
       `;
@@ -1606,7 +1812,7 @@ class VolumioPanel extends LitElement {
         ?loading=${this._browseLoading}
         current-uri="${s.uri}"
         volumio-url="${volumioUrl}"
-        config-entry-id="${this._activeDeviceId}"
+        config-entry-id="${this._artEntryId}"
         @volumio-item-click=${this._onBrowseItemClick}
         @volumio-item-play=${this._onBrowseItemPlay}
       ></volumio-browse-list>
@@ -1626,7 +1832,7 @@ class VolumioPanel extends LitElement {
         ?loading=${this._browseLoading}
         current-uri="${s.uri}"
         volumio-url="${volumioUrl}"
-        config-entry-id="${this._activeDeviceId}"
+        config-entry-id="${this._artEntryId}"
         .story=${this._albumStory}
         .credits=${this._albumCredits}
         ?story-loading=${this._metadataLoading.story}
@@ -1648,7 +1854,7 @@ class VolumioPanel extends LitElement {
         .items=${this._browseItems}
         ?loading=${this._browseLoading}
         volumio-url="${volumioUrl}"
-        config-entry-id="${this._activeDeviceId}"
+        config-entry-id="${this._artEntryId}"
         .bio=${this._artistBio}
         .similarArtists=${this._similarArtists}
         ?bio-loading=${this._metadataLoading.bio}
@@ -1667,7 +1873,7 @@ class VolumioPanel extends LitElement {
         ?loading=${this._searchLoading}
         query="${this._searchQuery}"
         volumio-url="${volumioUrl}"
-        config-entry-id="${this._activeDeviceId}"
+        config-entry-id="${this._artEntryId}"
         current-uri="${s.uri}"
         @volumio-card-click=${this._onBrowseItemClick}
         @volumio-card-play=${this._onBrowseItemPlay}
@@ -1707,7 +1913,7 @@ class VolumioPanel extends LitElement {
         ?loading=${this._playlistLoading}
         current-uri="${s.uri}"
         volumio-url="${volumioUrl}"
-        config-entry-id="${this._activeDeviceId}"
+        config-entry-id="${this._artEntryId}"
         @volumio-track-click=${this._onTrackPlay}
       ></volumio-playlist-detail>
     `;
@@ -1722,7 +1928,7 @@ class VolumioPanel extends LitElement {
         ?loading=${this._favoritesLoading}
         current-uri="${s.uri}"
         volumio-url="${volumioUrl}"
-        config-entry-id="${this._activeDeviceId}"
+        config-entry-id="${this._artEntryId}"
         @volumio-track-click=${this._onTrackPlay}
       ></volumio-favorites-view>
     `;
@@ -1736,7 +1942,7 @@ class VolumioPanel extends LitElement {
         .history=${this._history}
         current-uri="${s.uri}"
         volumio-url="${volumioUrl}"
-        config-entry-id="${this._activeDeviceId}"
+        config-entry-id="${this._artEntryId}"
         @volumio-track-click=${this._onTrackPlay}
       ></volumio-history-view>
     `;
@@ -1749,6 +1955,8 @@ class VolumioPanel extends LitElement {
         ?queue-thumbnails=${this._settingQueueThumbnails}
         browse-view-mode="${this._settingBrowseViewMode}"
         .standalone=${this._mode === "volumio"}
+        .app=${this._mode === "app"}
+        .remote=${this._mode === "app" ? { litnet: this.appPlayer?.litnet, player: this.appPlayer?.playerId } : null}
         .cloudStatus=${this._cloudStatus}
         .cloudPairPending=${this._cloudPairPending}
         .cloudPairError=${this._cloudPairError}
@@ -1756,7 +1964,7 @@ class VolumioPanel extends LitElement {
         .haCloud=${this._haCloudAllowed() ? this._haCloudPlayers() : null}
         ui-port="${typeof window !== "undefined" && window.location ? window.location.port : ""}"
         .aboutInfo=${{
-          volumioUrl: this._adapter.getVolumioUrl(),
+          volumioUrl: this._mode === "app" ? this._adapter.getActiveDevice()?.host : this._adapter.getVolumioUrl(),
           entityId: this._adapter.entityId,
           version: APP_VERSION,
         }}
@@ -1991,12 +2199,14 @@ class VolumioPanel extends LitElement {
   // ── Multi-device (issue #38) ──────────────────────────────
 
   /**
-   * HA: the active device is known but its entity is unavailable. Shown
+   * HA: the active device is known but its entity is unavailable; phone app: the player can't be
+   * reached and there is no last state to show. Shown
    * instead of now-playing's loading skeleton, which stays for the
    * moment before the device list arrives.
    */
   _isActiveDeviceOffline(s) {
-    return this._mode === "ha" && s.state === "unavailable" && !!this._adapter.getActiveDevice();
+    if (s.state !== "unavailable" || !(this._mode === "ha" || this._adapter.offline)) return false;
+    return !!this._adapter.getActiveDevice();
   }
 
   _renderDeviceOffline() {
@@ -2006,8 +2216,8 @@ class VolumioPanel extends LitElement {
       <div class="device-offline" role="status">
         <litgui-icon icon="mdi:speaker-multiple"></litgui-icon>
         <div class="message">${name} is offline</div>
-        <div class="hint">Home Assistant can't reach it right now.</div>
-        ${others.length > 0 ? html`
+        <div class="hint">${this._mode === "app" ? "This phone" : "Home Assistant"} can't reach it right now.</div>
+        ${others.length > 0 || this._mode === "app" ? html`
           <button class="browse-btn" @click=${this._onOfflineSwitchDevice}>Switch device</button>
         ` : ""}
       </div>
@@ -2021,6 +2231,11 @@ class VolumioPanel extends LitElement {
     // top bar's outside-click handler closes the menu at once.
     const bar = this.shadowRoot?.querySelector("volumio-top-bar");
     if (bar?.openDeviceMenu?.()) e.stopPropagation();
+  }
+
+  /** Phone app: back to the player list (app-panel.js), as from the settings. */
+  _onAllPlayers() {
+    this.dispatchEvent(new CustomEvent("litgui-app-players", { bubbles: true, composed: true }));
   }
 
   async _onDeviceChange(e) {
@@ -2503,7 +2718,7 @@ class VolumioPanel extends LitElement {
         this._browseContext = {
           title: albumTitle,
           artist: albumArtist,
-          albumart: resolveArt(info.albumart || "", volumioUrl, this._activeDeviceId),
+          albumart: resolveArt(info.albumart || "", volumioUrl, this._artEntryId),
           uri: info.uri || uri,
           service: info.service || "",
         };
@@ -2578,7 +2793,7 @@ class VolumioPanel extends LitElement {
       this._loadPlaylists();
     } catch (err) {
       console.error("[volumio-panel] Create playlist failed:", err);
-      this._showToast("Failed to create playlist");
+      this._showFailure(err, "Failed to create playlist");
     }
   }
 
@@ -2615,7 +2830,7 @@ class VolumioPanel extends LitElement {
       this._loadPlaylists();
     } catch (err) {
       console.error("[volumio-panel] Delete playlist failed:", err);
-      this._showToast("Failed to delete playlist");
+      this._showFailure(err, "Failed to delete playlist");
     }
   }
 
@@ -2634,7 +2849,7 @@ class VolumioPanel extends LitElement {
       }
     } catch (err) {
       console.error("[volumio-panel] Remove track from playlist failed:", err);
-      this._showToast("Failed to remove track");
+      this._showFailure(err, "Failed to remove track");
     }
   }
 
@@ -2691,17 +2906,17 @@ class VolumioPanel extends LitElement {
     }
 
     this._history = history;
-    if (!safeSet("volumio-ws-history", JSON.stringify(history))) {
+    if (!safeSet(this._historyKey, JSON.stringify(history))) {
       // localStorage may be full — trim and retry (silent on second failure)
       history = history.slice(0, 250);
       this._history = history;
-      safeSet("volumio-ws-history", JSON.stringify(history));
+      safeSet(this._historyKey, JSON.stringify(history));
     }
   }
 
   _onHistoryClear() {
     this._history = [];
-    safeRemove("volumio-ws-history");
+    safeRemove(this._historyKey);
     this._showToast("History cleared");
   }
 
@@ -2735,7 +2950,8 @@ class VolumioPanel extends LitElement {
    */
   async _onSetUi(e) {
     const { value, label } = e.detail || {};
-    if (!value) return;
+    // Not from the phone app: there is no such page to go to, and its own page must never be left.
+    if (!value || this._mode === "app") return;
     try {
       await this._adapter.callMethod(
         "controller",
@@ -3020,7 +3236,7 @@ class VolumioPanel extends LitElement {
         this._showToast("Added to queue");
       } catch (err) {
         console.error("[volumio-panel] Album queue add failed:", err);
-        this._showToast("Failed to add album");
+        this._showFailure(err, "Failed to add album");
       }
       return;
     }
@@ -3043,7 +3259,7 @@ class VolumioPanel extends LitElement {
       this._showToast(`Added ${tracks.length} track${tracks.length === 1 ? "" : "s"} to queue`);
     } catch (err) {
       console.error("[volumio-panel] Album queue add failed:", err);
-      this._showToast("Failed to add album");
+      this._showFailure(err, "Failed to add album");
     }
   }
 
@@ -3169,7 +3385,7 @@ class VolumioPanel extends LitElement {
       this._showToast(`Saved as playlist "${name}"`);
     } catch (err) {
       console.error("[volumio-panel] Save playlist failed:", err);
-      this._showToast("Failed to save playlist");
+      this._showFailure(err, "Failed to save playlist");
     }
   }
 
@@ -3563,11 +3779,16 @@ class VolumioPanel extends LitElement {
       }
     } catch (err) {
       console.error("[volumio-panel] Context action failed:", err);
-      this._showToast("Action failed");
+      this._showFailure(err, "Action failed");
     }
   }
 
   // ── Toast ───────────────────────────────────────────────────
+
+  /** A failed action's toast; "Player offline" (phone app) is on screen already and says why. */
+  _showFailure(err, message) {
+    if (err?.code !== "offline") this._showToast(message);
+  }
 
   _showToast(message, undoAction = null) {
     this._toastMessage = message;
@@ -3735,6 +3956,11 @@ class VolumioPanel extends LitElement {
     const { command, value } = e.detail;
     const s = this._adapter.getState();
     if (s.state === "unavailable") return;
+    if (this._adapter.offline) {
+      this._showToast("Player offline");
+      if (command === "seek") e.detail.onOutcome?.("failed");
+      return;
+    }
 
     try {
       switch (command) {

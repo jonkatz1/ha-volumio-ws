@@ -23,6 +23,32 @@
 
 import { VolumioAdapter } from "./volumio-adapter.js";
 
+/**
+ * T70-T: the Worker's non-answer statuses. Refused before forwarding: 400/403/404/413/415 ->
+ * not_delivered, 401 -> auth, 429 -> limited. 502 device_refused -> refused (the plugin refused
+ * it); 502 plugin_outdated -> plugin_outdated (no plugin answers the tap endpoint, round 6).
+ * 503 (D1), other 502s and 504 may be passing: retried with the same id. (Also the phone app's, P9-C.)
+ */
+export function cloudTapOutcome(status, answer) {
+  switch (status) {
+    case 401:
+      return "auth";
+    case 429:
+      return "limited";
+    case 400:
+    case 403:
+    case 404:
+    case 413:
+    case 415:
+      return "not_delivered";
+    case 502:
+      if (answer?.error === "plugin_outdated") return "plugin_outdated";
+      return answer?.error === "device_refused" ? "refused" : "retry";
+    default:
+      return "retry";
+  }
+}
+
 export class CloudAdapter extends VolumioAdapter {
   /**
    * HTTP origin for REST and album art: the page's own origin (same-origin, cookie sent by
@@ -58,30 +84,8 @@ export class CloudAdapter extends VolumioAdapter {
     ];
   }
 
-  /**
-   * T70-T: the Worker's non-answer statuses. Refused before forwarding: 400/403/404/413/415 ->
-   * not_delivered, 401 -> auth, 429 -> limited. 502 device_refused -> refused (the plugin refused
-   * it); 502 plugin_outdated -> plugin_outdated (no plugin answers the tap endpoint, round 6).
-   * 503 (D1), other 502s and 504 may be passing: retried with the same id.
-   */
   _tapStatusOutcome(status, answer) {
-    switch (status) {
-      case 401:
-        return "auth";
-      case 429:
-        return "limited";
-      case 400:
-      case 403:
-      case 404:
-      case 413:
-      case 415:
-        return "not_delivered";
-      case 502:
-        if (answer?.error === "plugin_outdated") return "plugin_outdated";
-        return answer?.error === "device_refused" ? "refused" : "retry";
-      default:
-        return "retry";
-    }
+    return cloudTapOutcome(status, answer);
   }
 
   /**

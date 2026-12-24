@@ -6,8 +6,11 @@
  *   breadcrumb: array - breadcrumb segments [{label, path}]
  *   showBackButton: boolean
  *   narrow: boolean - narrow viewport
- *   devices: array - HA players [{ config_entry_id, name, available }]; empty outside HA
+ *   devices: array - HA's or the phone app's players [{ config_entry_id, name, available, disabled?, note?, key? }];
+ *     empty on the LAN page and in the cloud. `disabled`: it can't be picked now, `note` says why;
+ *     `key`: what it keeps when its id changes (default: the id)
  *   activeDeviceId: string
+ *   allPlayers: boolean - phone app: the menu is always there, and ends with "All players…"
  *
  * Events:
  *   volumio-navigate: { view, path }
@@ -16,8 +19,11 @@
  *   volumio-search-focus: {}
  *   volumio-back: {}
  *   volumio-device-change: { config_entry_id }
+ *   volumio-device-menu: {}   (allPlayers) the menu was opened
+ *   volumio-all-players: {}   (allPlayers) "All players…" was picked
  */
 import { LitElement, html, css } from "lit";
+import { repeat } from "lit/directives/repeat.js";
 import { safeGet, safeSet } from "../utils/storage-utils.js";
 
 const TABS = [
@@ -38,6 +44,7 @@ class VolumioTopBar extends LitElement {
       searchQuery: { type: String, attribute: "search-query" },
       devices: { type: Array },
       activeDeviceId: { type: String, attribute: "active-device-id" },
+      allPlayers: { type: Boolean, reflect: true, attribute: "all-players" },
       _searchValue: { type: String, state: true },
       _searchFocused: { type: Boolean, state: true },
       // Reflected: the host is raised above the player bar only while the menu is open.
@@ -375,6 +382,44 @@ class VolumioTopBar extends LitElement {
         text-overflow: ellipsis;
       }
 
+      .device-menu-item[aria-disabled="true"] {
+        cursor: default;
+        color: var(--secondary-text-color);
+      }
+
+      .device-menu-item[aria-disabled="true"]:hover {
+        background: transparent;
+      }
+
+      .device-menu-text {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+
+      .device-menu-note {
+        font-size: 11px;
+        font-weight: 400;
+        color: var(--secondary-text-color);
+        overflow-wrap: anywhere;
+      }
+
+      .device-menu-item.all {
+        border-top: 1px solid var(--divider-color, rgba(255,255,255,0.12));
+        border-radius: 0 0 6px 6px;
+      }
+
+      :host([all-players]) .device-menu {
+        width: max-content;
+        max-width: min(320px, calc(100vw - 16px));
+      }
+
+      :host([all-players]) .device-menu-item {
+        min-height: 44px;
+      }
+
       .breadcrumb-segment {
         cursor: pointer;
         color: var(--secondary-text-color);
@@ -528,9 +573,11 @@ class VolumioTopBar extends LitElement {
     this.searchQuery = "";
     this.devices = [];
     this.activeDeviceId = "";
+    this.allPlayers = false;
     this._searchValue = "";
     this._searchFocused = false;
     this._deviceMenuOpen = false;
+    this._shownRows = [];
     this._mobileSearchOpen = false;
     this._debounceTimer = null;
     // Resilient against corrupt/quota-exceeded localStorage (issue #40)
@@ -748,7 +795,8 @@ class VolumioTopBar extends LitElement {
   /**
    * HA player picker, desktop and mobile: the active player's name with its online/offline dot.
    * Two or more players: a menu listing every player (one per config entry) with its dot. One
-   * player: just its name and dot, no menu. No players (LAN, cloud): nothing.
+   * player: just its name and dot, no menu. No players (LAN, cloud): nothing. In the phone app one
+   * player has the menu too, as it leads to the player list.
    */
   _renderDeviceSelector() {
     const devices = Array.isArray(this.devices) ? this.devices : [];
@@ -758,7 +806,7 @@ class VolumioTopBar extends LitElement {
     const nameOf = (d) => d.name || d.config_entry_id;
     const availability = (d) => (d.available ? "online" : "offline");
     const dot = (d) => html`<span class="device-dot ${availability(d)}" aria-hidden="true"></span>`;
-    if (devices.length === 1) {
+    if (devices.length === 1 && !this.allPlayers) {
       return html`
         <div class="device-selector">
           <div class="device-single" title="${nameOf(active)} (${availability(active)})">
@@ -788,30 +836,55 @@ class VolumioTopBar extends LitElement {
               ? `max-height: max(96px, calc(100vh - ${this._menuTop}px)); max-height: max(96px, calc(100dvh - ${this._menuTop}px))`
               : ""}
           >
-            ${devices.map((d) => {
+            ${repeat(this._menuRows(), (row) => row.key, ({ key, d }) => {
               const isActive = d.config_entry_id === this.activeDeviceId;
               return html`
                 <button
                   class="device-menu-item ${isActive ? "active" : ""}"
                   role="option"
                   tabindex="-1"
-                  data-id=${d.config_entry_id}
+                  data-id=${key}
                   aria-selected=${isActive ? "true" : "false"}
-                  aria-label="${nameOf(d)}, ${availability(d)}"
-                  @click=${() => this._selectDevice(d.config_entry_id)}
+                  aria-disabled=${d.disabled ? "true" : "false"}
+                  aria-label="${nameOf(d)}, ${availability(d)}${d.note ? `, ${d.note}` : ""}"
+                  @click=${() => this._selectDevice(key)}
                 >
                   ${isActive
                     ? html`<litgui-icon icon="mdi:check"></litgui-icon>`
                     : html`<span class="device-menu-spacer"></span>`}
                   ${dot(d)}
-                  <span class="device-menu-name">${nameOf(d)}</span>
+                  ${d.note
+                    ? html`<span class="device-menu-text"><span class="device-menu-name">${nameOf(d)}</span><span class="device-menu-note">${d.note}</span></span>`
+                    : html`<span class="device-menu-name">${nameOf(d)}</span>`}
                 </button>
               `;
             })}
+            ${this.allPlayers ? html`
+              <button class="device-menu-item all" role="option" tabindex="-1" aria-selected="false" @click=${this._showAllPlayers}>
+                <span class="device-menu-spacer"></span>
+                <span class="device-menu-name">All players…</span>
+              </button>
+            ` : ""}
           </div>
         ` : ""}
       </div>
     `;
+  }
+
+  /**
+   * The menu's rows, each tied to its player by `key`, so that a press never ends on another one. In the app
+   * the list changes while the menu is open: the rows stay where they are, new players go at the end and one
+   * that is gone says so.
+   */
+  _menuRows() {
+    const rows = (this.devices || []).map((d) => ({ key: d.key || d.config_entry_id, d }));
+    if (!this.allPlayers) return rows;
+    const now = new Map(rows.map((row) => [row.key, row]));
+    const kept = this._shownRows.map((was) => now.get(was.key)
+      || { key: was.key, d: { ...was.d, available: false, disabled: true, note: "No longer on the list" } });
+    const shown = new Set(kept.map((row) => row.key));
+    this._shownRows = [...kept, ...rows.filter((row) => !shown.has(row.key))];
+    return this._shownRows;
   }
 
   _toggleDeviceMenu(e) {
@@ -830,6 +903,10 @@ class VolumioTopBar extends LitElement {
       const toggle = this.shadowRoot?.querySelector(".device-toggle");
       this._menuTop = Math.ceil((toggle ? toggle.getBoundingClientRect().bottom : 48) + 12);
     }
+    if (open && !this._deviceMenuOpen) {
+      this._shownRows = [];
+      if (this.allPlayers) this._emitPlain("volumio-device-menu");
+    }
     this._deviceMenuOpen = open;
     if (focus) this.updateComplete.then(() => this._focusPicker(focus));
   }
@@ -842,6 +919,13 @@ class VolumioTopBar extends LitElement {
   openDeviceMenu() {
     if (!this.shadowRoot?.querySelector(".device-toggle")) return false;
     this._setDeviceMenu(true, "active");
+    return true;
+  }
+
+  /** Close the player menu; false when it wasn't open. */
+  closeOpen() {
+    if (!this._deviceMenuOpen) return false;
+    this._setDeviceMenu(false);
     return true;
   }
 
@@ -880,7 +964,8 @@ class VolumioTopBar extends LitElement {
       case " ":
       case "Enter":
         e.preventDefault();
-        if (option) this._selectDevice(option.dataset.id, true);
+        if (option && !option.dataset.id) this._showAllPlayers();
+        else if (option) this._selectDevice(option.dataset.id, true);
         else this._setDeviceMenu(!this._deviceMenuOpen, this._deviceMenuOpen ? null : "active");
         return;
       case "ArrowDown":
@@ -907,7 +992,22 @@ class VolumioTopBar extends LitElement {
     }
   }
 
-  _selectDevice(configEntryId, refocus = false) {
+  _emitPlain(type) {
+    this.dispatchEvent(new CustomEvent(type, { bubbles: true, composed: true }));
+  }
+
+  _showAllPlayers() {
+    this._setDeviceMenu(false);
+    this._emitPlain("volumio-all-players");
+  }
+
+  _selectDevice(key, refocus = false) {
+    let configEntryId = key;
+    if (this.allPlayers) {
+      const { d } = this._menuRows().find((row) => row.key === key);
+      if (d.disabled) return; // the menu stays: its line says why
+      configEntryId = d.config_entry_id;
+    }
     this._setDeviceMenu(false, refocus ? "toggle" : null);
     // Sent for the active device too: picking it is an explicit choice.
     this.dispatchEvent(new CustomEvent("volumio-device-change", {

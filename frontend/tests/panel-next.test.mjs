@@ -15,6 +15,7 @@ const Settings = customElements.get("volumio-settings-panel");
 function flatten(v) {
   if (v == null || v === false || typeof v === "function") return "";
   if (Array.isArray(v)) return v.map(flatten).join("");
+  if (v["_$litDirective$"] && Array.isArray(v.values[0])) return v.values[0].map((x) => flatten(v.values[2](x))).join(""); // repeat()
   if (v.strings && v.values) {
     return v.strings.reduce((out, s, i) => out + s + (i < v.values.length ? flatten(v.values[i]) : ""), "");
   }

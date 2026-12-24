@@ -1,0 +1,998 @@
+// P9-A: the phone app's adapter over a fake LitNet, and the vectors shared with the app's Kotlin
+// tests (tests/fixtures/p9-*.json; litgui-app runs copies of the same files).
+// Run: node --test tests/frontend/app-adapter.test.mjs   (npm ci in frontend/ first)
+import { test, beforeEach, afterEach, mock } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+
+const fixture = (name) => JSON.parse(readFileSync(new URL(`../fixtures/${name}`, import.meta.url), "utf8"));
+const taps = fixture("p9-taps.json");
+const eio3 = fixture("p9-eio3.json");
+const artRefs = fixture("p9-art-refs.json");
+const pluginStates = fixture("p9-plugin-state.json");
+const { parseTap } = createRequire(import.meta.url)("../../plugin/tap-command.js");
+
+globalThis.window = { addEventListener() {}, removeEventListener() {}, location: { hostname: "localhost" } };
+globalThis.document = { visibilityState: "visible", addEventListener() {}, removeEventListener() {}, createTreeWalker: () => ({}) };
+for (const level of ["info", "warn", "error"]) mock.method(console, level, () => {});
+
+const { AppAdapter, createAdapter } = await import("../../frontend/src/adapters/index.js");
+const { AppCache, IdbStore, LAST_MAX_BYTES, PAGE_TTL_MS } = await import("../../frontend/src/utils/app-cache.js");
+const { loadArt } = await import("../../frontend/src/utils/art-loader.js");
+const { playerStatus } = await import("../../frontend/src/utils/player-status.js");
+
+const ME = { id: "uuid-1", name: "Office", address: "192.168.1.20", online: true, plugin: "current", manual: false, lastSeen: 1000 };
+const OPEN = '0{"sid":"s","pingInterval":25000,"pingTimeout":5000}';
+const flush = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
+
+class MemoryStore {
+  constructor() { this.m = new Map(); this.t = new Map(); }
+  async metas() { return [...this.m.values()].map((m) => ({ ...m })); }
+  async bytes(k) { return this.t.get(k); }
+  async touch(m) { this.m.set(m.k, { ...m }); }
+  async put(m, bytes) { this.m.set(m.k, { ...m }); this.t.set(m.k, bytes); }
+  async delete(keys) { for (const k of keys) { this.m.delete(k); this.t.delete(k); } }
+}
+
+class FakePipe extends EventTarget {
+  readyState = 0;
+  sent = [];
+  send(d) { this.sent.push(d); }
+  close() {
+    if (this.readyState >= 2) return;
+    this.drop(1005);
+  }
+  drop(code = 1006) { this.readyState = 3; this.dispatchEvent(Object.assign(new Event("close"), { code })); }
+  frame(data) { this.dispatchEvent(new MessageEvent("message", { data })); }
+  event(name, data) { this.frame(`42${JSON.stringify([name, data])}`); }
+  open() { this.readyState = 1; this.dispatchEvent(new Event("open")); }
+  accept() { this.open(); this.frame(OPEN); this.frame("40"); }
+  asked(name) { return this.sent.filter((s) => s.startsWith(`42["${name}"`)).length; }
+}
+
+function fakeLitNet() {
+  const net = {
+    pipes: [], looks: 0, anchors: [], taps: [], tapPipes: [], rests: [], arts: [], artCleared: 0, watchers: new Set(), players: [ME],
+    onTap: async (body) => ({ status: 200, body: { id: body.id, outcome: "ok", state: null } }),
+    openSocket(id, anchor) { assert.equal(id, ME.id); net.anchors.push(anchor); const p = new FakePipe(); net.pipes.push(p); return p; },
+    tap(id, body, pipe) { assert.equal(id, ME.id); net.taps.push(body); net.tapPipes.push(net.pipes.indexOf(pipe)); return net.onTap(body); },
+    async rest(id, endpoint, data) { net.rests.push([id, endpoint, data]); return { status: 200, body: { success: true, data: { success: true, value: "bio" } } }; },
+    artBase: (id) => `https://localhost/_litnet/art/${id}`,
+    async art(id, ref) { net.arts.push([id, ref]); return new Response("img"); },
+    look() { net.looks++; },
+    async clearArt() { net.artCleared++; },
+    onPlayers(cb) { net.watchers.add(cb); cb(net.players); return () => net.watchers.delete(cb); },
+    get pipe() { return net.pipes.at(-1); },
+  };
+  return net;
+}
+
+let adapters = [];
+beforeEach(() => mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1_800_000_000_000 }));
+afterEach(async () => {
+  for (const a of adapters) await a.disconnect();
+  adapters = [];
+  mock.timers.reset();
+});
+
+async function start({ net = fakeLitNet(), cache = new AppCache(new MemoryStore()) } = {}) {
+  const a = createAdapter("app");
+  adapters.push(a);
+  a.connect({ litnet: net, playerId: ME.id, cache, anchor: "cloud-1" }).catch(() => {});
+  await flush();
+  return { a, net, cache };
+}
+
+async function connected(opts, state = taps.actions[0].state) {
+  const s = await start(opts);
+  s.net.pipe.accept();
+  s.net.pipe.event("pushState", { ...state });
+  await flush();
+  return s;
+}
+
+// ── Shared vectors ──────────────────────────────────────────
+
+for (const c of taps.actions) {
+  test(`tap: ${c.name}`, async () => {
+    const { a, net } = await connected({}, c.state);
+    const [method, ...args] = [c.call].flat();
+    await a[method](...args);
+    if (!c.request) return assert.deepEqual(net.taps, []);
+    assert.equal(net.taps.length, 1);
+    const { id, ...rest } = net.taps[0];
+    assert.deepEqual(rest, c.request);
+    assert.ok(parseTap(net.taps[0]), "the plugin accepts it");
+    assert.equal(net.pipe.asked("play") + net.pipe.asked("pause"), 0, "never on the socket");
+  });
+}
+
+test("tap: bodies the plugin refuses", () => {
+  for (const c of taps.refused) assert.equal(parseTap(c.body), null, c.name);
+});
+
+for (const c of taps.answers) {
+  test(`tap answer: ${c.name}`, async () => {
+    const { a, net } = await connected();
+    net.onTap = async (body) => ({ status: c.status, body: c.body && { id: body.id, ...c.body } });
+    assert.equal(await a._tap("pause"), c.outcome);
+    if (c.body?.state) assert.equal(a.getState().state, "paused");
+  });
+}
+
+for (const t of eio3.transcripts) {
+  test(`socket: ${t.name}`, async () => {
+    const { a, net } = await start();
+    let queue = [];
+    a.onQueueChange((q) => { queue = q; });
+    net.pipe.open();
+    const expected = [];
+    for (const [from, frame] of t.frames) {
+      if (from === "player") net.pipe.frame(frame);
+      else expected.push(frame);
+      await flush();
+    }
+    assert.deepEqual(net.pipe.sent, expected);
+    const { queue: length, ...state } = t.shows;
+    const shown = a.getState();
+    for (const [k, v] of Object.entries(state)) assert.deepEqual(shown[k], v, k);
+    if (length !== undefined) assert.equal(queue.length, length);
+  });
+}
+
+test("art: player art goes through LitNet, web art through the page", async () => {
+  const { a, net } = await start();
+  URL.createObjectURL = () => "blob:x";
+  const fetched = [];
+  mock.method(globalThis, "fetch", async (url) => { fetched.push(url); return new Response("img"); });
+  for (const ref of artRefs.player) await loadArt(`${a.getVolumioUrl()}${ref}`);
+  for (const url of artRefs.web) await loadArt(url);
+  assert.deepEqual(net.arts, artRefs.player.map((ref) => [ME.id, ref]));
+  assert.deepEqual(fetched, artRefs.web);
+});
+
+test("art keeps to the player's own path: out to the queue, and back from other panels", async () => {
+  const { a, net } = await connected();
+  await a.call("queue_add", { uri: "u", albumart: `${a.getVolumioUrl()}/albumart?web=x` });
+  await a.call("queue_add", { uri: "u", albumart: "https://static.qobuz.com/1.jpg" });
+  assert.deepEqual(net.pipe.sent.filter((s) => s.includes("addToQueue")).map((s) => JSON.parse(s.slice(2))[1].albumart), ["/albumart?web=x", "https://static.qobuz.com/1.jpg"]);
+
+  let queue;
+  a.onQueueChange((q) => { queue = q; });
+  net.pipe.event("pushQueue", ["http://192.168.1.20:3000/albumart?web=x", "https://0a1b.litgui.app/albumart", "https://static.qobuz.com/1.jpg", "/albumart?web=y"].map((albumart) => ({ albumart })));
+  assert.deepEqual(queue.map((i) => i.albumart), ["/albumart?web=x", "/albumart", "https://static.qobuz.com/1.jpg", "/albumart?web=y"]);
+  const shown = `${a.getVolumioUrl()}/albumart?web=x`;
+  net.pipe.event("pushState", { status: "play", albumart: "http://volumio.local:3000/albumart?web=x" });
+  assert.equal(a.getState().albumArt, shown);
+  net.onTap = async (b) => ({ status: 200, body: { id: b.id, outcome: "ok", state: { status: "pause", albumart: "http://192.168.1.20:3000/albumart?web=x" } } });
+  await a.pause();
+  assert.equal(a.getState().albumArt, shown);
+});
+
+test("radio logos given with http are asked for over https; streams and the player's own art are left as they are", async () => {
+  const { a, net } = await connected();
+  const stream = "http://stream.example/radio.mp3";
+  net.pipe.event("pushState", { status: "play", service: "webradio", title: "Christmas", uri: stream, albumart: "http://cdn-profiles.tunein.com/s142273/images/logoq.png?t=1" });
+  await flush();
+  const shown = a.getState();
+  assert.equal(shown.albumArt, "https://cdn-profiles.tunein.com/s142273/images/logoq.png?t=1");
+  assert.equal(shown.uri ?? a._state.uri, stream);
+  const page = a.call("browse", { uri: "radio" });
+  await flush();
+  const item = { service: "webradio", type: "webradio", title: "One", uri: stream };
+  net.pipe.event("pushBrowseLibrary", { navigation: { lists: [{ items: [{ ...item, albumart: "http://cdn-radiotime-logos.tunein.com/s258389q.png" }, { ...item, albumart: "http://192.168.1.20:3000/albumart?web=a" }] }] } });
+  const text = JSON.stringify(await page);
+  assert.match(text, /"https:\/\/cdn-radiotime-logos\.tunein\.com\/s258389q\.png"/);
+  assert.ok(text.includes(stream) && !text.includes("https://stream") && !text.includes("https://192.168"));
+});
+
+test("back in the app: connected again at once, however long the wait has become", async () => {
+  const on = {};
+  const { addEventListener } = document;
+  document.addEventListener = (type, fn) => { on[type] = fn; };
+  try {
+    const { a, net } = await connected();
+    const show = (state) => { document.visibilityState = state; on.visibilitychange(); };
+    show("hidden");
+    net.pipe.drop(1001); // the native layer closes it, and Android blocks the network
+    for (let i = 0; i < 4; i++) {
+      const n = net.pipes.length;
+      for (let s = 0; net.pipes.length === n; s++) {
+        assert.ok(s < 120, "it goes on trying");
+        mock.timers.tick(1000);
+        await flush();
+      }
+      net.pipe.drop(1006);
+      await flush();
+    }
+    const n = net.pipes.length;
+    mock.timers.tick(20_000);
+    await flush();
+    assert.equal(net.pipes.length, n, "a long wait by now");
+    show("visible");
+    await flush();
+    assert.equal(net.pipes.length, n + 1, "not a millisecond later");
+    net.pipe.accept();
+    await flush();
+    assert.equal(a.offline, false);
+  } finally {
+    document.visibilityState = "visible";
+    document.addEventListener = addEventListener;
+  }
+});
+
+test("player list: what each plugin state says", () => {
+  for (const [plugin, { text }] of Object.entries(pluginStates.labels)) {
+    assert.equal(playerStatus({ ...ME, plugin }), text);
+  }
+  assert.match(playerStatus({ ...ME, online: false }), /^Offline since [^.]*$/);
+  assert.match(playerStatus({ ...ME, online: false }, true), /^Offline since .*\. A VPN is on and may block it\.$/);
+  assert.equal(playerStatus(ME, true), "Ready");
+  assert.equal(playerStatus({ ...ME, home: false }), "Ready, away from home");
+  assert.equal(playerStatus({ ...ME, online: false, remote: { state: "removed" } }), "Remote access was removed for this phone.");
+});
+
+// ── Transport ───────────────────────────────────────────────
+
+test("a tap that never left the phone is not_delivered after its retries; the id is the same", async () => {
+  const { a, net } = await connected();
+  net.onTap = async () => { throw Object.assign(new Error("no route"), { code: "not_sent" }); };
+  const outcome = a._tap("pause");
+  for (let i = 0; i < 3; i++) { await flush(); mock.timers.tick(250); }
+  assert.equal(await outcome, "not_delivered");
+  assert.equal(net.taps.length, 3);
+  assert.equal(new Set(net.taps.map((t) => t.id)).size, 1);
+});
+
+test("a tap that reached another player: said so, sent once, and the player has to prove itself again", async () => {
+  const { a, net } = await connected();
+  const failed = [];
+  a.onTapFailed = ({ outcome }) => failed.push([outcome, a.wrongPlayer]);
+  net.onTap = async () => ({ status: 403, body: { error: "wrong_player" } });
+  const both = [a._tap("pause"), a._tap("volume", 20)];
+  assert.deepEqual(await Promise.all(both), ["not_delivered", "dropped"], "what waits was meant for the same player");
+  assert.equal(net.taps.length, 1);
+  assert.equal(net.pipes.length, 2);
+  assert.equal(net.pipes[0].readyState, 3);
+
+  net.pipe.accept();
+  net.onTap = async () => ({ status: 403, body: { error: "forbidden host" } });
+  await a._tap("pause");
+  assert.equal(net.pipes.length, 2);
+  assert.deepEqual(failed, [["not_delivered", true], ["not_delivered", false]]);
+});
+
+/** LitNet's taps answered by hand: `answers[i](status, body)`; from `ok` on they succeed. */
+function tapsByHand(net, ok) {
+  const answers = [];
+  net.onTap = (body) => new Promise((resolve) => {
+    if (net.taps.length > ok) resolve({ status: 200, body: { id: body.id, outcome: "ok", state: null } });
+    else answers.push((status, answer) => resolve({ status, body: answer }));
+  });
+  return answers;
+}
+
+test("wrong_player after the page's try timed out: that connection is left once, the retry goes out on a new one", async () => {
+  const { a, net } = await connected();
+  const answers = tapsByHand(net, 1);
+  const tap = a._tap("pause");
+  const waiting = a._tap("volume", 20);
+  await flush();
+  mock.timers.tick(2500);
+  await flush();
+  answers[0](403, { error: "wrong_player" });
+  await flush();
+  assert.equal(await waiting, "dropped");
+  assert.equal(net.pipes.length, 2);
+  net.pipe.accept();
+  mock.timers.tick(250);
+  assert.equal(await tap, "ok");
+  assert.equal(net.taps.length, 2);
+  assert.equal(net.taps[0].id, net.taps[1].id);
+  assert.deepEqual(net.tapPipes, [0, 1], "each try names the connection it was made on");
+  assert.equal(net.pipes.length, 2);
+  assert.equal(net.pipe.readyState, 1);
+});
+
+test("a tap without a connection isn't handed to the native layer", async () => {
+  const { a, net } = await connected();
+  net.pipe.drop();
+  const tap = a._tap("pause");
+  for (let i = 0; i < 3; i++) { await flush(); mock.timers.tick(250); }
+  assert.equal(await tap, "not_delivered");
+  assert.deepEqual(net.taps, []);
+});
+
+test("wrong_player from an earlier connection leaves a newer one and its taps alone", async () => {
+  const { a, net } = await connected();
+  const answers = tapsByHand(net, 2);
+  const tap = a._tap("pause");
+  await flush();
+  net.pipe.drop();
+  await flush();
+  a.reconnectNow();
+  net.pipe.accept();
+  assert.equal(net.pipes.length, 2);
+  mock.timers.tick(2500);
+  await flush();
+  mock.timers.tick(250);
+  await flush();
+  assert.equal(net.taps.length, 2, "the retry is out on the new connection");
+  const waiting = a._tap("volume", 20);
+  answers[0](403, { error: "wrong_player" });
+  await flush();
+  assert.equal(net.pipe.readyState, 1);
+  answers[1](200, { id: net.taps[1].id, outcome: "ok", state: null });
+  assert.deepEqual(await Promise.all([tap, waiting]), ["ok", "ok"]);
+  assert.equal(net.pipes.length, 2);
+});
+
+test("a tap through the cloud: the server's answers mean what they mean in the cloud panel", async () => {
+  for (const [status, error, outcome] of [
+    [401, "token_revoked", "not_delivered"], [403, "subscription_required", "not_delivered"], [426, "app_upgrade_required", "not_delivered"],
+    [429, "Too many requests", "limited"], [502, "plugin_outdated", "plugin_outdated"], [502, "device_refused", "refused"],
+  ]) {
+    const { a, net } = await connected();
+    net.onTap = async () => ({ status, body: { error }, cloud: true });
+    assert.equal(await a._tap("pause"), outcome, error);
+    assert.equal(net.taps.length, 1, `${error}: not tried again`);
+  }
+  // At home the same status is the plugin's.
+  const { a, net } = await connected();
+  net.onTap = async () => ({ status: 404, body: null, cloud: false });
+  assert.equal(await a._tap("pause"), "plugin_outdated");
+});
+
+test("home to cloud with a tap out: it is not made twice, and the user is told to look", async () => {
+  const { a, net } = await connected();
+  const failed = [];
+  a.onTapFailed = ({ outcome }) => failed.push(outcome);
+  net.onTap = async () => { throw Object.assign(new Error("no answer"), { code: "no_answer" }); };
+  const next = a._tap("next");
+  const waiting = a._tap("volume", 20);
+  await flush();
+  net.pipe.drop(4900); // the phone left the home network
+  assert.equal(net.pipes.length, 2, "connected again at once, not after the backoff");
+  net.pipe.accept();
+  net.onTap = async () => { throw Object.assign(new Error("it may have run"), { code: "other_way" }); };
+  await flush();
+  mock.timers.tick(250);
+  assert.equal(await next, "unknown");
+  assert.equal(await waiting, "dropped", "it was aimed at what was playing before");
+  assert.equal(net.taps.length, 2, "and no third try");
+  assert.equal(net.taps[0].id, net.taps[1].id);
+  assert.deepEqual(failed, ["unknown"]);
+
+  // Back home: a new tap is a new tap.
+  net.pipe.drop(4900);
+  net.pipe.accept();
+  net.onTap = async (body) => ({ status: 200, body: { id: body.id, outcome: "ok", state: null }, cloud: false });
+  assert.equal(await a._tap("next"), "ok");
+  assert.equal(net.taps.length, 3);
+});
+
+test("home takes no taps any more: the socket is replaced at once, the same tap goes out on the new one", async () => {
+  const { a, net } = await connected();
+  net.onTap = async (body) => {
+    if (net.taps.length > 1) return { status: 200, body: { id: body.id, outcome: "ok", state: null }, cloud: true };
+    net.pipe.drop(4900); // LitNet retires that way before it answers
+    throw Object.assign(new Error("not sent"), { code: "not_sent" });
+  };
+  const tap = a._tap("pause");
+  await flush();
+  mock.timers.tick(0);
+  await flush();
+  assert.equal(net.pipes.length, 2);
+  assert.deepEqual(net.anchors, ["cloud-1", "cloud-1"], "still what the user opened");
+  net.pipe.accept();
+  mock.timers.tick(1000);
+  await flush();
+  assert.equal(await tap, "ok");
+  assert.deepEqual(net.tapPipes, [0, 1]);
+  assert.equal(net.taps[0].id, net.taps[1].id);
+});
+
+test("another network while still connecting: connect again at once as well", async () => {
+  const { net } = await start();
+  net.pipe.drop(4900);
+  assert.equal(net.pipes.length, 2);
+  net.pipe.drop(1006);
+  assert.equal(net.pipes.length, 2, "any other end waits for the backoff");
+});
+
+test("a refused link: said while the player can't be reached at all, not while it works at home", async () => {
+  const { a, net } = await connected();
+  const link = (state, more) => {
+    net.players = [{ ...ME, ...more, remote: { state, ends: null } }];
+    for (const cb of net.watchers) cb(net.players);
+  };
+  link("removed");
+  assert.equal(a.remoteProblem, "");
+  net.pipe.drop(4401);
+  net.pipe.drop(1006);
+  assert.equal(a.offline, true);
+  assert.equal(a.remoteProblem, "Remote access was removed for this phone.");
+  assert.equal(a.needsRelink, true);
+  link("inactive", { online: false });
+  assert.match(a.remoteProblem, /isn't active for this account\. Home-network control still works\.$/);
+  assert.equal(a.needsRelink, false);
+  const pipes = net.pipes.length;
+  link("ok", { online: false });
+  assert.equal(net.pipes.length, pipes + 1, "linked again: connects at once");
+});
+
+/** One tap whose tries end like `tries`: an HTTP status, "not_sent" or "timeout" (no answer). */
+async function tapOutcome(mode, tries) {
+  const a = createAdapter(mode);
+  const left = [...tries];
+  a._tapSend = async () => {
+    const t = left.shift();
+    if (t === "timeout") throw new Error("aborted");
+    return t === "not_sent" ? null : { status: t, answer: null };
+  };
+  const sent = a._sendTap({ id: "x", cmd: "next" });
+  for (const _ of tries) { await flush(); mock.timers.tick(250); }
+  const { outcome } = await sent;
+  assert.deepEqual(left, [], "every try was made");
+  return outcome;
+}
+
+test("a tap an earlier try may have run is never reported as not run", async () => {
+  for (const mode of ["volumio", "cloud", "app"]) {
+    assert.equal(await tapOutcome(mode, ["timeout", 403]), "unknown", mode);
+    assert.equal(await tapOutcome(mode, ["not_sent", "timeout", 403]), "unknown", mode);
+    assert.equal(await tapOutcome(mode, ["not_sent", 403]), "not_delivered", mode);
+    assert.equal(await tapOutcome(mode, [403]), "not_delivered", mode);
+  }
+  for (const mode of ["volumio", "app"]) {
+    assert.equal(await tapOutcome(mode, ["timeout", 404]), "unknown", mode);
+    assert.equal(await tapOutcome(mode, ["not_sent", 404]), "plugin_outdated", mode);
+    assert.equal(await tapOutcome(mode, [404]), "plugin_outdated", mode);
+  }
+  assert.equal(await tapOutcome("cloud", ["timeout", 429]), "unknown");
+  assert.equal(await tapOutcome("cloud", ["not_sent", 429]), "limited");
+});
+
+test("a native layer that never answers a tap does not hang the queue", async () => {
+  const { a, net } = await connected();
+  net.onTap = () => new Promise(() => {});
+  const outcome = a._tap("pause");
+  for (let i = 0; i < 40; i++) { await flush(); mock.timers.tick(250); }
+  assert.equal(await outcome, "unknown");
+});
+
+test("metadata goes through LitNet's rest operation", async () => {
+  const { a, net } = await connected();
+  assert.equal(await a.fetchArtistBio("Joe"), "bio");
+  assert.deepEqual(net.rests, [[ME.id, "metavolumio", { mode: "storyArtist", artist: "Joe" }]]);
+});
+
+test("picker: every player on the list; one that can't be opened says why and can't be picked", async () => {
+  const net = fakeLitNet();
+  net.players = [
+    { ...ME, plugin: "outdated" },
+    { ...ME, id: "b", name: "Kitchen", address: "192.168.1.21" },
+    { ...ME, id: "c", name: "Bath", plugin: "none" },
+    { ...ME, id: "d", name: "Attic", online: false, lastSeen: 0 },
+    { ...ME, id: "e", name: "Shed", plugin: "outdated" },
+    { ...ME, id: "f", name: "Hall", plugin: "unknown" },
+  ];
+  const { a } = await start({ net });
+  assert.deepEqual(a.getDevices().map((d) => [d.config_entry_id, d.available, d.disabled, d.note]), [
+    [ME.id, true, false, ""],
+    ["b", true, false, ""],
+    ["c", true, true, "Install LitGUI on this player"],
+    ["d", false, true, "Offline"],
+    ["e", true, true, "Update LitGUI on this player"],
+    ["f", true, true, "Checking…"],
+  ]);
+  for (const cb of net.watchers) cb(net.players, true);
+  assert.equal(a.getDevices()[3].note, "Offline. A VPN is on and may block it.");
+  const picked = [];
+  a.onPlayerSelect = (id) => picked.push(id);
+  for (const id of [ME.id, "c", "d", "e", "f", "gone", "b"]) await a.setDevice(id);
+  assert.deepEqual(picked, ["b"]);
+  a.refreshDevices();
+  assert.equal(net.looks, 1, "a menu that opens has them looked for");
+});
+
+test("picker: two players with one name say where each is", async () => {
+  const net = fakeLitNet();
+  net.players = [ME, { ...ME, id: "b", address: "192.168.1.21" }, { ...ME, id: "c", address: "", home: false }, { ...ME, id: "d", address: "192.168.1.22", online: false, lastSeen: 0 }, { ...ME, id: "e", name: "Attic" }];
+  const { a } = await start({ net });
+  assert.deepEqual(a.getDevices().map((d) => d.note), ["192.168.1.20", "192.168.1.21", "Away from home", "192.168.1.22 · Offline", ""]);
+});
+
+test("picker: a player keeps its key when its own id becomes known", async () => {
+  const net = fakeLitNet();
+  net.players = [ME, { ...ME, id: "uuid-2", was: "cloud-2" }];
+  const { a } = await start({ net });
+  assert.deepEqual(a.getDevices().map((d) => [d.config_entry_id, d.key]), [[ME.id, ME.id], ["uuid-2", "cloud-2"]]);
+});
+
+test("switching players while a tap is out: it ends with the player it was made on, and never reaches the other", async () => {
+  const log = [];
+  const net = fakeLitNet();
+  net.players = [ME, { ...ME, id: "b", name: "Kitchen" }];
+  net.openSocket = (id) => { const p = new FakePipe(); p.player = id; net.pipes.push(p); return p; };
+  let answer;
+  net.tap = (id, body, pipe) => { log.push([id, pipe.player, body.cmd]); return new Promise((_, reject) => { answer = reject; }); };
+  const cache = new AppCache(new MemoryStore());
+  const open = async (playerId) => {
+    const a = createAdapter("app");
+    adapters.push(a);
+    a.connect({ litnet: net, playerId, cache }).catch(() => {});
+    await flush();
+    net.pipe.accept();
+    net.pipe.event("pushState", { ...taps.actions[0].state });
+    await flush();
+    return a;
+  };
+  const a = await open(ME.id);
+  a._tap("pause");
+  a._tap("next"); // waits for the first
+  await flush();
+  // The shell mounts the other player's panel: this one is taken down (volumio-panel.js disconnectedCallback).
+  await a.disconnect();
+  const old = net.pipes[0];
+  assert.equal(old.readyState, 3, "its connection is closed");
+  const b = await open("b");
+  answer(Object.assign(new Error("not sent"), { code: "not_sent" }));
+  for (let i = 0; i < 20; i++) {
+    mock.timers.tick(1000);
+    await flush();
+  }
+  assert.deepEqual(log, [[ME.id, ME.id, "pause"]], "neither tried again nor followed by the waiting one");
+  assert.equal(net.pipes.filter((p) => p.player === ME.id).length, 1, "nor is it connected to again");
+  b._tap("pause");
+  await flush();
+  assert.deepEqual(log.at(-1), ["b", "b", "pause"]);
+});
+
+// ── Cache and offline ───────────────────────────────────────
+
+const page = (title) => ({ navigation: { lists: [{ items: [{ title }] }] } });
+const titleOf = (r) => r.response.navigation?.lists[0].items[0].title;
+
+test("a page is asked for once, then shown from the cache and refreshed behind it", async () => {
+  const { a, net } = await connected();
+  const refreshed = [];
+  a.onPageRefreshed = (p) => refreshed.push([p.service, p.data.uri, titleOf(p)]);
+  const first = a.call("browse", { uri: "albums://" });
+  await flush();
+  net.pipe.event("pushBrowseLibrary", page("one"));
+  assert.equal(titleOf(await first), "one");
+
+  assert.equal(titleOf(await a.call("browse", { uri: "albums://" })), "one", "cached copy at once");
+  await flush();
+  assert.equal(net.pipe.asked("browseLibrary"), 2);
+  net.pipe.event("pushBrowseLibrary", page("two"));
+  await flush();
+  assert.deepEqual(refreshed, [["browse", "albums://", "two"]]);
+
+  assert.equal(titleOf(await a.call("browse", { uri: "albums://" })), "two");
+  await flush();
+  net.pipe.event("pushBrowseLibrary", page("two"));
+  await flush();
+  assert.equal(refreshed.length, 1, "nothing changed: nothing reported");
+});
+
+test("two pages asked for together: one request at a time, each page cached under its own uri", async () => {
+  const { a, net, cache } = await connected();
+  const [x, y] = [a.call("browse", { uri: "x" }), a.call("browse", { uri: "y" })];
+  await flush();
+  assert.equal(net.pipe.asked("browseLibrary"), 1);
+  net.pipe.event("pushBrowseLibrary", page("X"));
+  await flush();
+  net.pipe.event("pushBrowseLibrary", page("Y"));
+  assert.deepEqual([titleOf(await x), titleOf(await y)], ["X", "Y"]);
+  await flush();
+  assert.equal(titleOf((await cache.page(ME.id, "browse:x")).value), "X");
+  assert.equal(titleOf((await cache.page(ME.id, "browse:y")).value), "Y");
+});
+
+test("the same page asked for again before its answer is one request", async () => {
+  const { a, net } = await connected();
+  const both = [a.call("browse", { uri: "x" }), a.call("browse", { uri: "x" })];
+  await flush();
+  net.pipe.event("pushBrowseLibrary", page("X"));
+  assert.deepEqual((await Promise.all(both)).map(titleOf), ["X", "X"]);
+  assert.equal(net.pipe.asked("browseLibrary"), 1);
+});
+
+test("an answer that comes too late is never shown or cached as the next page's", async () => {
+  const { a, net, cache } = await connected();
+  const first = net.pipe;
+  const slow = a.call("browse", { uri: "slow" });
+  const next = a.call("browse", { uri: "next" });
+  await flush();
+  mock.timers.tick(10_000);
+  await flush();
+  first.event("pushBrowseLibrary", page("slow, late"));
+  assert.equal(titleOf(await slow), undefined);
+  assert.equal(titleOf(await next), undefined);
+  assert.equal(await cache.page(ME.id, "browse:next"), null);
+
+  assert.notEqual(net.pipe, first, "a new socket: the old one's answers can't come any more");
+  assert.equal(a.wentUnanswered({ service: "browse", data: { uri: "slow" } }), true);
+  assert.equal(a.wentUnanswered({ service: "browse", data: { uri: "next" } }), false);
+  net.pipe.accept();
+  const again = a.call("browse", { uri: "next" });
+  await flush();
+  net.pipe.event("pushBrowseLibrary", page("next"));
+  assert.equal(titleOf(await again), "next");
+  await flush();
+  assert.equal(titleOf((await cache.page(ME.id, "browse:next")).value), "next");
+});
+
+test("playlists that come too late are never shown or stored as a later answer", async () => {
+  const { a, net, cache } = await connected();
+  const first = net.pipe;
+  a.call("playlist_list");
+  await flush();
+  mock.timers.tick(10_000);
+  await flush();
+  const next = a.call("playlist_list");
+  await flush();
+  first.event("pushListPlaylist", ["deleted since"]);
+  if (net.pipe !== first) { // a new socket: the old one's answers can't come any more
+    net.pipe.accept();
+    await flush();
+  }
+  mock.timers.tick(10_000);
+  assert.deepEqual((await next).response.playlists, []);
+  await flush();
+  assert.equal(await cache.page(ME.id, "playlists"), null);
+
+  if (net.pipe.readyState !== 1) net.pipe.accept();
+  const again = a.call("playlist_list");
+  await flush();
+  net.pipe.event("pushListPlaylist", ["now"]);
+  assert.deepEqual((await again).response.playlists.length, 1);
+  await flush();
+  assert.ok(await cache.page(ME.id, "playlists"));
+});
+
+test("sources: a player too slow twice is listened to again as soon as it answers", async () => {
+  const { a, net, cache } = await connected();
+  for (let i = 0; i < 2; i++) {
+    const asked = a.call("get_browse_sources");
+    await flush();
+    mock.timers.tick(10_000);
+    await flush();
+    assert.deepEqual((await asked).response.sources, []);
+    if (net.pipe.readyState === 0) net.pipe.accept();
+  }
+  const next = a.call("get_browse_sources");
+  await flush();
+  net.pipe.event("pushBrowseSources", [{ name: "Albums" }]);
+  assert.deepEqual((await next).response.sources, [{ name: "Albums" }]);
+  await flush();
+  assert.ok(await cache.page(ME.id, "sources"));
+});
+
+test("sources that come after their request gave up are reported and kept, on the same socket", async () => {
+  const { a, net, cache } = await connected();
+  const shown = [];
+  a.onPageRefreshed = (p) => shown.push([p.service, p.response.sources.map((s) => s.name)]);
+  const asked = a.call("get_browse_sources");
+  await flush();
+  mock.timers.tick(10_000);
+  assert.equal((await asked).missed, true);
+  net.pipe.event("pushBrowseSources", [{ name: "Albums" }]);
+  net.pipe.event("pushBrowseSources", [{ name: "Albums" }, { name: "Qobuz" }]);
+  await flush();
+  assert.equal(net.pipes.length, 1);
+  assert.deepEqual(shown, [["get_browse_sources", ["Albums"]], ["get_browse_sources", ["Albums", "Qobuz"]]]);
+  assert.equal((await cache.page(ME.id, "sources")).value.response.sources.length, 2);
+});
+
+test("sources: an empty list is an answer; no answer, or none to be had offline, is marked missed", async () => {
+  const { a, net } = await connected();
+  const shown = [];
+  a.onPageRefreshed = (p) => shown.push(p.response.sources);
+  net.pipe.event("pushBrowseSources", null);
+  net.pipe.event("pushBrowseSources", []);
+  assert.deepEqual(shown, [[]]);
+  await a.clearCache();
+  const asked = a.call("get_browse_sources");
+  await flush();
+  net.pipe.event("pushBrowseSources", []);
+  assert.equal((await asked).missed, undefined);
+  await a.clearCache();
+  net.pipe.drop();
+  assert.equal((await a.call("get_browse_sources")).missed, true);
+});
+
+test("a queue over the app's limit: said so, not asked for again until the player sends it anew", async () => {
+  const { a, net, cache } = await connected();
+  net.pipe.event("pushQueue", [{ title: "q1" }]);
+  let queue;
+  a.onQueueChange((q) => { queue = q; });
+  const asked = net.pipe.asked("getQueue");
+  net.pipe.event("litgui:tooLarge", "pushQueue");
+  await flush();
+  assert.deepEqual([a.queueTooLarge, queue], [true, []]);
+  assert.deepEqual((await a.call("queue_get")).response.queue, []);
+  assert.equal(net.pipe.asked("getQueue"), asked);
+  assert.deepEqual((await cache.last(ME.id, "queue")).value, [], "the older one isn't shown offline either");
+  net.pipe.event("pushQueue", [{ title: "q2" }]);
+  assert.deepEqual([a.queueTooLarge, queue.length], [false, 1]);
+});
+
+test("a queue over the limit is asked for once on each new connection", async () => {
+  const { a, net } = await connected();
+  net.pipe.event("litgui:tooLarge", "pushQueue");
+  net.pipe.drop();
+  await flush();
+  mock.timers.tick(5_000);
+  await flush();
+  net.pipe.accept();
+  assert.equal(a.queueTooLarge, true, "until the player says otherwise");
+  const before = net.pipe.asked("getQueue");
+  const asked = a.call("queue_get");
+  a.call("queue_get");
+  await flush();
+  assert.equal(net.pipe.asked("getQueue"), before + 1);
+  net.pipe.event("pushQueue", [{ title: "shorter now" }]);
+  assert.equal((await asked).response.queue.length, 1);
+  assert.equal(a.queueTooLarge, false);
+});
+
+test("a queue of very many small entries is too large as well, live and from the cache", async () => {
+  const entries = (n) => Array.from({ length: n }, () => ({}));
+  const { a, net, cache } = await connected();
+  let queue;
+  a.onQueueChange((q) => { queue = q; });
+  net.pipe.event("pushQueue", entries(5000));
+  assert.deepEqual([a.queueTooLarge, queue.length], [false, 5000]);
+  net.pipe.event("pushQueue", entries(5001));
+  assert.deepEqual([a.queueTooLarge, queue.length], [true, 0]);
+
+  await flush();
+  await cache.putLast(ME.id, "queue", entries(5001)); // stored by an earlier build
+  const later = await start({ cache });
+  await flush();
+  later.a.onQueueChange((q) => { queue = q; });
+  assert.deepEqual([later.a.queueTooLarge, queue.length], [true, 0]);
+});
+
+test("a page over the app's limit is answered at once and not cached", async () => {
+  const { a, net, cache } = await connected();
+  const asked = a.call("browse", { uri: "x" });
+  await flush();
+  net.pipe.event("litgui:tooLarge", "pushBrowseLibrary");
+  assert.equal(titleOf(await asked), undefined);
+  await flush();
+  assert.equal(await cache.page(ME.id, "browse:x"), null);
+});
+
+test("clear cache: an answer asked for before it is not kept, one asked for after it is", async () => {
+  const { a, net, cache } = await connected();
+  const before = a.call("browse", { uri: "x" });
+  await flush();
+  await a.clearCache();
+  net.pipe.event("pushBrowseLibrary", page("X"));
+  assert.equal(titleOf(await before), "X");
+  await flush();
+  assert.equal(await cache.page(ME.id, "browse:x"), null);
+  const after = a.call("browse", { uri: "x" });
+  await flush();
+  net.pipe.event("pushBrowseLibrary", page("X"));
+  await after;
+  await flush();
+  assert.ok(await cache.page(ME.id, "browse:x"));
+});
+
+test("a change to the favourites drops their cached page; an older answer doesn't bring it back", async () => {
+  const { a, net, cache } = await connected();
+  const list = a.call("favorites_list");
+  await flush();
+  net.pipe.event("pushBrowseLibrary", page("old"));
+  await list;
+  a.call("favorites_list"); // refresh under way while the change is made
+  await flush();
+  await a.call("favorites_add", { uri: "u" });
+  net.pipe.event("pushBrowseLibrary", page("old"));
+  await flush();
+  assert.equal(await cache.page(ME.id, "favorites"), null);
+});
+
+test("offline from the start: the last state and queue, cached pages, no changes", async () => {
+  const cache = new AppCache(new MemoryStore());
+  const online = await connected({ cache });
+  online.net.pipe.event("pushQueue", [{ title: "q1" }, { title: "q2" }]);
+  const browsed = online.a.call("browse", { uri: "albums://" });
+  await flush();
+  online.net.pipe.event("pushBrowseLibrary", page("one"));
+  await browsed;
+  await flush();
+  await online.a.disconnect();
+
+  const { a, net } = await start({ cache });
+  let refused = 0;
+  a.onOfflineAction = () => refused++;
+  net.pipe.drop();
+  await flush();
+  assert.equal(a.offline, true);
+  assert.equal(a.stale, true);
+  assert.equal(a.ready, true);
+  assert.equal(a.getState().title, "Blues Deluxe");
+  assert.equal((await a.call("queue_get")).response.queue.length, 2);
+  assert.equal(titleOf(await a.call("browse", { uri: "albums://" })), "one");
+  assert.deepEqual((await a.call("browse", { uri: "never seen" })).response, {});
+  await assert.rejects(a.call("queue_add", { uri: "u" }), { code: "offline" });
+  assert.equal(refused, 1);
+  assert.equal(a.getActiveDevice().available, false);
+
+  mock.timers.tick(10_000);
+  await flush();
+  net.pipe.accept();
+  net.pipe.event("pushState", { status: "pause", title: "New" });
+  assert.deepEqual([a.offline, a.stale, a.getState().title], [false, false, "New"]);
+});
+
+test("the native side finding the player again reconnects at once, before any backoff ends", async () => {
+  const { net } = await connected();
+  const tell = (p) => { for (const cb of net.watchers) cb([{ ...ME, ...p }]); };
+  net.pipe.drop();
+  tell({ online: false });
+  assert.equal(net.pipes.length, 1);
+  tell({ online: true, address: "192.168.1.99" });
+  tell({ online: true, address: "192.168.1.99" });
+  assert.equal(net.pipes.length, 2);
+});
+
+test("offline with nothing cached: unavailable, not a made-up state", async () => {
+  const { a, net } = await start();
+  net.pipe.drop();
+  await flush();
+  assert.equal(a.offline, true);
+  assert.equal(a.ready, false);
+  assert.equal(a.getState().state, "unavailable");
+});
+
+/** A cache whose contents take 500 ms to read, holding an old state and queue. */
+async function slowCache() {
+  const store = new MemoryStore();
+  const cache = new AppCache(store);
+  await cache.putLast(ME.id, "state", { status: "stop", title: "Old" });
+  await cache.putLast(ME.id, "queue", [{ title: "old" }]);
+  return new AppCache({ metas: () => store.metas(), bytes: (k) => new Promise((r) => setTimeout(() => r(store.t.get(k)), 500)), put: async () => {}, touch: async () => {}, delete: async () => {} });
+}
+
+test("a last state read late never replaces the player's own", async () => {
+  const { a } = await connected({ cache: await slowCache() });
+  mock.timers.tick(500);
+  await flush();
+  assert.equal(a.getState().title, "Blues Deluxe");
+});
+
+test("a last queue read late never replaces the player's own, even an empty one", async () => {
+  const { a, net } = await start({ cache: await slowCache() });
+  let queue;
+  a.onQueueChange((q) => { queue = q; });
+  net.pipe.accept();
+  net.pipe.event("pushQueue", []); // before any state
+  mock.timers.tick(500);
+  await flush();
+  assert.deepEqual(queue, []);
+  assert.equal(a.getState().title, "Old", "the state is still the cached one");
+});
+
+test("a last state read late never replaces the one a tap brought", async () => {
+  const { a, net } = await start({ cache: await slowCache() });
+  net.onTap = async (b) => ({ status: 200, body: { id: b.id, outcome: "ok", state: { status: "play", title: "Now" } } });
+  await a._tap("play");
+  mock.timers.tick(500);
+  await flush();
+  assert.equal(a.getState().title, "Now");
+});
+
+test("cache: pages expire after 7 days, the last state doesn't", async () => {
+  const cache = new AppCache(new MemoryStore());
+  await cache.putPage("p", "browse:x", 1);
+  await cache.putLast("p", "state", 2);
+  mock.timers.tick(PAGE_TTL_MS + 1);
+  assert.equal(await cache.page("p", "browse:x"), null);
+  assert.equal((await cache.last("p", "state")).value, 2);
+});
+
+test("cache: over the limit the least recently used pages go, never the last state", async () => {
+  const store = new MemoryStore();
+  const cache = new AppCache(store, { maxBytes: 350 });
+  const text = "x".repeat(98); // 100 bytes of JSON
+  await cache.putLast("p", "state", text);
+  for (const k of ["a", "b"]) { await cache.putPage("p", k, text); mock.timers.tick(1); }
+  await cache.page("p", "a");
+  mock.timers.tick(1);
+  await cache.putPage("p", "c", text);
+  const left = async (c) => (await Promise.all(["a", "b", "c"].map((k) => c.page("p", k)))).map(Boolean);
+  assert.deepEqual(await left(cache), [true, false, true]);
+  assert.ok(await cache.last("p", "state"));
+  assert.deepEqual(await left(new AppCache(store)), [true, false, true], "the same after a restart");
+});
+
+test("cache: snapshots count too; those of players not used for longest go once no page is left", async () => {
+  const store = new MemoryStore();
+  const cache = new AppCache(store, { maxBytes: 250 });
+  const text = "x".repeat(98);
+  await cache.putPage("a", "browse:x", text);
+  for (const p of ["a", "b", "c"]) { mock.timers.tick(1); await cache.putLast(p, "queue", text); }
+  assert.equal(await cache.page("a", "browse:x"), null);
+  const left = await Promise.all(["a", "b", "c"].map((p) => cache.last(p, "queue")));
+  assert.deepEqual(left.map(Boolean), [false, true, true]);
+  assert.equal([...store.t.values()].reduce((n, b) => n + b.length, 0), 200);
+});
+
+test("cache: a flood of states is written one at a time, the newest last; a clear drops what waits", async () => {
+  const store = new MemoryStore();
+  let writes = 0;
+  let finish;
+  const put = store.put;
+  store.put = async (m, b) => { writes++; await new Promise((r) => { finish = r; }); return put.call(store, m, b); };
+  const cache = new AppCache(store);
+  for (let i = 0; i < 1000; i++) cache.putLast("p", "state", i);
+  await flush();
+  assert.equal(writes, 1);
+  finish();
+  await flush();
+  finish();
+  await flush();
+  assert.equal(writes, 2);
+  assert.equal((await cache.last("p", "state")).value, 999);
+
+  cache.putLast("p", "state", "a");
+  await flush();
+  cache.putLast("p", "state", "b");
+  const cleared = cache.clearPlayer("p");
+  finish();
+  await cleared;
+  await flush();
+  assert.equal(writes, 3);
+});
+
+test("cache: another version's database is emptied, not read", async () => {
+  const stores = new Set(["pages", "meta"]);
+  const db = { get objectStoreNames() { return [...stores]; }, deleteObjectStore: (n) => stores.delete(n),
+    createObjectStore: (n) => { assert.ok(!stores.has(n)); stores.add(n); } };
+  globalThis.indexedDB = { open(name, version) {
+    const req = { result: db };
+    queueMicrotask(() => { if (version > 1) req.onupgradeneeded(); req.onsuccess(); });
+    return req;
+  } };
+  try {
+    await new IdbStore()._db();
+  } finally {
+    delete globalThis.indexedDB;
+  }
+  assert.deepEqual([...stores], ["meta", "bytes"]);
+});
+
+test("cache: the limit counts bytes, not characters", async () => {
+  const cache = new AppCache(new MemoryStore(), { maxBytes: 250 });
+  const text = "日".repeat(33); // 101 bytes of JSON, 35 characters
+  for (const k of ["a", "b", "c"]) { await cache.putPage("p", k, text); mock.timers.tick(1); }
+  assert.deepEqual((await Promise.all(["a", "b", "c"].map((k) => cache.page("p", k)))).map((h) => h?.value), [undefined, text, text]);
+});
+
+test("cache: a last state or queue over 2 MB is not kept, nor is the one before it", async () => {
+  const store = new MemoryStore();
+  const cache = new AppCache(store);
+  const fits = "x".repeat(LAST_MAX_BYTES - 2);
+  await cache.putLast("p", "queue", fits);
+  assert.equal((await cache.last("p", "queue")).value.length, fits.length);
+  await cache.putLast("p", "queue", `${fits}x`);
+  assert.equal(await cache.last("p", "queue"), null);
+  assert.equal(store.t.size, 0);
+});
+
+test("cache: removing a player leaves the others", async () => {
+  const cache = new AppCache(new MemoryStore());
+  for (const p of ["a", "b"]) { await cache.putPage(p, "browse:x", p); await cache.putLast(p, "state", p); }
+  await cache.clearPlayer("a");
+  assert.equal(await cache.page("a", "browse:x"), null);
+  assert.equal(await cache.last("a", "state"), null);
+  assert.equal((await cache.page("b", "browse:x")).value, "b");
+});

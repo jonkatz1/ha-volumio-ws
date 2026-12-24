@@ -5,6 +5,7 @@
  *   clickAction: string - "play_now" | "add_to_queue"
  *   queueThumbnails: boolean
  *   browseViewMode: string - "grid" | "list"
+ *   remote: object - phone app: { litnet, player } for <litgui-app-remote>, which the app's shell loads
  *   aboutInfo: object - { volumioUrl, entityId }
  *   siteOrigin: string - cloud mode: the Worker-injected account site (<meta name="litgui-site">)
  *   haCloud: array|null - HA mode: one entry per player, { id, name, host, result } where result
@@ -27,6 +28,8 @@ class VolumioSettingsPanel extends LitElement {
       browseViewMode: { type: String, attribute: "browse-view-mode" },
       aboutInfo: { type: Object },
       standalone: { type: Boolean },
+      app: { type: Boolean },
+      remote: { attribute: false },
       uiPort: { type: String, attribute: "ui-port" },
       cloudStatus: { type: Object },
       cloudPairPending: { type: Boolean },
@@ -415,6 +418,8 @@ class VolumioSettingsPanel extends LitElement {
     this.browseViewMode = "grid";
     this.aboutInfo = {};
     this.standalone = false;
+    this.app = false;
+    this.remote = null;
     this.uiPort = "";
     this.cloudStatus = null;
     this._pairDraft = new PairDraft();
@@ -552,6 +557,31 @@ class VolumioSettingsPanel extends LitElement {
 
       ${this._renderHaCloud()}
 
+      ${this.app ? html`
+        <div class="section">
+          <div class="section-title">This phone</div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label">Players</div>
+              <div class="setting-desc">Find players on this network or add one by address</div>
+            </div>
+            <button class="btn" @click=${() => this._emitApp("litgui-app-players")}>Open</button>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label">Cache</div>
+              <div class="setting-desc">Pages and pictures kept for when a player is offline</div>
+            </div>
+            <button class="btn" @click=${() => this._emitApp("litgui-app-clear-cache")}>Clear</button>
+          </div>
+        </div>
+        ${this.remote ? html`
+          <div class="section">
+            <litgui-app-remote .litnet=${this.remote.litnet} .player=${this.remote.player}></litgui-app-remote>
+          </div>
+        ` : ""}
+      ` : ""}
+
       ${this.aboutInfo.volumioUrl && this.standalone && this.uiPort === "7777" ? html`
         <div class="section">
           <div class="section-title">Volumio System</div>
@@ -582,7 +612,7 @@ class VolumioSettingsPanel extends LitElement {
         <div class="section-title">About</div>
         ${this.aboutInfo.volumioUrl ? html`
           <div class="about-row">
-            <span class="about-key">Volumio URL</span>
+            <span class="about-key">${this.app ? "Player address" : "Volumio URL"}</span>
             <span class="about-value">${this.aboutInfo.volumioUrl}</span>
           </div>
         ` : ""}
@@ -597,7 +627,9 @@ class VolumioSettingsPanel extends LitElement {
           <div class="brand-text">
             <div class="brand-name">LitGUI for Volumio</div>
             <div class="brand-meta">
-              v${this.aboutInfo.version || "unknown"}<span class="about-sep">·</span><a href="https://litgui.com" target="_blank" rel="noopener noreferrer">litgui.com</a>
+              v${this.aboutInfo.version || "unknown"}<span class="about-sep">·</span>${this.app
+                ? "litgui.com"
+                : html`<a href="https://litgui.com" target="_blank" rel="noopener noreferrer">litgui.com</a>`}
             </div>
           </div>
         </div>
@@ -610,6 +642,10 @@ class VolumioSettingsPanel extends LitElement {
       detail: { key, value },
       bubbles: true, composed: true,
     }));
+  }
+
+  _emitApp(type) {
+    this.dispatchEvent(new CustomEvent(type, { bubbles: true, composed: true }));
   }
 
   _onUiSwitch(e) {

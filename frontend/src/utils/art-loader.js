@@ -25,6 +25,15 @@ const failures = new Map();
 /** @type {Array<{url: string, timeoutMs: number, resolve: Function, reject: Function}>} */
 const queue = [];
 let active = 0;
+let fetchArt = (url, init) => fetch(url, init);
+
+/**
+ * Replace the function that fetches one art URL: (url, { signal }) => Promise<Response>. The phone
+ * app (P9-A) sends player art through its native layer; everywhere else it is fetch().
+ */
+export function setArtFetch(fn) {
+  fetchArt = fn;
+}
 
 /**
  * Load an image URL through the capped pool. Resolves to a blob: URL.
@@ -117,7 +126,7 @@ async function fetchToBlobUrl(url, timeoutMs) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const resp = await fetch(url, { signal: controller.signal });
+    const resp = await fetchArt(url, { signal: controller.signal });
     if (!resp.ok) {
       // T70: on the cloud device host a 401 means the __Host-lgd session ended; the shell checks
       // /__litgui/session. Inert in standalone/HA, where art is never answered 401.

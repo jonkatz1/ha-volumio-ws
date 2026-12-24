@@ -2,3 +2,4 @@
 *.sh text eol=lf
 plugin/ui/litgui-panel.js binary
 custom_components/volumio_ws/frontend/volumio-panel.js binary
+tests/fixtures/** -text
