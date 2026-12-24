@@ -7,6 +7,16 @@ import "../src/volumio-panel.js";
 import "../src/app-panel.js";
 import { bare, storage } from "./helpers/fake-hass.mjs";
 
+/** The rows of a repeat(), rendered. */
+const repeated = (v) => (v?.["_$litDirective$"] && Array.isArray(v.values[0]) ? v.values[0].map((x) => v.values[2](x)) : null);
+/** A template's text. */
+const spell = (v) => {
+  const list = repeated(v) || (Array.isArray(v) ? v : null);
+  if (list) return list.map(spell).join("");
+  if (v?.strings) return v.strings.reduce((out, x, i) => out + x + spell(v.values[i]), "");
+  return ["string", "number"].includes(typeof v) ? String(v) : "";
+};
+
 const Panel = customElements.get("volumio-panel");
 
 function panel(fields = {}) {
@@ -212,8 +222,7 @@ test("a queue the app can't take says so instead of looking empty", () => {
 });
 
 test("a VPN that may keep the phone from the players is said, also while none is known", () => {
-  const said = (v) => (v?.strings ? v.strings.reduce((s, x, i) => s + x + said(v.values[i]), "") : Array.isArray(v) ? v.map(said).join("") : ["string", "number"].includes(typeof v) ? String(v) : "");
-  const list = (fields) => said(bare(customElements.get("litgui-app-players"), { players: [], last: new Map(), _confirm: "", ...fields }).render());
+  const list = (fields) => spell(bare(customElements.get("litgui-app-players"), { players: [], last: new Map(), _confirm: "", ...fields }).render());
   assert.match(list({ vpn: true }), /Looking for players on this network….*A VPN is on and may block them/s);
   assert.doesNotMatch(list({ vpn: false }), /VPN/);
   assert.match(list({ vpn: true, players: [{ id: "a", name: "Office", address: "192.168.1.20", online: false, plugin: "current" }] }), /Offline\. A VPN is on/);
@@ -222,16 +231,15 @@ test("a VPN that may keep the phone from the players is said, also while none is
   const el = bare(customElements.get("litgui-app"), { litnet: { onPlayers: (cb) => { tell = cb; }, startDiscovery() {} }, cache: {}, _players: [], _player: null, _vpn: false, _last: new Map(), _adding: false, _addError: "", _note: "" });
   el._start();
   tell([], true);
-  assert.equal(said(el.render()).length > 0 && el._vpn, true);
+  assert.equal(spell(el.render()).length > 0 && el._vpn, true);
 });
 
 // ── The menu of players ─────────────────────────────────────
 
-const spell = (v) => (v?.strings ? v.strings.reduce((s, x, i) => s + x + spell(v.values[i]), "") : Array.isArray(v) ? v.map(spell).join("") : ["string", "number"].includes(typeof v) ? String(v) : "");
 const TopBar = customElements.get("volumio-top-bar");
 const menuBar = (fields) => {
   const sent = [];
-  const bar = bare(TopBar, { devices: [], activeDeviceId: "a", allPlayers: true, _deviceMenuOpen: true, _menuTop: 0, shadowRoot: null, dispatchEvent: (e) => { sent.push([e.type, e.detail?.config_entry_id]); }, ...fields });
+  const bar = bare(TopBar, { devices: [], activeDeviceId: "a", allPlayers: true, _deviceMenuOpen: true, _menuTop: 0, _shownRows: [], shadowRoot: null, dispatchEvent: (e) => { sent.push([e.type, e.detail?.config_entry_id]); }, ...fields });
   return { bar, sent };
 };
 const office = { config_entry_id: "a", name: "Office", available: true, disabled: false, note: "" };
@@ -279,4 +287,50 @@ test("All players… leads to the list, as the settings' button does", () => {
   p.dispatchEvent = (e) => sent.push([e.type, e.composed]);
   p._onAllPlayers();
   assert.deepEqual(sent, [["litgui-app-players", true]]);
+});
+
+test("a list that changes between press and release: the button stays with its player", () => {
+  const row = (id, name, x = {}) => ({ config_entry_id: id, name, available: true, disabled: false, note: "", ...x });
+  const [a, b, c, d] = [row("a", "Office"), row("b", "Bedroom"), row("c", "Kitchen", { key: "cloud-c" }), row("d", "Attic")];
+  const { bar, sent } = menuBar({ devices: [a, b, c] });
+  /** The menu's buttons as repeat() keeps them: by key, each with what a click on it does. */
+  const buttons = () => {
+    let list = null;
+    const walk = (v) => { if (repeated(v)) list ||= v; else if (Array.isArray(v)) v.forEach(walk); else if (v?.strings) v.values.forEach(walk); };
+    walk(bar._renderDeviceSelector());
+    const [rows, key, template] = list.values;
+    return rows.map((r) => ({ key: key(r), text: spell(template(r)), click: template(r).values.find((v) => typeof v === "function") }));
+  };
+  const pressed = buttons();
+  assert.deepEqual(pressed.map((x) => x.key), ["a", "b", "cloud-c"]);
+
+  // One comes in above, one is gone, one has its own id now.
+  bar.devices = [d, a, { ...c, config_entry_id: "uuid-c" }];
+  const after = buttons();
+  assert.deepEqual(after.map((x) => x.key), ["a", "b", "cloud-c", "d"], "nothing moves; the new one is last");
+  assert.match(after[1].text, /aria-disabled=true[\s\S]*Bedroom[\s\S]*No longer on the list/);
+  pressed[1].click();
+  assert.deepEqual([sent, bar._deviceMenuOpen], [[], true], "it is gone: nothing opens");
+  pressed[2].click();
+  assert.deepEqual(sent, [["volumio-device-change", "uuid-c"]], "the player that was pressed, where it is now");
+
+  // Not openable any more since the press.
+  sent.length = 0;
+  bar._setDeviceMenu(true);
+  assert.deepEqual(buttons().map((x) => x.key), ["d", "a", "cloud-c"], "opened again: the list as it is");
+  const [attic] = buttons();
+  bar.devices = [{ ...d, available: false, disabled: true, note: "Offline" }, a];
+  sent.length = 0;
+  attic.click();
+  assert.deepEqual([sent, bar._deviceMenuOpen], [[], true]);
+  assert.match(buttons()[0].text, /Attic[\s\S]*Offline/);
+});
+
+test("the player list: its buttons stay with their player too", () => {
+  const p = (id, x = {}) => ({ id, name: id, address: "", online: true, plugin: "current", ...x });
+  const el = bare(customElements.get("litgui-app-players"), { players: [p("b"), p("uuid-c")], last: new Map(), _confirm: "" });
+  let list = null;
+  const walk = (v) => { if (repeated(v)) list ||= v; else if (Array.isArray(v)) v.forEach(walk); else if (v?.strings) v.values.forEach(walk); };
+  walk(el.render());
+  assert.deepEqual(list.values[0].map(list.values[1]), ["b", "uuid-c"]);
 });
