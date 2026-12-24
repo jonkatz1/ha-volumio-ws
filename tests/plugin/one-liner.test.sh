@@ -34,6 +34,8 @@ mkdir "$T/src"
 printf '#!/bin/bash\nwhile [ "$1" != -o ]; do shift; done; cp "$T/plugin.zip" "$2"\n' > "$T/bin/curl"
 printf '#!/bin/bash\nexec unzip -q -o "$3" -d "$5"\n' > "$T/bin/miniunzip"
 printf '#!/bin/bash\necho "$1" >> "$T/sudo.log"; cat > /dev/null\n' > "$T/bin/sudo"
+printf '#!/bin/bash\nexec "$NODE" "$@"\n' > "$T/bin/node"
+printf '#!/bin/bash\necho "${FAKE_UID:-1000}"\n' > "$T/bin/id"
 cat > "$T/bin/npm" << 'NPM'
 #!/bin/bash
 case "${NPM_BREAKS:-}" in
@@ -66,6 +68,9 @@ no_leftovers() { [ "$(ls -A "$T/data")" = plugins ] && [ "$(ls -A "${P%/*}")" = 
 fingerprint() { (cd "$P" && find . -type f | sort | xargs sha256sum | sha256sum); }
 
 echo "# $("$NODE" -v), npm $("$NODE" "$NPM_CLI" -v)"
+echo "# as root"
+FAKE_UID=0 run
+check "refused with a plain message, nothing done" eval '[ "$RC" != 0 ] && grep -q "ERROR: please run this as the volumio user" "$T/out.log" && [ -z "$(ls -A "$T/data")" ] && [ ! -s "$T/sudo.log" ]'
 echo "# fresh install"
 run
 check "exit 0" test "$RC" = 0
@@ -91,6 +96,12 @@ for how in offline halfway killed; do
   check "npm $how: 0.1.1 is as it was, and runs" eval '[ "$(fingerprint)" = "$before" ] && serves'
   check "npm $how: nothing left over" no_leftovers
 done
+# cut off between the two renames, and earlier: the next run, even one that fails, repairs it
+mkdir "$T/data/.litgui-install.cutoff01" "$T/data/.litgui-install.cutoff02"
+mv "$P" "$T/data/.litgui-install.cutoff01/old"; mkdir "$T/data/.litgui-install.cutoff01/new" "$T/data/.litgui-install.cutoff02/new"
+run offline
+check "after a cut-off swap: 0.1.1 is back as it was, and runs" eval '[ "$(fingerprint)" = "$before" ] && serves'
+check "after a cut-off swap: nothing left over" no_leftovers
 run
 check "update: exit 0, 0.2.0 runs" eval '[ "$RC" = 0 ] && [ "$(version)" = 0.2.0 ] && serves'
 check "update: nothing left over" no_leftovers
