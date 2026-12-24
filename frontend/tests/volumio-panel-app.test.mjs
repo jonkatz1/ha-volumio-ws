@@ -258,6 +258,23 @@ test("another player that takes the open one's id is not opened in its place", (
   assert.equal(el._player, null);
 });
 
+test("the open player stays open when it is found at home before it has named its link", () => {
+  storage.reset();
+  const link = { id: "uuid-1", was: "cloud-1", plugin: "current", name: "Cabin", address: "", remote: { state: "ok" } };
+  const home = { id: "uuid-1", plugin: "current", name: "Cabin", address: "192.168.1.20", home: true };
+  const apart = { ...link, id: "cloud-1", remote: { state: "conflict" } };
+  const { el, litnet } = app();
+  el._start();
+  litnet.tell([link]);
+  el._open("uuid-1");
+  litnet.tell([{ ...home, unnamed: true }, apart]);
+  assert.equal(el._player.playerId, "uuid-1");
+  litnet.tell([{ ...home, was: "cloud-1", remote: { state: "ok" } }]);
+  assert.deepEqual([el._player.playerId, el._player.was], ["uuid-1", "cloud-1"], "one row again");
+  litnet.tell([home, apart]);
+  assert.equal(el._player.playerId, "cloud-1", "it names another link: not the same player");
+});
+
 test("unlinking the open player leads to the list, unless it is there at home", async () => {
   storage.reset();
   const linked = { id: "uuid-1", was: "cloud-1", plugin: "current", name: "Cabin", remote: { state: "ok" } };

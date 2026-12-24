@@ -87,11 +87,13 @@ export class LitguiApp extends LitElement {
 
   /**
    * The open player in the new list. A linked one is known by its link (`was`), which never changes, not by the
-   * Volumio id it gives itself; without its link it is still the same player when it is there at home.
+   * Volumio id it gives itself; without its link it is still the same player when it is there at home. So it is
+   * while that player hasn't named its cloud id yet (`unnamed`), which keeps the link a row of its own.
    */
   _follow() {
     const { playerId, was } = this._player;
     const player =
+      this._players.find((p) => p.id === playerId && p.unnamed) ||
       (was && this._players.find((p) => p.was === was)) ||
       this._players.find((p) => p.id === playerId && !(was && p.was));
     if (!player) {

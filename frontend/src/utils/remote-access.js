@@ -11,7 +11,7 @@ const PROBLEMS = {
   removed: "Remote access was removed for this phone.",
   broken: "Remote access isn't working. Re-link?",
   locked: "This phone can't read its link any more. Re-link it.",
-  conflict: "This player gives the same ID as another one, so it can't be opened from away. If it is the same player, open the app on its home network once.",
+  conflict: "This player gives the same ID as another one, so it can't be opened from away. If it is the same player, open the app on its home network once. Or unlink the one you no longer use.",
 };
 
 /** States that linking again can end. */
