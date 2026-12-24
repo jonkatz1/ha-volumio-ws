@@ -261,11 +261,62 @@ ControllerLitGUI.prototype.aiEndpoint = function (data) {
 ControllerLitGUI.prototype._tapRouter = function () {
   var self = this;
   var r = function () { return self.commandRouter; };
+  var plugin = function (service) {
+    var pm = r().pluginManager;
+    return pm && service !== undefined ? pm.getPlugin('music_service', service) : undefined;
+  };
+  var has = function (o, method) { return !!o && typeof o[method] === 'function'; };
+  var consumer = function (sm) { return sm.isConsume && sm.consumeState ? sm.consumeState.service : undefined; };
+  /**
+   * Where Volumio's own next() / previous() goes nowhere although its queue owns the playback
+   * (statemachine.js, the same file in 3.912 and 4.119):
+   * - next() while paused or stopped: a streaming service (Qobuz) leaves mpd as the service to follow
+   *   when it pauses or stops, so next() is handed to mpd. mpd has only this one song: it stops, and
+   *   Volumio stays on the song, paused. From play the service itself gets it and it works.
+   * - previous() while paused: moves the index, then calls the service's clearAddPlayTracks, which
+   *   neither mpd nor a streaming service has: nothing plays, and Play resumes the old song.
+   * Then the tap goes the way that works: the queue's own stop -> move -> play. Not for a volatile
+   * source (AirPlay, Spotify Connect), a UPnP sender, webradio or a service that follows itself.
+   */
+  var direct = function (sm, isPrev) {
+    if (sm.isVolatile || sm.isUpnp || !has(sm, 'getTrack')) return false;
+    var track = sm.getTrack(sm.currentPosition);
+    var follows = consumer(sm);
+    if (!track || track.service === 'webradio' || (follows !== undefined && follows !== 'mpd')) return false;
+    if (isPrev) return sm.currentStatus === 'pause' && !has(plugin(track.service), 'clearAddPlayTracks') && has(sm, 'stop') && has(sm, 'play');
+    return (sm.currentStatus === 'pause' || sm.currentStatus === 'stop') && follows === 'mpd' && has(sm, 'setConsumeUpdateService');
+  };
+  /** Volumio's previous() from pause as it is meant: one song back (the first one again), and play. */
+  var previousFromPause = function (sm) {
+    return sm.stop().then(function () { // (stop() also ends the following)
+      var to = sm.currentPosition > 0 ? sm.currentPosition - 1 : 0;
+      if (sm.currentRandom === true) {
+        to = sm.randomQueue.prev();
+        if (!sm.getTrack(to)) to = sm.currentPosition; // nothing before it in the random order
+      }
+      sm.currentPosition = to;
+      return sm.play();
+    }).then(function () { return sm.updateTrackBlock(); });
+  };
+  /** Volumio only logs a warning, or does nothing at all. */
+  var ignored = function (sm, isPrev) {
+    var follows = consumer(sm);
+    if (sm.isVolatile) return !has(plugin(sm.volatileService), isPrev ? 'previous' : 'next');
+    if (!isPrev) return follows !== undefined && follows !== 'webradio' && !has(plugin(follows), 'next');
+    var track = has(sm, 'getTrack') ? sm.getTrack(sm.currentPosition) : null;
+    return sm.currentStatus === 'pause' && !!track && !has(plugin(track.service), 'clearAddPlayTracks') &&
+      sm.currentRandom !== true && sm.currentPosition === 0;
+  };
   return {
     getState: function () { return r().volumioGetState(); },
     play: function () { return r().volumioPlay(); },
     pause: function () { return r().volumioPause(); },
-    next: function () { return r().volumioNext(); },
+    next: function () {
+      var sm = r().stateMachine;
+      // the queue's own branch of next(), as Qobuz's plugin takes it from play
+      if (sm && direct(sm, false)) sm.setConsumeUpdateService(undefined);
+      return r().volumioNext();
+    },
     prev: function () { return r().volumioPrevious(); },
     // Round 8: Volumio's previous() and its restart latch read in one synchronous block.
     // statemachine.js arms previousTrackonPrev (startTimerForPreviousTrack) inside the synchronous
@@ -274,6 +325,7 @@ ControllerLitGUI.prototype._tapRouter = function () {
     prevObserved: function () {
       var router = r();
       var sm = router.stateMachine;
+      if (sm && direct(sm, true)) return { restarted: false, result: previousFromPause(sm) };
       var before = !!(sm && sm.previousTrackonPrev);
       var result = router.volumioPrevious();
       var after = !!(sm && sm.previousTrackonPrev);
@@ -281,7 +333,8 @@ ControllerLitGUI.prototype._tapRouter = function () {
     },
     // Round 9: what Volumio's next() / previous() will do (statemachine.js on .26, read-only):
     // read synchronously just before the call. null when the state machine isn't readable.
-    branchInfo: function () {
+    // `direct`: the tap takes the queue's own way instead (above); `ignored`: nothing will happen.
+    branchInfo: function (isPrev) {
       var sm = r().stateMachine;
       if (!sm || !sm.playQueue || !Array.isArray(sm.playQueue.arrayQueue)) return null;
       var track = null;
@@ -290,7 +343,10 @@ ControllerLitGUI.prototype._tapRouter = function () {
       } catch (e) {
         track = null;
       }
+      var own = direct(sm, isPrev);
       return {
+        direct: own,
+        ignored: !own && ignored(sm, isPrev),
         uri: track && typeof track.uri === 'string' ? track.uri : undefined, // round 11: a baseline when getState() fails
         status: sm.currentStatus,
         position: sm.currentPosition,
@@ -301,7 +357,7 @@ ControllerLitGUI.prototype._tapRouter = function () {
         consume: !!sm.currentConsume,
         volatile: !!sm.isVolatile,
         upnp: !!sm.isUpnp,
-        consumeService: !!(sm.isConsume && sm.consumeState && sm.consumeState.service !== undefined && sm.consumeState.service !== 'webradio')
+        consumeService: !own && !!(sm.isConsume && sm.consumeState && sm.consumeState.service !== undefined && sm.consumeState.service !== 'webradio')
       };
     },
     seek: function (sec) { return r().volumioSeek(sec); },
