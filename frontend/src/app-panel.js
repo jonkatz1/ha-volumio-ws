@@ -8,7 +8,7 @@
  *   addManual(address)                   the one address the page may pass on; rejects with a `code`
  *   removePlayer(id) -> { unlinked }     its link to this phone goes too, as with unlink()
  * for remote access (components/app-remote.js; P9-DESIGN §2.2), where the codes and tokens never pass here:
- *   link()                               opens LitGUI's site in the browser; rejects with a `code`
+ *   link()                               opens LitGUI's site in the browser; onLink tells, also when it can't
  *   typeCode()                           asks for the browser's code in a dialog of the phone's own
  *   retryLink() / cancelLink()
  *   onLink(cb) -> unsubscribe            cb({ phase, error, retry, players }) now and on every change
@@ -23,7 +23,6 @@ import { LitElement, html, css } from "lit";
 import { keyed } from "lit/directives/keyed.js";
 import { appHistoryKey } from "./volumio-panel.js";
 import "./components/app-players.js";
-import { startLink } from "./components/app-remote.js";
 import { AppCache } from "./utils/app-cache.js";
 import { NOT_TOLD } from "./utils/remote-access.js";
 import { safeGet, safeSet, safeRemove } from "./utils/storage-utils.js";
@@ -142,9 +141,9 @@ export class LitguiApp extends LitElement {
   }
 
   /** Re-link from the panel: how far that is shows on the player list. */
-  async _onLink() {
+  _onLink() {
     this._showPlayers();
-    await startLink(this.litnet, () => {});
+    this.litnet.link();
   }
 
   async _onAdd(e) {

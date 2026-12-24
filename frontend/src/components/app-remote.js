@@ -158,13 +158,13 @@ export class LitguiAppRemote extends LitElement {
     `;
   }
 
-  async _onButton(button) {
+  _onButton(button) {
     this._note = "";
     const { litnet } = this;
     if (button === "code") litnet.typeCode();
     else if (button === "retry") litnet.retryLink();
     else if (button === "cancel") litnet.cancelLink();
-    else await startLink(litnet, (progress) => { this._progress = progress; });
+    else litnet.link();
   }
 
   async _onUnlink(id) {
@@ -179,15 +179,6 @@ export class LitguiAppRemote extends LitElement {
     } catch {
       this._note = "This phone couldn't store the change. Try again.";
     }
-  }
-}
-
-/** Open LitGUI's site to allow this phone; `failed` gets the progress to show when that can't start. */
-export async function startLink(litnet, failed) {
-  try {
-    await litnet.link();
-  } catch (err) {
-    failed({ phase: "failed", error: err?.code });
   }
 }
 
