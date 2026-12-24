@@ -382,12 +382,40 @@ ControllerLitGUI.prototype.onStart = function () {
   return libQ.resolve();
 };
 
-// The tunnel service's status, or null when absent or not a JSON object.
+// The text of a file the tunnel service writes. That user could put anything in its place: a link, a
+// pipe (opening one would wait) or an endless file. Only a regular file of at most 64 KB is read.
+var SERVICE_FILE_MAX = 65536;
+function readServiceFile(file) {
+  var fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    if (!fs.fstatSync(fd).isFile()) throw new Error('not a regular file');
+    var buf = Buffer.alloc(SERVICE_FILE_MAX + 1);
+    var length = 0;
+    var n;
+    while (length < buf.length && (n = fs.readSync(fd, buf, length, buf.length - length, null)) > 0) length += n;
+    if (length > SERVICE_FILE_MAX) throw new Error('too large');
+    return buf.toString('utf8', 0, length);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+// The fields of status.json (litgui-tunnel-wrapper.sh status_write) and their types.
+var STATUS_FIELDS = {
+  state: 'string', detail: 'string', deviceId: 'string', name: 'string', origin: 'string',
+  claimed: 'boolean', unlinked: 'string'
+};
+
+// The tunnel service's status, or null without a usable one. Nothing else in the file is passed on.
 ControllerLitGUI.prototype._readStatus = function () {
   try {
-    var status = JSON.parse(fs.readFileSync(this.statusFile, 'utf8'));
-    if (!status || typeof status !== 'object' || Array.isArray(status)) return null;
-    return status;
+    var raw = JSON.parse(readServiceFile(this.statusFile));
+    var status = {};
+    Object.keys(STATUS_FIELDS).forEach(function (key) {
+      var v = raw[key];
+      if (typeof v === STATUS_FIELDS[key] && !(v.length > 512)) status[key] = v;
+    });
+    return status.state ? status : null;
   } catch (e) {
     return null;
   }
@@ -652,6 +680,7 @@ ControllerLitGUI.prototype._startExpress = function () {
       // Whether the page may take a pairing code now, and the key to encrypt it to.
       status.linkOpen = self.linkWindow.secondsLeft(status) > 0;
       status.pairKey = self.pairKey ? self.pairKey.modulus : null;
+      delete status.unlinked; // for linkOpen only
     }
     res.status(200).json(status);
   });

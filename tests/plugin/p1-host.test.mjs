@@ -19,6 +19,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
+import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { sealCode } from "../../frontend/src/utils/seal-code.js"; // npm ci --prefix frontend
 
@@ -853,6 +854,72 @@ for (const [label, raw] of [["absent", null], ["not JSON", "{oops"], ["JSON null
     }
   });
 }
+
+const UNAVAILABLE = { state: "unavailable", detail: "cloud service not running", deviceId: "" };
+test("cloud: only the documented status fields, each of its own type", async () => {
+  controller.linkWindow.open();
+  const good = { state: "error", detail: "claim failed HTTP 400", deviceId: "d", name: "Den", origin: "https://preview.example", claimed: false };
+  try {
+    fs.writeFileSync(statusFile, JSON.stringify({ ...good, unlinked: "b 1", token: "SECRET", linkOpen: "yes", pairKey: "x", __proto__x: 1, extra: { a: 1 } }));
+    assert.deepEqual(await getCloud(), { ...good, apiBase: "https://preview.example", linkOpen: true, pairKey: controller.pairKey.modulus });
+    fs.writeFileSync(statusFile, JSON.stringify({ state: "idle", detail: { a: 1 }, deviceId: 5, name: ["x"], origin: null, claimed: "true" }));
+    assert.deepEqual(await getCloud(), { state: "idle", apiBase: "https://preview.example", linkOpen: true, pairKey: controller.pairKey.modulus });
+    fs.writeFileSync(statusFile, JSON.stringify({ ...good, name: "x".repeat(5000) }));
+    assert.equal((await getCloud()).name, undefined);
+    for (const state of [undefined, 5, {}, "x".repeat(5000)]) {
+      fs.writeFileSync(statusFile, JSON.stringify({ ...good, state }));
+      assert.deepEqual(await getCloud(), UNAVAILABLE);
+    }
+  } finally {
+    setStatus(null);
+  }
+});
+
+test("cloud: a status file over 64 KB is not read", async () => {
+  const { readFileSync, readSync } = fs;
+  let most = 0;
+  fs.readSync = (...a) => { const n = readSync(...a); most = Math.max(most, n); return n; };
+  try {
+    fs.writeFileSync(statusFile, JSON.stringify({ state: "idle", detail: "" }).padEnd(65536));
+    assert.equal((await getCloud()).state, "idle");
+    fs.writeFileSync(statusFile, JSON.stringify({ state: "idle", detail: "" }).padEnd(5_000_000));
+    assert.deepEqual(await getCloud(), UNAVAILABLE);
+    assert.ok(most <= 65537, String(most));
+  } finally {
+    Object.assign(fs, { readFileSync, readSync });
+    setStatus(null);
+  }
+});
+
+test("cloud: a status that is a link, a pipe or anything but a file is refused without waiting", async (t) => {
+  const elsewhere = path.join(scratch, "elsewhere.json");
+  fs.writeFileSync(elsewhere, JSON.stringify({ state: "running", detail: "" }));
+  const { openSync, fstatSync } = fs;
+  const LINUX = process.platform !== "win32";
+  if (!LINUX) Object.assign(fs.constants, { O_NOFOLLOW: 0x20000, O_NONBLOCK: 0x800 }); // Node on Windows has neither
+  try {
+    // On every system: how the file is opened, and that its type is checked on the open file.
+    setStatus("running");
+    const flags = [];
+    fs.openSync = (f, how, ...rest) => { if (f === statusFile) flags.push(how); return openSync(f, LINUX ? how : "r", ...rest); };
+    assert.equal((await getCloud()).state, "running");
+    assert.deepEqual(flags, [fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK]);
+    fs.fstatSync = (fd) => Object.assign(fstatSync(fd), { isFile: () => false });
+    assert.deepEqual(await getCloud(), UNAVAILABLE);
+    Object.assign(fs, { openSync, fstatSync });
+    if (!LINUX) return t.diagnostic("links and pipes themselves: only on Linux");
+    fs.rmSync(statusFile);
+    fs.symlinkSync(elsewhere, statusFile);
+    assert.deepEqual(await getCloud(), UNAVAILABLE);
+    fs.rmSync(statusFile);
+    execFileSync("mkfifo", [statusFile]);
+    assert.deepEqual(await getCloud(), UNAVAILABLE);
+  } finally {
+    Object.assign(fs, { openSync, fstatSync });
+    if (!LINUX) { delete fs.constants.O_NOFOLLOW; delete fs.constants.O_NONBLOCK; }
+    setStatus(null);
+  }
+});
 
 test("CORS still reflects a same-host origin for an allowed Host", async () => {
   const r = await new Promise((resolve, reject) => {
