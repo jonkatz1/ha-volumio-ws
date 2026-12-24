@@ -948,6 +948,82 @@ test("want counts toward the pick byte cap", withEnv(async (env) => {
   assert.ok(sizes[1] < sizes[0], sizes.join());
 }));
 
+// ── album years ───────────────────────────────────────────────────────────────
+
+const answer = (...items) => ({ navigation: { lists: [{ items }] } });
+let track = 0;
+const songOf = (service, artist, album, more = {}) => {
+  const n = ++track;
+  return { type: "song", service, title: `Track ${n}`, artist, album, uri: service === "mpd" ? `music-library/NAS/${n}.flac` : `${service}://song/${n}`, duration: 200, ...more };
+};
+const albumOf = (service, artist, title, year) => ({ type: "folder-with-favourites", service, title, artist, year, uri: service === "mpd" ? `albums://${artist}/${title}` : `${service}://album/${++track}` });
+/** The years the pick step got, for these songs: {title: y | undefined}. */
+async function yearsFor(env, results) {
+  env.steps.length = 0;
+  env.v.browses.length = 0;
+  env.v.searches.length = 0;
+  Object.assign(env.v.results, results);
+  await env.ready();
+  return Object.fromEntries(env.steps[1].body.candidates.map((c) => [c.t, c.y]));
+}
+
+test("years: a song gets its album's year from the search answer, matched on service, artist and album; its own year wins; no extra read", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const s = {
+    queen: songOf("qobuz", "Queen", "Greatest Hits"), abba: songOf("qobuz", "ABBA", "Greatest Hits"), other: songOf("qobuz", "Blur", "Greatest Hits"),
+    guest: songOf("qobuz", "The Queen feat. David Bowie", "GREATEST HITS"), own: songOf("qobuz", "Queen", "Greatest Hits", { year: 1975 }),
+    tidal: songOf("tidal", "Queen", "Greatest Hits"), local: songOf("mpd", "Queen", "Greatest Hits"),
+    live: songOf("qobuz", "Queen", "Greatest Hits (Live)"), untagged: songOf("qobuz", "Queen", ""),
+    divide: songOf("qobuz", "Ed Sheeran", "÷"), times: songOf("qobuz", "Ed Sheeran", "×"),
+    old: songOf("qobuz", "Muse", "Old"), bad: songOf("qobuz", "Muse", "Bad"),
+  };
+  const y = await yearsFor(env, { "jazz one": answer(...Object.values(s),
+    albumOf("qobuz", "Queen", "Greatest Hits", 1981), albumOf("qobuz", "ABBA", "Greatest Hits", "1975-11-17"), albumOf("qobuz", "Queen", "", 1999),
+    albumOf("qobuz", "Ed Sheeran", "÷", 2017), albumOf("qobuz", "Muse", "Old", 999), albumOf("qobuz", "Muse", "Bad", "soon"),
+    { ...albumOf("qobuz", "Blur", "Greatest Hits", 2000), uri: "qobuz://playlist/5" }) });
+  const got = Object.fromEntries(Object.entries(s).map(([k, it]) => [k, y[it.title]]));
+  assert.deepEqual(got, { queen: 1981, abba: 1975, other: undefined, guest: 1981, own: 1975, tidal: undefined, local: undefined, live: undefined,
+    untagged: undefined, divide: 2017, times: undefined, old: undefined, bad: undefined });
+  assert.equal(env.v.searches.length, PLAN.queries.length);
+  assert.equal(env.v.browses.length, 2, "the service list and the one album browsed anyway");
+}));
+
+test("years: from the info of the album browsed anyway; of two different years the earliest, in any order", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const inAlbum = songOf("tidal", "Portishead", "Dummy"), found = songOf("tidal", "Portishead", "Dummy"), twice = songOf("tidal", "Low", "Double"), again = songOf("tidal", "Low", "Other");
+  const album = albumOf("tidal", "Portishead", "Dummy"), info = { service: "tidal", uri: album.uri, album: "Dummy", artist: "Portishead", year: 1994 };
+  const y = await yearsFor(env, {
+    "jazz one": answer(found, twice, again, album, albumOf("tidal", "Low", "Double", 1996), albumOf("tidal", "Low", "Double", 2016), albumOf("tidal", "Low", "Other", 2011), albumOf("tidal", "Low", "Other", 1999)),
+    [`browse:${album.uri}`]: { navigation: { info, lists: answer(inAlbum).navigation.lists } },
+  });
+  assert.deepEqual([found, inAlbum, twice, again].map((it) => y[it.title]), [1994, 1994, 1996, 1999]);
+  // The info disagrees with the search answer: still the earliest.
+  env.v.results[`browse:${album.uri}`].navigation.info.year = "1993-08-22";
+  const z = await yearsFor(env, { "jazz one": answer(found, { ...album, year: 2008 }) });
+  assert.equal(z[found.title], 1993);
+  // Local album items have no year; the info of the one that is browsed does.
+  const local = songOf("mpd", "Miles Davis", "Kind Of Blue"), elsewhere = songOf("mpd", "Miles Davis", "Tutu"), mine = albumOf("mpd", "Miles Davis", "Kind Of Blue");
+  const w = await yearsFor(env, { "jazz one": answer(local, elsewhere, mine), [`browse:${mine.uri}`]: { navigation: { info: { service: "mpd", album: "Kind Of Blue", artist: "Miles Davis", year: "1959-08-17" }, lists: [] } } });
+  assert.deepEqual([w[local.title], w[elsewhere.title]], [1959, undefined]);
+}));
+
+test("years: they never cost a candidate, and the request stays within its cap", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const results = (year) => Object.fromEntries(PLAN.queries.map((q, k) => [q.q, answer(...Array.from({ length: 25 }, (_, i) =>
+    ({ ...songOf("qobuz", `Artist ${k}`, "Album"), title: `${k} ${i} ${"漢".repeat(60)}`, uri: `qobuz://song/${k}${i}` })), albumOf("qobuz", `Artist ${k}`, "Album", year))]));
+  const bytes = () => Buffer.byteLength(JSON.stringify(env.steps[1].body));
+  const without = Object.keys(await yearsFor(env, results(undefined))), before = bytes();
+  const years = await yearsFor(env, results(1994));
+  assert.ok(without.length < 100, "the cap was reached");
+  assert.deepEqual(Object.keys(years), without);
+  const dated = Object.values(years).filter((y) => y === 1994).length;
+  assert.equal(dated, Math.min(without.length, Math.floor((20480 - 1024 - before) / 9)));
+  assert.ok(dated > 0 && bytes() <= 20480 - 1024, `${dated} ${bytes()}`);
+}));
+
 test("plan queries: Hindi and Thai (combining marks) are searched; one that starts with a mark, or is only marks, is not", withEnv(async (env) => {
   env.start();
   await env.consent();

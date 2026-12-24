@@ -74,6 +74,7 @@ var PER_QUERY_MAX = 25;
 var CANDIDATES_MAX = 200;
 var ALBUM_SONGS_MAX = 15;
 var PICK_BYTES_MAX = 20480 - 1024; // build pick byte cap (§7.2) less a margin for the server template
+var YEAR_BYTES = ',"y":1998'.length; // what a year adds to a candidate
 var SEARCH_CONCURRENCY = 3;
 var MAX_SAFE = 9007199254740991;
 
@@ -95,7 +96,11 @@ var SONG_URI = {
   tidal: /^tidal:\/\/song\/[0-9]{1,20}$/
 };
 var SERVICE_RANK = { mpd: 0, qobuz: 1, tidal: 2 };
-var ALBUM_URI = [/^albums:\/\/[^\0]{1,512}$/, /^qobuz:\/\/album\/[A-Za-z0-9]{1,40}$/, /^tidal:\/\/album\/[0-9]{1,20}$/];
+var ALBUM_URI = {
+  mpd: /^albums:\/\/[^\0]{1,512}$/,
+  qobuz: /^qobuz:\/\/album\/[A-Za-z0-9]{1,40}$/,
+  tidal: /^tidal:\/\/album\/[0-9]{1,20}$/
+};
 // §6.4, re-validated on the device (§11.4).
 var QUERY_RE = /^(?!\p{M})[\p{L}\p{M}\p{N} '&.,:!?()/-]{1,60}$/u;
 
@@ -1261,6 +1266,34 @@ function keyText(s) {
   return typeof s === 'string' ? stripControls(s).slice(0, 1024) : '';
 }
 
+/** The year of a song or album as Volumio gives it (1998, "1998-02-21"), or null. */
+function yearOf(v) {
+  var y = typeof v === 'number' ? v : (typeof v === 'string' && /^[0-9]{4}/.test(v) ? Number(v.slice(0, 4)) : null);
+  return Number.isInteger(y) && y >= 1000 && y <= 2999 ? y : null;
+}
+
+/** The service whose album a URI is, or null. */
+function albumService(uri) {
+  return (typeof uri === 'string' && Object.keys(ALBUM_URI).find(function (s) { return ALBUM_URI[s].test(uri); })) || null;
+}
+
+/**
+ * One album of one artist on one service, by its full title: a live or remastered edition is another
+ * album. A name of symbols only ("÷") has no normalised form and stands for itself; '' = no album.
+ */
+function albumKey(service, artist, album) {
+  var a = normArtist(artist) || fold(artist).trim();
+  var t = finish(fold(album)) || fold(album).trim();
+  return a && t ? [service, a, t].join('\u0000') : '';
+}
+
+/** Notes an album's year; of two different ones the earliest stays (a reissue under the same title). */
+function noteYear(years, service, artist, album, year) {
+  var key = albumKey(service, keyText(artist), keyText(album));
+  var y = yearOf(year);
+  if (key && y !== null && !(years.get(key) <= y)) years.set(key, y);
+}
+
 /** §5.2 step 2: a validated candidate or null. */
 function validSong(it) {
   if (!plainObject(it) || it.type !== 'song') return null;
@@ -1275,8 +1308,8 @@ function validSong(it) {
   var c = { uri: it.uri, service: service, title: title, artist: artist, album: clip(it.album, 60) };
   c.full = { title: keyText(it.title).trim(), artist: keyText(it.artist).trim(), album: keyText(it.album).trim() };
   if (typeof it.albumart === 'string' && it.albumart.length <= 2048) c.albumart = it.albumart;
-  var y = typeof it.year === 'number' ? it.year : (typeof it.year === 'string' && /^[0-9]{4}/.test(it.year) ? Number(it.year.slice(0, 4)) : null);
-  if (Number.isInteger(y) && y >= 1000 && y <= 2999) c.year = y;
+  var y = yearOf(it.year);
+  if (y !== null) c.year = y;
   if (typeof it.duration === 'number' && it.duration > 0 && it.duration < 86400) c.duration = Math.round(it.duration);
   c.key = songKey(keyText(it.artist), keyText(it.title));
   return c;
@@ -1289,7 +1322,8 @@ function resultItems(res) {
   return out;
 }
 
-AiRadio.prototype._gatherQuery = function (job, q) {
+/** The songs of one search and of its first album; the years of the albums seen go into `years`. */
+AiRadio.prototype._gatherQuery = function (job, q, years) {
   var self = this;
   return Promise.resolve()
     .then(function () {
@@ -1304,16 +1338,21 @@ AiRadio.prototype._gatherQuery = function (job, q) {
       items.forEach(function (it) {
         var c = validSong(it);
         if (c && songs.length < PER_QUERY_MAX) songs.push(c);
-        if (!album && it && typeof it.uri === 'string' && it.type !== 'song' && ALBUM_URI.some(function (re) { return re.test(it.uri); })) album = it.uri;
+        var service = it && it.type !== 'song' ? albumService(it.uri) : null;
+        if (!service) return;
+        if (!album) album = { service: service, uri: it.uri };
+        noteYear(years, service, it.artist, it.title, it.year);
       });
       if (!album) return songs;
       return Promise.resolve()
         .then(function () {
           self._gate(job);
-          return self.volumio.browse(album);
+          return self.volumio.browse(album.uri);
         })
         .then(function (b) {
           self._gate(job);
+          var info = b && b.navigation && b.navigation.info;
+          if (info) noteYear(years, album.service, info.artist, info.album, info.year);
           var n = 0;
           resultItems(b).forEach(function (it) {
             if (n >= ALBUM_SONGS_MAX) return;
@@ -1456,6 +1495,7 @@ AiRadio.prototype._runJob = function (job) {
   var base = { prompt: job.prompt };
   if (job.seed) base.seed = job.seed;
   var want = null;
+  var years = new Map(); // albumKey -> the album's year: Volumio's song items have none
   return this._services(job)
     .then(function (services) {
       return self._step(job, Object.assign({ stage: 'plan' }, base, { services: services }));
@@ -1471,7 +1511,7 @@ AiRadio.prototype._runJob = function (job) {
       var worker = function () {
         if (i >= qs.length) return Promise.resolve();
         var q = qs[i++];
-        return self._gatherQuery(job, q).then(function (songs) { all = all.concat(songs); return worker(); });
+        return self._gatherQuery(job, q, years).then(function (songs) { all = all.concat(songs); return worker(); });
       };
       var pool = [];
       for (var w = 0; w < SEARCH_CONCURRENCY; w++) pool.push(worker());
@@ -1502,6 +1542,14 @@ AiRadio.prototype._runJob = function (job) {
         if (Buffer.byteLength(JSON.stringify(body), 'utf8') > PICK_BYTES_MAX) { rows.pop(); break; }
         map.set(row.id, c);
       }
+      // The albums' years go into what is left of the cap: no candidate is left out for one.
+      var room = Math.floor((PICK_BYTES_MAX - Buffer.byteLength(JSON.stringify(body), 'utf8')) / YEAR_BYTES);
+      rows.forEach(function (row) {
+        if (row.y !== undefined || room < 1) return;
+        var c = map.get(row.id);
+        var y = years.get(albumKey(c.service, c.full.artist, c.full.album));
+        if (y !== undefined) { row.y = y; room--; }
+      });
       if (rows.length < MIN_PICKS) throw new JobStop('not_enough_matches');
       job.phase = 'choosing';
       return self._step(job, body).then(function (r) { return { r: r, map: map }; });
