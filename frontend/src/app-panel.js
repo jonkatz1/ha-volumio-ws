@@ -25,6 +25,7 @@
 import { LitElement, html, css } from "lit";
 import { keyed } from "lit/directives/keyed.js";
 import { appHistoryKey } from "./volumio-panel.js";
+import { listRefsKey } from "./adapters/volumio-adapter.js";
 import { isOnlyLink } from "./components/app-players.js";
 import { AppCache } from "./utils/app-cache.js";
 import { showPresses } from "./utils/press-feedback.js";
@@ -204,6 +205,7 @@ export class LitguiApp extends LitElement {
     }
     if ([id, was].includes(safeGet(LAST_PLAYER_KEY))) safeRemove(LAST_PLAYER_KEY);
     safeRemove(appHistoryKey(id));
+    safeRemove(listRefsKey(id));
     await this.cache.clearPlayer(id);
   }
 }
