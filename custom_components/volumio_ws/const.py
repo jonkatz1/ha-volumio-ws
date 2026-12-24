@@ -85,7 +85,6 @@ WS_PUSH_BROWSE_SOURCES = "pushBrowseSources"
 WS_PUSH_LIST_PLAYLIST = "pushListPlaylist"
 WS_PUSH_MULTI_ROOM = "pushMultiRoomDevices"
 WS_PUSH_COLLECTION_STATS = "pushMyCollectionStats"
-WS_PUSH_TOAST = "pushToastMessage"
 
 # State mapping: Volumio status -> HA MediaPlayerState
 VOLUMIO_STATE_MAPPING = {

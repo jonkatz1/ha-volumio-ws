@@ -3,7 +3,7 @@
  * and the tests share one table.
  *
  * Input is the litgui-tunnel wrapper's status snapshot from the plugin's GET /api/cloud
- * ({ state, detail, deviceId, name?, origin? }, plus the plugin's own `apiBase` since T59). The
+ * ({ state, detail, deviceId, name?, origin?, claimed? }, plus the plugin's own `apiBase` since T59). The
  * detail strings are the wrapper's own (T72, frozen for the .26 test); an unknown detail falls
  * back to "Error: <detail>" and an unknown state to its raw name, so a future wrapper never
  * renders a blank row.
@@ -103,9 +103,9 @@ export function cloudStateLabel(status) {
   return STATE_LABELS[state] || state;
 }
 
-/** Linked to an account: the player then shows what that account's dashboard calls it. */
+/** Linked to an account, whatever the tunnel does: no code is taken, and the dashboard has it. */
 export function isLinked(status) {
-  return ["running", "waiting-tunnel", "lapsed"].includes(cloudState(status));
+  return !!(status && status.claimed) || ["running", "waiting-tunnel", "lapsed"].includes(cloudState(status));
 }
 
 /** Status dot class. */
@@ -148,7 +148,7 @@ export function pairBlockedMessage(status) {
  */
 export function pairAllowed(status) {
   const state = cloudState(status);
-  return (state === "idle" || state === "error") && typeof status.origin === "string";
+  return (state === "idle" || state === "error") && !isLinked(status) && typeof status.origin === "string";
 }
 
 /**

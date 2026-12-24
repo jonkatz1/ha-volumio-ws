@@ -202,13 +202,16 @@ json_escape() {
 # (ACTIVE_ORIGIN, set by check_origin; "" before that). /api/pair accepts
 # a code only when the SAME snapshot says idle/error AND names the
 # origin root's api-base names, and tags the drop with it.
+# "claimed": this player has an identity, whatever the tunnel does (an
+# "error" can be a crashed tunnel): /api/pair takes no code then.
 ACTIVE_ORIGIN=""
 status_write() {
-  local id="" tmp="$RUN_DIR/.status.json.$$"
+  local id="" claimed=false tmp="$RUN_DIR/.status.json.$$"
   [[ "$DEVICE_ID" =~ $UUID_RE ]] && id="$DEVICE_ID"
+  [ ! -f "$CLAIMED_FLAG" ] || claimed=true
   {
-    printf '{"state":"%s","detail":"%s","deviceId":"%s","name":"%s","origin":"%s"}\n' \
-      "$(json_escape "$1")" "$(json_escape "${2:-}")" "$id" "${DEVICE_NAME:-}" "$(json_escape "$ACTIVE_ORIGIN")" \
+    printf '{"state":"%s","detail":"%s","deviceId":"%s","name":"%s","origin":"%s","claimed":%s}\n' \
+      "$(json_escape "$1")" "$(json_escape "${2:-}")" "$id" "${DEVICE_NAME:-}" "$(json_escape "$ACTIVE_ORIGIN")" "$claimed" \
       > "$tmp" && mv -f "$tmp" "$RUN_DIR/status.json"
   } 2>/dev/null || rm -f "$tmp" 2>/dev/null || true
 }
@@ -1421,6 +1424,8 @@ confirm_revoke() {
     case "$TOKEN_RESULT" in
       revoked)
         log "Revoke CONFIRMED (second 401) -- clearing identity; re-pair with a new code"
+        # A code left from before was never meant for this moment.
+        rm -f -- "$PAIR_DIR/code" 2>/dev/null || log "WARNING: could not discard a queued pairing code"
         clear_identity
         LAPSED_STATE=""
         IDLE_DETAIL="access revoked -- enter a new pairing code"

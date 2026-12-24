@@ -18,19 +18,23 @@ import asyncio
 import ipaddress
 import json
 import socket
+from collections import defaultdict
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
 
 import aiohttp
 from aiohttp.abc import AbstractResolver
+from yarl import URL
 
 FETCH_TIMEOUT = aiohttp.ClientTimeout(total=10)
 MAX_PICTURE = 10 * 1024 * 1024
 MAX_JSON = 2 * 1024 * 1024
-# Replies being read at once, over all players. The wait for a reply to begin
-# is not counted: Volumio's artist art can hang (T49) and would block the rest.
+# Replies being read at once: for one player, so that a stalling one holds up
+# only itself, and in all. The wait for a reply to begin is not counted:
+# Volumio's artist art can hang (T49) and would block the rest.
 MAX_READS = 4
-_reads = asyncio.Semaphore(MAX_READS)
+MAX_READS_TOTAL = 16
+_reads: defaultdict[str, asyncio.Semaphore] = defaultdict(lambda: asyncio.Semaphore(MAX_READS))
+_all_reads = asyncio.Semaphore(MAX_READS_TOTAL)
 
 SVG = "image/svg+xml"
 
@@ -45,14 +49,17 @@ class UpstreamError(Exception):
 
 async def fetch(
     session: aiohttp.ClientSession,
-    url: str,
+    url: str | URL,
     limit: int,
     *,
+    player: str,
     method: str = "GET",
     payload: Any = None,
     timeout: aiohttp.ClientTimeout | None = None,
 ) -> tuple[bytes, str]:
-    """Body and declared media type of a 200 reply of at most `limit` bytes."""
+    """Body and declared media type of a 200 reply of at most `limit` bytes.
+
+    `player` is the base URL of the player it is fetched for."""
     try:
         async with session.request(
             method,
@@ -72,7 +79,7 @@ async def fetch(
             if (resp.content_length or 0) > limit:
                 raise UpstreamError("reply too large")
             body = bytearray()
-            async with _reads:
+            async with _reads[player], _all_reads:
                 while chunk := await resp.content.read(limit + 1 - len(body)):
                     body += chunk
                     if len(body) > limit:
@@ -115,11 +122,11 @@ def picture_type(body: bytes) -> str | None:
 
 
 async def fetch_picture(
-    session: aiohttp.ClientSession, url: str, *, allow_svg: bool = False
+    session: aiohttp.ClientSession, url: str | URL, *, player: str, allow_svg: bool = False
 ) -> tuple[bytes, str]:
     """A picture and its type. An SVG can carry script: a caller that allows
     it must serve it so that it can't run."""
-    body, declared = await fetch(session, url, MAX_PICTURE)
+    body, declared = await fetch(session, url, MAX_PICTURE, player=player)
     kind = picture_type(body)
     if kind is None and allow_svg and declared == SVG:
         kind = SVG
@@ -135,6 +142,21 @@ def _is_public(address: str) -> bool:
     return ipaddress.ip_address(address.partition("%")[0]).is_global
 
 
+def _may_be_public(url: URL) -> bool:
+    """Whether the host aiohttp will connect to can be a public one.
+
+    `url` is parsed as aiohttp does it: the host is in its final spelling.
+    A literal address is decided here, because aiohttp asks no resolver
+    about it; the addresses of a name are checked by PublicResolver.
+    """
+    host = url.raw_host or ""
+    try:
+        return _is_public(host)
+    except ValueError:
+        # A number as the last label is an IPv4 address in another notation.
+        return "." in host and not host.endswith(".local") and not host.rpartition(".")[2].isdigit()
+
+
 def picture_source(albumart: Any, base_url: str) -> str | None:
     """The address Home Assistant may fetch the player's `albumart` from.
 
@@ -147,28 +169,20 @@ def picture_source(albumart: Any, base_url: str) -> str | None:
     if albumart.startswith("/"):
         return f"{base_url}{albumart}"
     try:
-        url = urlsplit(albumart)
-        host, port = url.hostname, url.port
+        url = URL(albumart)
+        if url.scheme not in ("http", "https") or not url.raw_host or url.raw_user is not None:
+            return None
+        if url.origin() == URL(base_url).origin():
+            return f"{base_url}{url.raw_path_qs}"
+        if url.scheme == "http" and url.port != 80:
+            return None
+        if not _may_be_public(url):
+            return None
+        if url.scheme == "http":
+            url = url.with_port(None).with_scheme("https")
+        return str(url)
     except ValueError:
         return None
-    if url.scheme not in ("http", "https") or not host or "@" in url.netloc:
-        return None
-    if f"{url.scheme}://{url.netloc}".lower() == base_url.lower():
-        return f"{base_url}/{albumart[len(base_url):].lstrip('/')}"
-    if url.scheme == "http" and port not in (None, 80):
-        return None
-    try:
-        if not _is_public(host):
-            return None
-    except ValueError:
-        # A name: PublicResolver checks its addresses. A number as the last
-        # label is an IPv4 address in another notation.
-        if "." not in host or host.endswith(".local") or host.rpartition(".")[2].isdigit():
-            return None
-    if url.scheme == "https":
-        return albumart
-    netloc = url.netloc.removesuffix(":80")
-    return urlunsplit(("https", netloc, url.path, url.query, ""))
 
 
 class PublicResolver(AbstractResolver):
@@ -191,9 +205,11 @@ class PublicResolver(AbstractResolver):
         await self._inner.close()
 
 
-async def fetch_public_picture(url: str) -> tuple[bytes, str]:
-    """A raster picture from a public host. `url` comes from picture_source,
-    which refused addresses that aren't public; names are checked here."""
+async def fetch_public_picture(url: str, *, player: str) -> tuple[bytes, str]:
+    """A raster picture from a public host."""
+    target = URL(url)
+    if not _may_be_public(target):
+        raise UpstreamError("not a public address")
     connector = aiohttp.TCPConnector(resolver=PublicResolver())
     async with aiohttp.ClientSession(connector=connector) as session:
-        return await fetch_picture(session, url)
+        return await fetch_picture(session, target, player=player)

@@ -108,6 +108,31 @@ timed("starting player: of several songs to play now, only the newest is sent", 
   await adapter.disconnect();
 });
 
+timed("starting player: after a stop no held song starts", async () => {
+  const { adapter, socket } = await connected();
+  const calls = [adapter.call("replace_and_play", { uri: "a" }), adapter.call("queue_add", { uri: "b" })];
+  await adapter.stop();
+  socket.receive("pushMyCollectionStats", { songs: 1 });
+  assert.deepEqual((await Promise.all(calls)).map((r) => r.response.success), [false, true]);
+  assert.ok(!socket.events.includes("replaceAndPlay"));
+  await adapter.disconnect();
+});
+
+timed("a Volumio that said \"not yet\" and then nothing: not ready, the request ends unsent", async () => {
+  const { adapter, socket } = await connected();
+  socket.receive("pushMyCollectionStats", "");
+  const answer = adapter.call("queue_add", { uri: "a" });
+  await tick();
+  for (let s = 0; s < 30; s++) {
+    mock.timers.tick(1000);
+    socket.listeners.message({ data: "3" }); // still connected
+    await tick();
+  }
+  assert.equal((await answer).response.success, false);
+  assert.ok(!socket.events.includes("addToQueue"));
+  await adapter.disconnect();
+});
+
 timed("a browse without a URI still sends an object", async () => {
   const { adapter, socket } = await connected();
   socket.receive("pushMyCollectionStats", { songs: 1 });

@@ -347,6 +347,7 @@ export class VolumioAdapter {
     // Has Volumio's MPD plugin started? Asked once per connection (_askStarted).
     this._started = false;
     this._startTimer = null;
+    this._startSaidNo = false;        // it answered "not yet" on this connection
     this._startWaiters = new Set();   // (started) => void, requests held meanwhile
     this._playSeq = 0;                // PLAY_EVENTS so far
 
@@ -445,14 +446,8 @@ export class VolumioAdapter {
     this._queueListeners.clear();
     this._devicesListeners.clear();
 
-    // Reject any pending responses so callers don't hang
-    for (const [key, entries] of this._pendingResponses) {
-      for (const entry of entries) {
-        if (entry.timer) clearTimeout(entry.timer);
-        entry.resolve(null);
-      }
-    }
-    this._pendingResponses.clear();
+    this._endRequests();
+    for (const resolve of this._ackWaiters.splice(0)) resolve();
   }
 
   // ── State ─────────────────────────────────────────────────
@@ -653,7 +648,7 @@ export class VolumioAdapter {
     if (this._searchOut) {
       while (this._searchOut) await this._searchOut;
       // That one was given up, and the socket with it: this one goes out on the next.
-      if (!this._handshakeComplete) {
+      if (!this._handshakeComplete && !this._shuttingDown) {
         await new Promise((resolve) => {
           this._ackWaiters.push(resolve);
           setTimeout(resolve, RESPONSE_TIMEOUT_MS);
@@ -1408,10 +1403,6 @@ export class VolumioAdapter {
   }
 
   _onHandshakeAck() {
-    // What was asked on the previous socket is never answered on this one.
-    for (const key of [...this._pendingResponses.keys()]) {
-      while (this._pendingResponses.has(key)) this._resolvePending(key, null);
-    }
     this._handshakeComplete = true;
     for (const resolve of this._ackWaiters.splice(0)) resolve();
     this._verifyPending = false; // T70-T: a new socket, alive now
@@ -1447,6 +1438,7 @@ export class VolumioAdapter {
     this._emit("getState");
     this._emit("getBrowseSources");
     this._endStart(false); // a new connection may be a Volumio that was just restarted
+    this._startSaidNo = false;
     this._askStarted();
     // T70-W round 2: after a reconnect the stale mark lifts only with a pushState: bound the wait.
     this._afterCloseDelay = null;
@@ -1484,9 +1476,6 @@ export class VolumioAdapter {
         break;
       case "pushMyCollectionStats":
         this._onStartAnswer(data);
-        break;
-      case "pushToastMessage":
-        this._onPushToast(data);
         break;
       case "pushMethod":
         this._resolvePending("callMethod", data);
@@ -1555,7 +1544,9 @@ export class VolumioAdapter {
   /**
    * Volumio sends pushBrowseLibrary for BOTH browse and search emits.
    * Route by content: search responses carry navigation.isSearchResult =
-   * true, browse responses the request's ref (see _browse).
+   * true, browse responses the request's ref (see _browse). A list Volumio
+   * can't open gets no answer, only an error message to every client that
+   * doesn't say which list: that request ends at LIST_ANSWER_MS.
    */
   _onPushBrowseLibrary(data) {
     if (data?.navigation?.isSearchResult) {
@@ -1569,21 +1560,17 @@ export class VolumioAdapter {
     this._resolvePending("browseLibrary:browse", page, ref);
   }
 
-  /** A list Volumio can't open is only answered with an error message to every client, without saying which. */
-  _onPushToast(toast) {
-    const key = "browseLibrary:browse";
-    if (toast?.type === "error" && this._pendingResponses.get(key)?.length === 1) this._resolvePending(key, null);
-  }
-
   // ── Volumio still starting ────────────────────────────────
 
   /**
    * getMyCollectionStats is the one question about MPD that is safe at any time: Volumio answers ""
    * until its MPD connection is up, then counts. Sent with the first requests of a connection, so on
-   * a running player the answer is there before a list is asked for.
+   * a running player the answer is there before a list is asked for. No answer means a Volumio that
+   * can't say, unless it already said "".
    */
   _askStarted() {
-    this._startTimer = setTimeout(() => this._endStart(true), START_SILENT_MS);
+    this._startTimer = setTimeout(
+      () => (this._startSaidNo ? this._askStarted() : this._endStart(true)), START_SILENT_MS);
     this._send("getMyCollectionStats");
   }
 
@@ -1593,6 +1580,7 @@ export class VolumioAdapter {
       this._endStart(true);
       return;
     }
+    this._startSaidNo = true;
     clearTimeout(this._startTimer);
     this._startTimer = setTimeout(() => this._askStarted(), START_ASK_MS);
   }
@@ -1605,6 +1593,14 @@ export class VolumioAdapter {
     const waiters = [...this._startWaiters];
     this._startWaiters.clear();
     for (const settle of waiters) settle(started);
+  }
+
+  /** The connection is gone: what was asked on it is never answered. */
+  _endRequests() {
+    this._endStart(false);
+    for (const key of [...this._pendingResponses.keys()]) {
+      while (this._pendingResponses.has(key)) this._resolvePending(key, null);
+    }
   }
 
   /** Resolves true once MUSIC_EVENTS may be sent, false when the connection ends or it takes too long. */
@@ -1629,6 +1625,7 @@ export class VolumioAdapter {
    * callers use this to surface failures via _fireAndAck.
    */
   async _emit(event, data) {
+    if (event === "stop") this._playSeq += 1; // no held song starts after it
     if (MUSIC_EVENTS.has(event) && !this._started) {
       const play = PLAY_EVENTS.has(event) ? (this._playSeq += 1) : 0;
       if (!(await this._awaitStarted()) || (play && play !== this._playSeq)) return false;
@@ -1802,7 +1799,7 @@ export class VolumioAdapter {
     this._wt(`connection lost${reconnectIn === undefined ? "" : ` (reconnect in ${reconnectIn}ms wanted)`}`);
 
     this._handshakeComplete = false;
-    this._endStart(false);
+    this._endRequests();
     this._stopPingLoop();
     this._clearProbe();
     // T70-W: the last state stays on screen, marked stale until a fresh pushState. T70-T (T7): it
@@ -2178,7 +2175,7 @@ export class VolumioAdapter {
     this._ws = null;
     this._replacedWs = ws; // T70-L round 2: its late session close still counts (_onReplacedClose)
     this._handshakeComplete = false;
-    this._endStart(false);
+    this._endRequests();
     this._stopPingLoop();
     this._setStale(true);
     this._verifyPending = true; // T70-T (P2): cleared by the new socket's handshake

@@ -106,18 +106,13 @@ timed("browse: a list nobody asked for is no answer once this Volumio has return
   await adapter.disconnect();
 });
 
-timed("browse: Volumio's error message ends the open request, when there is only one", async () => {
+timed("browse: an error message that names no list ends none", async () => {
   const { adapter, socket } = await connected();
   const a = adapter.call("browse", { uri: "a" });
   await tick();
-  socket.receive("pushToastMessage", { type: "success", title: "t" });
-  const b = adapter.call("browse", { uri: "b" });
-  await tick();
   socket.receive("pushToastMessage", { type: "error", title: "t" });
-  socket.receive("pushBrowseLibrary", page("b", socket.of("browseLibrary")[1].ref));
-  assert.equal(first(await b), "b");
-  socket.receive("pushToastMessage", { type: "error", title: "t" });
-  assert.equal((await a).missed, true);
+  socket.receive("pushBrowseLibrary", page("a", socket.of("browseLibrary")[0].ref));
+  assert.equal(first(await a), "a");
   await adapter.disconnect();
 });
 
@@ -158,15 +153,30 @@ timed("search: given up after 60 s, the socket is replaced, and the search that 
   await adapter.disconnect();
 });
 
-timed("connection lost: open requests end, and don't hold up the next ones", async () => {
+timed("adapter closed: open and waiting requests end at once", async () => {
+  const { adapter } = await connected();
+  let ended = 0;
+  for (const [service, data] of [["browse", { uri: "a" }], ["search", { query: "a" }], ["search", { query: "b" }]]) {
+    adapter.call(service, data).then(() => { ended += 1; });
+  }
+  await tick();
+  await adapter.disconnect();
+  await tick();
+  assert.equal(ended, 3);
+});
+
+timed("connection lost: open requests end at once, and don't hold up the next ones", async () => {
   const { adapter, socket } = await connected();
   const open = [adapter.call("search", { query: "a" }), adapter.call("browse", { uri: "a" })];
+  let ended = 0;
+  for (const call of open) call.then((r) => { ended += r.missed; });
   await tick();
   socket.readyState = 3;
   socket.listeners.close({ code: 1006 });
+  await tick();
+  assert.equal(ended, 2);
   mock.timers.tick(5000);
   FakeSocket.last.listeners.message({ data: "40" });
-  assert.deepEqual((await Promise.all(open)).map((r) => r.missed), [true, true]);
   FakeSocket.last.receive("pushMyCollectionStats", { songs: 1 });
   adapter.call("search", { query: "b" });
   await tick();
@@ -219,6 +229,31 @@ timed("panel: no answer isn't an empty list", async () => {
   p.asked[1].answer({ response: { results: [], missed: true } }); // as Home Assistant's service says it
   await tick();
   assert.equal(p._shownListNote(), "missed");
+});
+
+timed("panel: the same search again keeps its loading state until its own answer", async () => {
+  const p = panel();
+  p._onSearch({ detail: { query: "abc" } });
+  p._onSearch({ detail: { query: "abc" } });
+  p.asked[0].answer({ response: {}, missed: true }); // the newer one took its place
+  await tick();
+  assert.deepEqual([p._searchLoading, p._searchResults], [true, null]);
+  p.asked[1].answer({ response: found("a") });
+  await tick();
+  assert.equal(p._searchLoading, false);
+  assert.equal(p._searchResults.navigation.lists[0].items[0].uri, "a");
+});
+
+timed("panel: a song that couldn't be sent to play says so, one a newer choice replaced doesn't", async () => {
+  const p = panel();
+  p._onAlbumPlay({ detail: { uri: "a" } });
+  p._onAlbumPlay({ detail: { uri: "b" } });
+  p.asked[0].answer({ response: { success: false } });
+  await tick();
+  assert.ok(!p._toastMessage);
+  p.asked[1].answer({ response: { success: false } });
+  await tick();
+  assert.equal(p._toastMessage, "Failed to play");
 });
 
 timed("panel: an answer to a list the user left isn't shown", async () => {

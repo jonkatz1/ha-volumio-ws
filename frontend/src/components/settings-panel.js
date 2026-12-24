@@ -16,6 +16,10 @@ import { iconDark } from "../assets/branding/index.js";
 import { cloudState, cloudStateLabel, cloudDotClass, dashboardLink, isLinked, pairAllowed, pairBlockedMessage, STALE_PAIR_MESSAGE } from "../utils/cloud-labels.js";
 import { PairDraft } from "../utils/pair-draft.js";
 
+// Volumio serves only the active interface: while that is LitGUI, no address leads to Volumio's own settings.
+const VOLUMIO_HINT =
+  'If that opens LitGUI again, first choose another interface under "Switch active interface" above, and switch back afterwards.';
+
 class VolumioSettingsPanel extends LitElement {
   static get properties() {
     return {
@@ -493,7 +497,7 @@ class VolumioSettingsPanel extends LitElement {
           ${this._waitsForCode() && this._framed() ? html`
             <div class="setting-desc pair-framed">Pairing is off while LitGUI is shown inside another page. <a class="cloud-link" href=${window.location.href} target="_blank" rel="noopener noreferrer">Open LitGUI in its own tab</a> to enter the code.</div>
           ` : this._waitsForCode() && this.cloudStatus.linkOpen === false ? html`
-            <div class="setting-desc link-closed">Linking is off. To link this player to your account, open <a class="cloud-link" href="${this.aboutInfo.volumioUrl || ""}/plugin/user_interface-litgui" target="_blank" rel="noopener noreferrer">LitGUI's settings in Volumio</a>, choose "Allow linking for 10 minutes" and come back here with the pairing code from your dashboard.</div>
+            <div class="setting-desc link-closed">Linking is off. To link this player to your account, open <a class="cloud-link" href="${this.aboutInfo.volumioUrl || ""}/plugin/user_interface-litgui" target="_blank" rel="noopener noreferrer">LitGUI's settings in Volumio</a>, choose "Allow linking for 10 minutes" and come back here with the pairing code from your dashboard. ${VOLUMIO_HINT}</div>
           ` : this._waitsForCode() ? html`
             <div class="setting-row">
               <input
@@ -619,12 +623,12 @@ class VolumioSettingsPanel extends LitElement {
     const { name, deviceId } = this.cloudStatus;
     return html`
       <div class="setting-desc linked-as">On the dashboard: ${name ? html`"${name}", ` : ""}ID ${deviceId}</div>
-      <div class="setting-desc linked-hint">Not on your dashboard? Then this player is linked to someone else's account: uninstall LitGUI in Volumio → Plugins, install it again and link it to yours. To end your own link, remove the player on the dashboard.</div>
+      <div class="setting-desc linked-hint">Not on your dashboard? Then this player is linked to someone else's account: uninstall LitGUI in Volumio → Plugins, install it again and link it to yours. ${VOLUMIO_HINT} To end your own link, remove the player on the dashboard.</div>
     `;
   }
 
   _waitsForCode() {
-    return this._cloudState() === "idle" || this._cloudState() === "error";
+    return !isLinked(this.cloudStatus) && (this._cloudState() === "idle" || this._cloudState() === "error");
   }
 
   // A page around this one can hide it and take the user's clicks and typing, so no code is entered

@@ -2,6 +2,6 @@
   "name": "LitGUI for Volumio",
   "render_readme": true,
   "domains": ["media_player", "sensor"],
-  "homeassistant": "2024.7.0",
+  "homeassistant": "2024.12.0",
   "iot_class": "local_push"
 }

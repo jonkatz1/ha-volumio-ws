@@ -3,7 +3,7 @@
 A beautiful, audiophile-grade alternative UI for Volumio, available two ways: as a **Home Assistant integration** that brings Volumio's full feature set into your HA sidebar, and as a **standalone Volumio plugin** that runs directly on your Volumio device. Both share the same polished player UI; pick whichever fits how you listen.
 
 [![HACS Custom](https://img.shields.io/badge/HACS-Custom-orange.svg)](https://github.com/hacs/integration)
-[![Home Assistant](https://img.shields.io/badge/HA-2024.7%2B-blue.svg)](https://www.home-assistant.io/)
+[![Home Assistant](https://img.shields.io/badge/HA-2024.12%2B-blue.svg)](https://www.home-assistant.io/)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
 ## What It Does
@@ -16,7 +16,7 @@ It runs alongside the built-in integration (different domain: `volumio_ws`) so y
 
 Prefer to run LitGUI directly on your Volumio device, no Home Assistant required? The standalone plugin serves the same UI on its own port (`7777`), alongside Volumio's default interface. You can also set it as your default UI in Volumio's Appearance settings.
 
-It works on **Volumio 3 and 4**, on any hardware.
+Use at home works on **Volumio 3 and 4**, on any hardware. Remote access and the AI features need **Volumio 4**.
 
 **Install (available now):**
 
@@ -28,7 +28,7 @@ curl -sSL https://litgui.com/install.sh | bash
 
 Then enable it in **Settings → Plugins → Installed Plugins → LitGUI** (toggle on), and open `http://<your-volumio>:7777`.
 
-**Remote access (optional):** get a pairing code on your LitGUI dashboard and enter it in LitGUI under Settings, within an hour after installing. Later, first choose "Allow linking for 10 minutes" on LitGUI's settings page in Volumio. Uninstalling the plugin ends remote access and forgets the pairing; remove the old entry on your dashboard.
+**Remote access (optional, Volumio 4):** get a pairing code on your LitGUI dashboard and enter it in LitGUI under Settings, within an hour after installing. Later, first choose "Allow linking for 10 minutes" on LitGUI's settings page in Volumio. Uninstalling the plugin ends remote access and forgets the pairing; remove the old entry on your dashboard.
 
 A Volumio plugin store listing (beta channel) is on the way.
 
@@ -170,7 +170,7 @@ automation:
 
 ## Requirements
 
-- **Home Assistant** 2024.7.0 or later
+- **Home Assistant** 2024.12.0 or later
 - **Volumio 3** (any hardware — Raspberry Pi, x86, Tinkerboard, etc.)
 - Network access from HA to your Volumio device(s) on port 3000
 

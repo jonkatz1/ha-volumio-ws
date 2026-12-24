@@ -150,7 +150,7 @@ before(async () => {
   fs.mkdirSync(pairDir);
   controller.statusFile = statusFile;
   controller.pairDir = pairDir;
-  controller.linkWindow = new LinkWindow({ openFile: path.join(scratch, "no-hour") });
+  controller.linkWindow = new LinkWindow({ openFile: path.join(scratch, "no-hour"), offFile: path.join(scratch, "linking-off") });
   controller.linkWindow.open();
   apiBaseFile = path.join(scratch, "fixture-api-base");
   fs.writeFileSync(apiBaseFile, "https://preview.example \nignored\n");
@@ -492,6 +492,23 @@ test("pair: what travels over the network doesn't show the code and is no use to
   }
 });
 
+test("pair: a linked player takes no code, whatever its tunnel does; the switch doesn't open either", async () => {
+  try {
+    for (const state of ["error", "idle"]) {
+      fs.writeFileSync(statusFile, JSON.stringify({ state, detail: "tunnel process exited", origin: "https://preview.example", claimed: true }));
+      controller.linkWindow.open();
+      const r = await pair("localhost");
+      assert.equal(r.status, 409, r.body);
+      assert.deepEqual(pairDirEntries(), []);
+      assert.equal(JSON.parse((await request({ urlPath: "/api/cloud", host: "localhost" })).body).linkOpen, false);
+      assert.equal(controller.linkWindow.secondsLeft({ state: "idle" }), 0, "a link closes it");
+    }
+  } finally {
+    controller.linkWindow.open();
+    setStatus(null);
+  }
+});
+
 test("pair: only while linking is open -> 409 closed otherwise; the page is told", async () => {
   setStatus("idle");
   try {
@@ -529,20 +546,33 @@ test("the switch on Volumio's settings page: on for 10 minutes, off again, none 
     controller.linkWindow.close();
     let [button] = (await section()).content;
     assert.equal(button.label, "Allow linking for 10 minutes");
-    assert.deepEqual(button.onClick, { type: "plugin", endpoint: "user_interface/litgui", method: "toggleLinking", data: [] });
-    await controller.toggleLinking();
+    assert.deepEqual(button.onClick, { type: "plugin", endpoint: "user_interface/litgui", method: "setLinking", data: { open: true } });
+    const on = button.onClick.data;
+    await controller.setLinking(on);
     assert.ok(controller.linkWindow.secondsLeft({ state: "idle" }) > 590);
     assert.equal(pushed[0][0], "pushUiConfig");
     [button] = pushed[0][1].sections[1].content;
     assert.equal(button.label, "Stop allowing linking");
     assert.equal(button.description, "Linking is allowed for 10 more minutes.");
-    await controller.toggleLinking();
+    await controller.setLinking(button.onClick.data);
     assert.equal(controller.linkWindow.secondsLeft({ state: "idle" }), 0);
     assert.deepEqual(toasts, ["Linking to LitGUI Cloud is open for 10 minutes.", "Linking is off."]);
     controller.commandRouter.broadcastToastMessage = () => { throw new Error("no toasts"); };
-    await controller.toggleLinking();
+    await controller.setLinking(on);
     assert.ok(controller.linkWindow.secondsLeft({ state: "idle" }) > 590, "on, message or not");
+    controller.commandRouter.broadcastToastMessage = (...a) => toasts.push(a[2]);
+    toasts.length = 0;
+    await controller.setLinking(on);
+    assert.ok(controller.linkWindow.secondsLeft({ state: "idle" }) > 590, "tapped twice: still on");
+    for (let i = 0; i < 2; i++) await controller.setLinking({ open: false });
+    assert.equal(controller.linkWindow.secondsLeft({ state: "idle" }), 0, "tapped twice: still off");
+    for (const nothing of [undefined, [], {}, { open: "true" }]) await controller.setLinking(nothing);
+    assert.equal(controller.linkWindow.secondsLeft({ state: "idle" }), 0);
     setStatus("running");
+    toasts.length = 0;
+    await controller.setLinking(on); // a page from before the link
+    assert.deepEqual(toasts, []);
+    assert.equal(controller.linkWindow.secondsLeft({ state: "idle" }), 0);
     const linked = await section();
     assert.deepEqual(linked.content, []);
     assert.match(linked.description, /This player is linked/);
@@ -598,7 +628,10 @@ function windowAt(file = null) {
   fs.writeFileSync(bootIdFile, "11111111-2222-3333-4444-555555555555\n");
   if (file === null) fs.rmSync(openFile, { force: true });
   else fs.writeFileSync(openFile, file);
-  return [new LinkWindow({ openFile, bootIdFile, uptime: () => clock.up, now: () => clock.wall }), clock, bootIdFile, openFile];
+  const offFile = path.join(scratch, "linking-off-unit");
+  fs.rmSync(offFile, { force: true });
+  const start = () => new LinkWindow({ openFile, bootIdFile, offFile, uptime: () => clock.up, now: () => clock.wall });
+  return [start(), clock, bootIdFile, openFile, start];
 }
 const idle = { state: "idle", detail: "waiting for pairing code" };
 const BOOT = "11111111-2222-3333-4444-555555555555";
@@ -617,10 +650,28 @@ test("linking: closed by default; the installer's hour ends by itself and never 
   for (const bad of ["", "x", `${BOOT} 99999999999999\n`, `${BOOT} -5\n`, `${BOOT} 5000`]) assert.equal(windowAt(bad)[0].secondsLeft(idle), 0, bad);
 });
 
-test("linking: the switch is 10 minutes, ends with a link, and off means off for hours already running", () => {
-  const [w, clock, , openFile] = windowAt(`${BOOT} ${1000 + HOUR}\n`);
+test("linking: switched off by hand stays off over a restart and an update, until the player was linked", async () => {
+  let [w, clock, , openFile, start] = windowAt(`${BOOT} ${1000 + HOUR}\n`);
   w.close();
   assert.equal(w.secondsLeft(idle), 0);
+  w = start();
+  assert.equal(w.secondsLeft(idle), 0, "Volumio restarted");
+  fs.writeFileSync(openFile, `${BOOT} ${clock.up + HOUR}\n`);
+  w = start();
+  assert.equal(w.secondsLeft(idle), 0, "updated");
+  w.open();
+  assert.equal(w.secondsLeft(idle), 600, "the switch still works");
+  clock.pass(600);
+  assert.equal(w.secondsLeft(idle), 0, "and goes back to off");
+  assert.equal(w.secondsLeft({ state: "waiting-tunnel" }), 0);
+  const unlinked = { state: "idle", detail: "access revoked -- enter a new pairing code", writtenAt: clock.wall };
+  assert.equal(w.secondsLeft(unlinked), HOUR);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(start().secondsLeft(unlinked), HOUR);
+});
+
+test("linking: the switch is 10 minutes and ends with a link; the installer opens it again", () => {
+  const [w, clock, , openFile] = windowAt();
   w.open();
   assert.equal(w.secondsLeft(idle), 600);
   clock.pass(600);

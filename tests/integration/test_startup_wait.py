@@ -190,6 +190,29 @@ class Waiting(Base):
         self.assertEqual(self.events.count("getMyCollectionStats"), 1)
         self.assertEqual(self.events[-1], "addToQueue")
 
+    async def test_silence_after_not_yet_is_not_ready(self):
+        await self.coordinator.async_connect()
+        await asyncio.sleep(0.02)  # Volumio said ""
+        self.stats = None
+        co.START_WAIT = 0.4
+        self.assertFalse((await self.coordinator.async_add_to_queue(SONG))["success"])
+        self.assertNotIn("addToQueue", self.events)
+        self.stats = {"songs": 1}
+        self.assertTrue((await self.coordinator.async_add_to_queue(SONG))["success"])
+
+    async def test_nothing_held_plays_after_a_stop(self):
+        await self.coordinator.async_connect()
+        play, add = (
+            asyncio.create_task(call)
+            for call in (self.coordinator.async_emit("replaceAndPlay", SONG), self.coordinator.async_emit("addToQueue", SONG))
+        )
+        await asyncio.sleep(0.02)
+        await self.coordinator.async_emit("stop")
+        self.stats = {"songs": 1}
+        self.assertEqual(await asyncio.gather(play, add), [False, True])
+        self.assertNotIn("replaceAndPlay", self.events)
+        self.assertTrue(await self.coordinator.async_emit("replaceAndPlay", SONG))
+
     async def test_browse_without_uri(self):
         self.stats = {"songs": 1}
         await self.coordinator.async_connect()
@@ -266,20 +289,35 @@ class Late(Waiting):
         await self.push("b", ref=self.data[-1][1]["ref"])
         self.assertEqual((await b)["navigation"]["lists"][0]["items"], [{"uri": "b"}])
 
-    async def test_error_message_ends_the_only_open_list(self):
-        co.LIST_ANSWER = 5
+    async def test_an_error_message_that_names_no_list_ends_none(self):
         a = asyncio.create_task(self.coordinator.async_browse("a"))
         await asyncio.sleep(0.05)
-        for kind in ("success", "error"):
-            self.assertFalse(a.done())
-            await self.ws.send_str("42" + json.dumps(["pushToastMessage", {"type": kind}]))
-            await asyncio.sleep(0.05)
-        self.assertTrue(a.done())
-        self.assertIsNone(await a)
+        await self.ws.send_str("42" + json.dumps(["pushToastMessage", {"type": "error"}]))
+        await self.push("a", ref=self.data[-1][1]["ref"])
+        self.assertEqual((await a)["navigation"]["lists"][0]["items"], [{"uri": "a"}])
+
+    async def test_open_requests_end_with_the_connection(self):
+        co.LIST_ANSWER = 5
+        c = self.coordinator
+        calls = [asyncio.create_task(call) for call in (c.async_browse("a"), c.async_list_playlists(), c.async_search("never"))]
+        await asyncio.sleep(0.1)
+        await c.async_disconnect()
+        done, _ = await asyncio.wait(calls, timeout=0.5)
+        self.assertEqual(len(done), 3)
+        self.assertEqual([call.result() for call in calls], [None, [], None])
+
+    async def test_a_cancelled_search_stops(self):
+        call = asyncio.create_task(self.coordinator.async_search("never"))
+        await asyncio.sleep(0.05)
+        [search] = self.coordinator._searches
+        call.cancel()
+        await asyncio.wait([call, search], timeout=0.5)
+        self.assertTrue(call.cancelled() and search.cancelled())
 
     # (the tests of Waiting ran already)
     test_running_player = test_starting_player = test_mpd_never_starts = None
     test_question_never_answered = test_connection_lost_while_waiting = test_browse_without_uri = None
+    test_silence_after_not_yet_is_not_ready = test_nothing_held_plays_after_a_stop = None
 
 
 DIRS = [d for d in os.environ.get("LITGUI_VOLUMIO_DIRS", "").split(";") if d]

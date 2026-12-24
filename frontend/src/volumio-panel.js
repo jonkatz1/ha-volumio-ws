@@ -705,6 +705,7 @@ class VolumioPanel extends LitElement {
     this._searchResults = null;
     this._searchLoading = false;
     this._listAsks = {};   // list -> number of its newest request (_askList)
+    this._playAsks = 0;    // see _playNow
     this._listNotes = {};  // list -> "working" / "missed"
     this._searchQuery = "";
     this._searchTrail = []; // [{title, uri}] — navigation chain from search
@@ -990,6 +991,18 @@ class VolumioPanel extends LitElement {
     const result = await this._adapter.call(service, data);
     if (result?.response?.success === false) throw new Error(`${service} not sent`);
     return result;
+  }
+
+  /** Replace what plays. A song not sent because a newer one was chosen meanwhile is no failure. */
+  async _playNow(service, data) {
+    const ask = (this._playAsks += 1);
+    try {
+      await this._callService(service, data);
+      this._refreshQueue();
+    } catch (err) {
+      console.error(`[volumio-panel] ${service} failed:`, err);
+      if (ask === this._playAsks) this._showToast("Failed to play");
+    }
   }
 
   /**
@@ -2485,13 +2498,7 @@ class VolumioPanel extends LitElement {
   }
 
   async _onPlaylistPlay(e) {
-    const { name } = e.detail;
-    try {
-      await this._callService("playlist_play", { name });
-      this._refreshQueue();
-    } catch (err) {
-      console.error("[volumio-panel] Play playlist failed:", err);
-    }
+    await this._playNow("playlist_play", { name: e.detail.name });
   }
 
   async _onPlaylistEnqueue(e) {
@@ -2806,18 +2813,13 @@ class VolumioPanel extends LitElement {
 
   async _onBrowseItemPlay(e) {
     const item = e.detail;
-    try {
-      await this._callService("replace_and_play", {
-        uri: item.uri,
-        title: item.title || "",
-        service: item.service || "",
-        artist: item.artist || "",
-        albumart: item.albumart || "",
-      });
-      this._refreshQueue();
-    } catch (err) {
-      console.error("[volumio-panel] Play failed:", err);
-    }
+    await this._playNow("replace_and_play", {
+      uri: item.uri,
+      title: item.title || "",
+      service: item.service || "",
+      artist: item.artist || "",
+      albumart: item.albumart || "",
+    });
   }
 
   async _onTrackPlay(e) {
@@ -2836,7 +2838,7 @@ class VolumioPanel extends LitElement {
         this._refreshQueue();
         this._showToast("Added to queue");
       } else {
-        await this._callService("replace_and_play", {
+        await this._playNow("replace_and_play", {
           uri: item.uri,
           title: item.title || "",
           service: item.service || "",
@@ -2845,25 +2847,18 @@ class VolumioPanel extends LitElement {
           albumart: item.albumart || "",
           type: item.type || "song",
         });
-        this._refreshQueue();
       }
     } catch (err) {
-      console.error("[volumio-panel] Track play failed:", err);
-      if (action === "add_to_queue") this._showToast("Failed to add to queue");
+      console.error("[volumio-panel] Track add failed:", err);
+      this._showToast("Failed to add to queue");
     }
   }
 
   async _onAlbumPlay(e) {
-    const { uri } = e.detail;
-    try {
-      await this._callService("replace_and_play", {
-        uri,
-        service: this._browseContext?.service || "",
-      });
-      this._refreshQueue();
-    } catch (err) {
-      console.error("[volumio-panel] Album play failed:", err);
-    }
+    await this._playNow("replace_and_play", {
+      uri: e.detail.uri,
+      service: this._browseContext?.service || "",
+    });
   }
 
   async _onAlbumAddQueue(e) {
@@ -2934,7 +2929,7 @@ class VolumioPanel extends LitElement {
           service: s.source,
         };
         await this._callService("queue_clear", {});
-        await this._callService("replace_and_play", currentTrack);
+        await this._playNow("replace_and_play", currentTrack);
       } else {
         await this._callService("queue_clear", {});
       }
@@ -3180,12 +3175,11 @@ class VolumioPanel extends LitElement {
       switch (action) {
         case "play":
           if (item.context === "playlist" && item.title) {
-            await this._callService("playlist_play", { name: item.title });
-            this._refreshQueue();
+            await this._playNow("playlist_play", { name: item.title });
           } else if (item.context === "queue" && item.index != null) {
             await this._callService("queue_play_index", { index: item.index });
           } else {
-            await this._callService("replace_and_play", {
+            await this._playNow("replace_and_play", {
               uri: item.uri,
               title: item.title || "",
               service: item.service || "",
@@ -3194,7 +3188,6 @@ class VolumioPanel extends LitElement {
               albumart: item.albumart || "",
               type: item.type || "song",
             });
-            this._refreshQueue();
           }
           break;
 
@@ -3491,28 +3484,16 @@ class VolumioPanel extends LitElement {
 
     try {
       const result = await this._askList("search", "search", { query });
-      // Stale-response guard: between firing the search and the response
-      // landing, the user may have cleared search, navigated to a detail/
-      // browse view, or started a different search. Only commit results if
-      // this is still the active query. Prevents a late response (or a
-      // response for a superseded query) from clobbering the current view.
-      if (!result || this._searchQuery !== query) {
-        return;
-      }
-      this._searchResults = result?.response || result || null;
+      // Null: a newer search, of the same words perhaps, has its own loading
+      // state. Another query: the user closed the search or opened something.
+      if (!result || this._searchQuery !== query) return;
+      this._searchResults = result.response || result;
     } catch (err) {
       console.error("[volumio-panel] Search failed:", err);
-      // Only surface the failure if this query is still active.
-      if (this._searchQuery === query) {
-        this._searchResults = null;
-      }
-    } finally {
-      // Clear the loading flag only if we're still on this query — a newer
-      // search will manage its own loading state.
-      if (this._searchQuery === query) {
-        this._searchLoading = false;
-      }
+      if (this._searchQuery !== query) return;
+      this._searchResults = null;
     }
+    this._searchLoading = false;
   }
 
   _onSearchClear() {
