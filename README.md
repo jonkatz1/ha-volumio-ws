@@ -18,7 +18,7 @@ Prefer to run LitGUI directly on your Volumio device, no Home Assistant required
 
 Use at home works on **Volumio 3 and 4**, on any hardware. Remote access needs **Volumio 4**.
 
-**Install (available now):**
+**Install:**
 
 SSH into your Volumio device and run:
 

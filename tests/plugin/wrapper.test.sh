@@ -1998,6 +1998,7 @@ case_download_failure_cleans_temp() {
   ) >> "$T/wrapper.log" 2>&1
   check "exit 1 on a failed download" test $? = 1
   check "partial temp file removed" test -z "$(ls -A "$T/state/bin")"
+  check "says why and that it goes on" test "$(status_get state)|$(status_get detail)" = "error|no internet connection, or the download server can't be reached; the player keeps trying"
 }
 
 case_logs_carry_no_bodies() {

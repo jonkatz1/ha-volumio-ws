@@ -691,6 +691,8 @@ ensure_cloudflared() {
   if ! curl -fsSL --connect-timeout "$HTTP_CONNECT_TIMEOUT" --max-time 600 "$CF_URL" -o "$tmp"; then
     rm -f "$tmp"
     log "ERROR: cloudflared download failed"
+    # shown on LitGUI's page until systemd's next start, 10 s later
+    status_write error "no internet connection, or the download server can't be reached; the player keeps trying"
     exit 1
   fi
   if ! verify "$tmp"; then

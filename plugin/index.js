@@ -606,7 +606,7 @@ ControllerLitGUI.prototype._startExpress = function () {
       res.status(409).json({ error: 'pairing unavailable', state: state });
     };
     var body = req.body || {};
-    var refused = self.pairKey ? self._pairRefusal(self._readStatus(), body.origin) : 'starting';
+    var refused = self._pairRefusal(self._readStatus(), body.origin) || (self.pairKey ? null : 'starting');
     if (refused) return refuse(refused);
     if (typeof body.sealed !== 'string' || body.sealed.length !== SEALED_LENGTH) {
       return res.status(400).json({ error: 'invalid code' });
@@ -678,7 +678,7 @@ ControllerLitGUI.prototype._startExpress = function () {
       // or not an https origin.
       status.apiBase = readApiBase(self.apiBaseFile);
       // Whether the page may take a pairing code now, and the key to encrypt it to.
-      status.linkOpen = self.linkWindow.secondsLeft(status) > 0;
+      status.linkOpen = self.linkWindow.secondsLeft(status) > 0 && linking.waitsForCode(status);
       status.pairKey = self.pairKey ? self.pairKey.modulus : null;
       delete status.unlinked; // for linkOpen only
     }

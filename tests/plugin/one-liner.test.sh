@@ -34,7 +34,14 @@ mkdir "$T/src"
 printf '#!/bin/bash\nwhile [ "$1" != -o ]; do shift; done; cp "$T/plugin.zip" "$2"\n' > "$T/bin/curl"
 printf '#!/bin/bash\nexec unzip -q -o "$3" -d "$5"\n' > "$T/bin/miniunzip"
 printf '#!/bin/bash\necho "$1" >> "$T/sudo.log"; cat > /dev/null\n' > "$T/bin/sudo"
-printf '#!/bin/bash\nexec "$NODE" "$@"\n' > "$T/bin/node"
+# (Windows refuses a rename while a virus scanner still reads the new files: try again)
+cat > "$T/bin/node" << 'NODE'
+#!/bin/bash
+if [ "$(uname -o)" = Msys ]; then
+  for _ in {1..20}; do "$NODE" "$@" 2> /dev/null && exit; sleep 0.5; done
+fi
+exec "$NODE" "$@"
+NODE
 printf '#!/bin/bash\necho "${FAKE_UID:-1000}"\n' > "$T/bin/id"
 # A player set to German: stat names the file types in German unless asked for C.
 cat > "$T/bin/stat" << STAT
@@ -89,7 +96,9 @@ check "refused with a plain message, nothing done" eval '[ "$RC" != 0 ] && grep 
 echo "# fresh install"
 run
 check "exit 0" test "$RC" = 0
+[ "$RC" = 0 ] || tail -15 "$T/out.log"
 check "0.2.0 with its modules, and it runs" eval '[ "$(version)" = 0.2.0 ] && serves'
+check "next step: switch it on" eval 'grep -A1 "^Next steps:" "$T/out.log" | grep -q "1\. .*Enable the LitGUI toggle" && ! grep -q vrestart "$T/out.log"'
 check "then the root step, once" test "$(grep -c . "$T/sudo.log")" = 1
 check "nothing left over" no_leftovers
 
@@ -143,6 +152,7 @@ check "and has cleared it" no_leftovers
 
 run
 check "update: exit 0, 0.2.0 runs" eval '[ "$RC" = 0 ] && [ "$(version)" = 0.2.0 ] && serves'
+check "update: next step: restart Volumio" eval 'grep -A1 "^Next steps:" "$T/out.log" | grep -qxF "  1. Restart Volumio: volumio vrestart"'
 check "update: nothing left over" no_leftovers
 run
 check "again: exit 0, 0.2.0 runs" eval '[ "$RC" = 0 ] && serves && no_leftovers'

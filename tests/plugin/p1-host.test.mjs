@@ -875,6 +875,24 @@ test("cloud: only the documented status fields, each of its own type", async () 
   }
 });
 
+test("a player that can't be linked: pair and cloud say so, also without a key (Volumio 3)", async () => {
+  const { pairKey } = controller;
+  controller.pairKey = null;
+  controller.linkWindow.open();
+  try {
+    fs.writeFileSync(statusFile, JSON.stringify({ state: "unsupported", detail: "needs Volumio 4", origin: "" }));
+    assert.equal(JSON.parse((await pair("localhost", "application/json", '{"sealed":"x"}')).body).state, "unsupported");
+    const s = await getCloud();
+    assert.deepEqual([s.state, s.detail, s.linkOpen, s.pairKey], ["unsupported", "needs Volumio 4", false, null]);
+    setStatus("idle"); // the key isn't made yet
+    assert.equal(JSON.parse((await pair("localhost", "application/json", '{"sealed":"x"}')).body).state, "starting");
+    assert.equal((await getCloud()).linkOpen, true);
+  } finally {
+    controller.pairKey = pairKey;
+    setStatus(null);
+  }
+});
+
 test("cloud: a status file over 64 KB is not read", async () => {
   const { readFileSync, readSync } = fs;
   let most = 0;
