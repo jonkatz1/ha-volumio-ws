@@ -100,10 +100,11 @@ function freePort() {
 
 // Raw request so the Host header is exactly what the test says
 // (setHost:false + explicit header, or no Host at all).
-function request({ method = "GET", urlPath, host, contentType, body }) {
+function request({ method = "GET", urlPath, host, contentType, body, origin }) {
   return new Promise((resolve, reject) => {
     const headers = {};
     if (host !== undefined) headers.Host = host;
+    if (origin !== undefined) headers.Origin = origin;
     if (contentType) headers["Content-Type"] = contentType;
     if (body !== undefined) headers["Content-Length"] = Buffer.byteLength(body);
     const req = http.request(
@@ -290,6 +291,27 @@ test("CORS preflight from a rebinding host gets 403, no CORS headers", async () 
   });
   assert.equal(r.statusCode, 403);
   assert.equal(r.headers["access-control-allow-origin"], undefined);
+});
+
+test("only Volumio's own page and this one may call /api from a browser; others are refused unread", async () => {
+  const call = (origin, body = "{not json") =>
+    request({ method: "POST", urlPath: "/api/pair", host: "192.168.1.20:7777", contentType: "application/json", origin, body });
+  for (const origin of ["http://192.168.1.20", "http://192.168.1.20:3000", `http://192.168.1.20:${port}`]) {
+    const r = await call(origin);
+    assert.equal(r.status, 400, origin); // read, and not JSON
+    assert.equal(r.headers["access-control-allow-origin"], origin);
+  }
+  assert.equal((await call(undefined)).status, 400, "not a browser, or this page's own GET");
+  for (const origin of [
+    "http://192.168.1.20:8080", "http://192.168.1.20:32400", "https://192.168.1.20", "https://192.168.1.20:3000",
+    "http://192.168.1.21:3000", "http://evil.example", "null", "", "file://", "http://192.168.1.20:3000/x",
+  ]) {
+    for (const r of [await call(origin), await request({ urlPath: "/api/cloud", host: "192.168.1.20:7777", origin })]) {
+      if (origin === "") continue; // same as none
+      assert.equal(r.status, 403, origin);
+      assert.equal(r.headers["access-control-allow-origin"], undefined);
+    }
+  }
 });
 
 test("CORS reflects a cross-port IPv6 same-host origin", async () => {

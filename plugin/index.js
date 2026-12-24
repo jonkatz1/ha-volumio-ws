@@ -442,35 +442,28 @@ ControllerLitGUI.prototype._startExpress = function () {
     res.status(403).json({ error: 'forbidden host' });
   });
 
-  // Parse JSON request bodies for the cloud API routes below. Mounted
-  // before the routes (which read req.body) and before the SPA fallback.
-  // Round 6: bodies are small (pair codes, taps); 4 KiB bounds /api/tap like the Worker's cap.
-  app.use(express.json({ limit: '4kb' }));
-
-  // CORS for the /api routes. The same ui dir is also served by
-  // Volumio's :3000, so a page from that origin must be able to call
-  // these routes cross-origin — whether the machine was reached by IP
-  // or mDNS name. Security scope: /api/pair is a write endpoint, so
-  // Allow-Origin is deliberately reflected-with-validation — the
-  // origin's hostname must equal the hostname this request was
-  // addressed to (same machine, any port) — and never '*'. Disallowed
-  // or unparseable origins fall through with no CORS headers: the
-  // browser blocks the response; same-origin and non-browser callers
-  // (no Origin header) are unaffected. Host-based refusal (403) is the
-  // P-1 allowlist above, not this middleware.
+  // CORS for the /api routes. The same ui dir is also served by Volumio
+  // (:3000, and port 80 redirected to it), so a page from there must be
+  // able to call these routes cross-origin -- whether the machine was
+  // reached by IP or mDNS name. An Origin is accepted, and reflected
+  // (never '*'), only when it is Volumio's page or this one, on the host
+  // this request was addressed to; any other is refused before its body is
+  // read: another service on this machine is not the player's page. No
+  // Origin: not a browser, or this page's own GET.
   app.use('/api', function (req, res, next) {
     var origin = req.headers.origin;
     if (!origin) return next();
 
     var allowed = false;
     try {
-      var originHost = parseAuthority(new URL(origin).host);
-      var requestHost = parseAuthority(req.headers.host);
-      allowed = !!originHost && originHost === requestHost;
+      var url = new URL(origin);
+      allowed = url.origin === origin && url.protocol === 'http:' &&
+        ['', '3000', String(port)].indexOf(url.port) >= 0 &&
+        parseAuthority(url.host) === parseAuthority(req.headers.host);
     } catch (e) {
       allowed = false;
     }
-    if (!allowed) return next();
+    if (!allowed) return res.status(403).json({ error: 'forbidden origin' });
 
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Vary', 'Origin');
@@ -479,6 +472,11 @@ ControllerLitGUI.prototype._startExpress = function () {
     if (req.method === 'OPTIONS') return res.status(204).end();
     next();
   });
+
+  // Parse JSON request bodies for the cloud API routes below. Mounted
+  // before the routes (which read req.body) and before the SPA fallback.
+  // Round 6: bodies are small (pair codes, taps); 4 KiB bounds /api/tap like the Worker's cap.
+  app.use(express.json({ limit: '4kb' }));
 
   // Cloud routes (T55 S3). Registered ahead of the SPA fallback so GET
   // routes return JSON instead of index.html. pair and cloud are
