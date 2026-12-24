@@ -310,13 +310,20 @@ ControllerLitGUI.prototype._readStatus = function () {
   }
 };
 
-/** The switch on LitGUI's settings page in Volumio: linking on for 10 minutes, or off again. */
-ControllerLitGUI.prototype.toggleLinking = function () {
+/**
+ * The switch on LitGUI's settings page in Volumio: linking on for 10 minutes ({open: true}) or off
+ * ({open: false}). The button says which, so an outdated page can't do the opposite.
+ */
+ControllerLitGUI.prototype.setLinking = function (data) {
   var self = this;
-  var open = self.linkWindow.secondsLeft(self._readStatus()) > 0;
-  if (open) self.linkWindow.close();
-  else self.linkWindow.open();
-  self._tellEveryone(open ? 'LINKING_NOW_OFF' : 'LINKING_NOW_ON');
+  var open = data && data.open;
+  if (open === true && linking.waitsForCode(self._readStatus())) {
+    self.linkWindow.open();
+    self._tellEveryone('LINKING_NOW_ON');
+  } else if (open === false) {
+    self.linkWindow.close();
+    self._tellEveryone('LINKING_NOW_OFF');
+  }
   return self.commandRouter.getUIConfigOnPlugin('user_interface', 'litgui', {}).then(function (config) {
     self.commandRouter.broadcastMessage('pushUiConfig', config);
   });
@@ -339,7 +346,7 @@ ControllerLitGUI.prototype._announceLink = function () {
   clearInterval(self.linkPoll);
   self.linkPoll = setInterval(function () {
     var status = self._readStatus();
-    var linked = status && linking.LINKED[status.state];
+    var linked = linking.isLinked(status);
     if (!linked && Date.now() < end) return;
     clearInterval(self.linkPoll);
     if (linked) self._tellEveryone('NOW_LINKED');
@@ -484,7 +491,7 @@ ControllerLitGUI.prototype._startExpress = function () {
     var state = 'unavailable';
     var status = self._readStatus();
     if (status && status.state) state = status.state;
-    if (state !== 'idle' && state !== 'error') {
+    if (!linking.waitsForCode(status)) {
       return res.status(409).json({ error: 'pairing unavailable', state: state });
     }
     if (self.linkWindow.secondsLeft(status) <= 0) {
@@ -692,9 +699,8 @@ ControllerLitGUI.prototype.getUIConfig = function () {
 // The switch, with what it is now; no switch while the service isn't waiting for a code.
 ControllerLitGUI.prototype._fillLinkingSection = function (section) {
   var status = this._readStatus();
-  var state = status && status.state;
-  if (state !== 'idle' && state !== 'error') {
-    section.description = this._text(linking.LINKED[state] ? 'LINKING_LINKED' : 'LINKING_NOT_NOW');
+  if (!linking.waitsForCode(status)) {
+    section.description = this._text(linking.isLinked(status) ? 'LINKING_LINKED' : 'LINKING_NOT_NOW');
     return;
   }
   var minutes = Math.ceil(this.linkWindow.secondsLeft(status) / 60);
@@ -703,7 +709,7 @@ ControllerLitGUI.prototype._fillLinkingSection = function (section) {
     element: 'button',
     label: this._text(minutes > 0 ? 'LINKING_TURN_OFF' : 'LINKING_TURN_ON'),
     description: minutes > 0 ? this._text('LINKING_IS_ON').replace('%d', minutes) : this._text('LINKING_IS_OFF'),
-    onClick: { type: 'plugin', endpoint: 'user_interface/litgui', method: 'toggleLinking', data: [] }
+    onClick: { type: 'plugin', endpoint: 'user_interface/litgui', method: 'setLinking', data: { open: minutes <= 0 } }
   }];
 };
 

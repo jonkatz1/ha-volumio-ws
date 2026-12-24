@@ -21,6 +21,16 @@ var SWITCH_S = 600;
 var UNLINKED = /^access revoked\b/;
 var LINKED = { running: true, 'waiting-tunnel': true, lapsed: true };
 
+/** Of a service status (index.js _readStatus; null: none): linked to an account. */
+function isLinked(status) {
+  return !!status && LINKED[status.state] === true;
+}
+
+/** ... waiting for a pairing code. */
+function waitsForCode(status) {
+  return !!status && (status.state === 'idle' || status.state === 'error');
+}
+
 function LinkWindow(opts) {
   opts = opts || {};
   this.openFile = opts.openFile || OPEN_FILE;
@@ -45,7 +55,7 @@ LinkWindow.prototype.close = function () {
 /** Seconds the page still takes a code; `status` is the service's status (index.js _readStatus). */
 LinkWindow.prototype.secondsLeft = function (status) {
   var up = this.uptime();
-  if (status && LINKED[status.state]) this.until = 0;
+  if (isLinked(status)) this.until = 0;
   if (status && status.state === 'idle' && UNLINKED.test(String(status.detail)) && status.writtenAt > this.closedAt) {
     var age = (this.now() - status.writtenAt) / 1000;
     if (age >= 0) this.until = Math.max(this.until, up + AFTER_UNLINK_S - age);
@@ -66,4 +76,4 @@ LinkWindow.prototype._installerUntil = function () {
   }
 };
 
-module.exports = { LinkWindow: LinkWindow, LINKED: LINKED };
+module.exports = { LinkWindow: LinkWindow, isLinked: isLinked, waitsForCode: waitsForCode };
