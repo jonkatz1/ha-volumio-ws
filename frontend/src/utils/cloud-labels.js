@@ -3,7 +3,7 @@
  * and the tests share one table.
  *
  * Input is the litgui-tunnel wrapper's status snapshot from the plugin's GET /api/cloud
- * ({ state, detail, deviceId, name?, origin? }, plus the plugin's own `apiBase` since T59; in HA
+ * ({ state, detail, deviceId, name?, origin?, claimed? }, plus the plugin's own `apiBase` since T59; in HA
  * the integration fetches it for each player and passes the same fields on). The
  * detail strings are the wrapper's own (T72, frozen for the .26 test); an unknown detail falls
  * back to "Error: <detail>" and an unknown state to its raw name, so a future wrapper never
@@ -201,6 +201,11 @@ export function haAccountLink(apiBase) {
   return { ...link, trusted: LITGUI_ACCOUNT_ORIGINS.has(new URL(link.href).origin) };
 }
 
+/** Linked to an account, whatever the tunnel does: no code is taken, and the dashboard has it. */
+export function isLinked(status) {
+  return !!(status && status.claimed) || ["running", "waiting-tunnel", "lapsed"].includes(cloudState(status));
+}
+
 /** Status dot class. */
 export function cloudDotClass(status) {
   const state = cloudState(status);
@@ -241,7 +246,7 @@ export function pairBlockedMessage(status) {
  */
 export function pairAllowed(status) {
   const state = cloudState(status);
-  return (state === "idle" || state === "error") && typeof status.origin === "string";
+  return (state === "idle" || state === "error") && !isLinked(status) && typeof status.origin === "string";
 }
 
 /**
@@ -256,6 +261,7 @@ export function pairErrorMessage(result) {
   const status = result ? result.status : 0;
   const state = result && result.body ? result.body.state : undefined;
   if (status === 409 && state === "stale") return STALE_PAIR_MESSAGE;
+  if (status === 409 && state === "closed") return "Linking was switched off before the code arrived. Switch it on again and enter the code.";
   if (status === 409) return "Pairing isn't available right now. Try again in a few seconds.";
   if (status === 400 || status === 415) return "That code isn't valid. Check it and try again.";
   if (status >= 500) return "The device couldn't save the code. Try again.";

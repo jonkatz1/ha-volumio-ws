@@ -15,6 +15,7 @@ function haPanel({ devices, active, state, shadowRoot = null }) {
     _mode: "ha",
     _activeView: "now-playing",
     _searchQuery: "",
+    _listNotes: {},
     _devices: devices,
     _activeDeviceId: active?.config_entry_id || "",
     _isFavorite: false,

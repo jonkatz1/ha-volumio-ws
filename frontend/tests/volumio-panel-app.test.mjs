@@ -24,7 +24,7 @@ function panel(fields = {}) {
   return bare(Panel, {
     _mode: "app", _adapter: adapter, _isMobile: true, _activeView: "now-playing", _ctxOpen: false, _showNavFlyout: false, _showQueue: false,
     _searchTrail: [], _searchQuery: "", _browseStack: [], _browseItems: [], _browseContext: null, _playlistDetailContext: null, _playlistItems: [],
-    _browseSources: [], _searchResults: undefined, _activeSourceUri: "", _activeDeviceId: "", _toastMessage: "", _toastOpen: false, _toastUndo: null, ...fields,
+    _browseSources: [], _searchResults: undefined, _activeSourceUri: "", _activeDeviceId: "", _toastMessage: "", _toastOpen: false, _toastUndo: null, _listNotes: {}, _listAsks: {}, _playAsks: 0, ...fields,
   });
 }
 
@@ -630,4 +630,31 @@ test("a player that can't be reached: a tap says so in the app and on the web", 
     await p._onCommand({ detail: { command: "next" } });
     assert.deepEqual(toasts, said, mode);
   }
+});
+
+// ── A list without an answer ────────────────────────────────
+
+test("a list that got no answer says so, and shows as soon as it does come", async () => {
+  const p = panel({ _activeView: "playlists", _playlistLoading: false });
+  p._adapter.ready = true;
+  p._adapter.call = async () => ({ response: {}, missed: true });
+  await p._loadPlaylists();
+  const text = () => spell(p._renderCenterContent(p._adapter.getState(), null, ""));
+  p._adapter.getVolumioUrl = () => "";
+  assert.match(text(), /No answer/);
+  // The connection is back and the page is read again.
+  p._applyPage({ service: "browse", data: { uri: "playlists" }, response: { navigation: { lists: [{ items: [{ title: "Evening" }] }] } } });
+  assert.doesNotMatch(text(), /No answer/);
+  assert.equal(p._playlistItems.length, 1);
+});
+
+test("a song that couldn't be sent: said so once, and offline in the bar's own words", async () => {
+  const toasts = [];
+  const p = panel();
+  p._showToast = (t) => toasts.push(t);
+  p._adapter.call = async () => ({ response: { success: false } });
+  assert.equal(await p._playNow("replace_and_play", { uri: "a" }), false);
+  p._adapter.call = async () => { throw Object.assign(new Error("player offline"), { code: "offline" }); };
+  assert.equal(await p._playNow("replace_and_play", { uri: "a" }), false);
+  assert.deepEqual(toasts, ["Failed to play"], "the adapter has said that the player is offline");
 });

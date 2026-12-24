@@ -21,6 +21,7 @@
   },
   "dependencies": {
     "@mdi/js": "7.4.47",
+    "@noble/hashes": "1.8.0",
     "lit": "^3.2.0"
   },
   "devDependencies": {

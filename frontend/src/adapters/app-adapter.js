@@ -57,13 +57,11 @@ const PAGES = {
   favorites_list: () => "favorites",
 };
 
-// Volumio's answers carry no request id, so a page may only be stored when its request was the only
-// one out for that answer: one request at a time per lane.
+// These answers don't say which request they belong to, so a page may only be stored when its request
+// was the only one out for that answer: one request at a time per lane. (Lists carry a mark, and the base
+// adapter sees to searches.)
 const LANES = {
   get_browse_sources: "getBrowseSources",
-  browse: "browseLibrary:browse",
-  favorites_list: "browseLibrary:browse",
-  search: "browseLibrary:search",
   playlist_list: "listPlaylist",
 };
 
@@ -371,14 +369,6 @@ export class AppAdapter extends VolumioAdapter {
   }
 
   _onHandshakeAck() {
-    // Requests out on the previous socket will never be answered.
-    for (const entries of this._pendingResponses.values()) {
-      for (const entry of entries) {
-        clearTimeout(entry.timer);
-        entry.resolve(null);
-      }
-    }
-    this._pendingResponses.clear();
     this._connection += 1;
     this._setOffline(false);
     super._onHandshakeAck();
@@ -425,8 +415,10 @@ export class AppAdapter extends VolumioAdapter {
       this._largeAsked = this._connection;
       this._notifyQueue(this._queue);
     } else if (event === "pushBrowseLibrary") {
-      this._resolvePending("browseLibrary:browse", null);
-      this._resolvePending("browseLibrary:search", null);
+      // Which one it was isn't known any more.
+      for (const key of ["browseLibrary:browse", "browseLibrary:search"]) {
+        while (this._pendingResponses.has(key)) this._resolvePending(key, null);
+      }
     }
   }
 
@@ -500,9 +492,9 @@ export class AppAdapter extends VolumioAdapter {
     const asked = this._asked.get(request);
     if (asked) return asked;
     const lane = LANES[name];
-    const before = this._lanes.get(lane) || Promise.resolve();
-    const run = before.then(() => this._fetchInLane(name, data, lane)).finally(() => this._asked.delete(request));
-    this._lanes.set(lane, run);
+    const before = lane && this._lanes.get(lane);
+    const run = (before ? before.then(() => this._ask(name, data, lane)) : this._ask(name, data, lane)).finally(() => this._asked.delete(request));
+    if (lane) this._lanes.set(lane, run);
     this._asked.set(request, run);
     return run;
   }
@@ -511,7 +503,7 @@ export class AppAdapter extends VolumioAdapter {
    * Resolves { response, stored?, missed? }: `stored` is the cached JSON (absent when not cacheable),
    * `missed` = no answer came, `response` says nothing about the page.
    */
-  async _fetchInLane(name, data, lane) {
+  async _ask(name, data, lane) {
     const connection = this._connection;
     const changes = this._changes;
     this._missing.delete(lane);
@@ -519,13 +511,10 @@ export class AppAdapter extends VolumioAdapter {
     if (this._missing.has(lane)) {
       // Its answer may still come, and would be taken for the next request's: drop this socket.
       // (Not for the sources: see _onPushBrowseSources.)
-      if (name !== "get_browse_sources" && this._connection === connection && this._handshakeComplete) {
-        this._unanswered = PAGES[name](data);
-        this._reconnectFresh();
-      }
+      if (name === "playlist_list" && this._connection === connection && this._handshakeComplete) this._reconnectFresh();
       return { ...result, missed: true };
     }
-    if (this._changes !== changes) return result;
+    if (result.missed || this._changes !== changes) return result;
     this._cache.putPage(this._playerId, PAGES[name](data), result);
     return { ...result, stored: JSON.stringify(result) };
   }
@@ -538,9 +527,14 @@ export class AppAdapter extends VolumioAdapter {
     return PAGES[service](data) === this._unanswered;
   }
 
-  async _emitAndWait(event, data, responseKey, timeoutMs) {
-    const answer = await super._emitAndWait(event, data, responseKey, timeoutMs);
-    if (answer === null) this._missing.add(responseKey);
+  async _emitAndWait(event, data, responseKey, timeoutMs, ref) {
+    const asked = Date.now();
+    const answer = await super._emitAndWait(event, data, responseKey, timeoutMs, ref);
+    if (answer === null) {
+      this._missing.add(responseKey);
+      // Given up, and not because the connection ended: the base adapter replaced the socket for it.
+      if (event === "search" && Date.now() - asked >= timeoutMs) this._unanswered = PAGES.search({ query: data.value });
+    }
     return answer;
   }
 }
