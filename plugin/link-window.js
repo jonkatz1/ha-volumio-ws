@@ -7,7 +7,9 @@
  *   - for an hour after the service dropped a link the server confirmed as removed;
  *   - for 10 minutes after the switch on LitGUI's settings page in Volumio.
  * All of it counts in uptime, and only within the boot it began in: a reboot closes, never extends.
- * A linked player closes the switch. Nothing here is secret; only root can write OPEN_FILE.
+ * A linked player closes it. Switched off by hand (offFile, kept with Volumio's settings), only the
+ * switch opens it, also after a restart or an update, until the player has been linked.
+ * Nothing here is secret; only root can write OPEN_FILE.
  */
 
 var fs = require('fs');
@@ -37,9 +39,9 @@ function LinkWindow(opts) {
   this.bootIdFile = opts.bootIdFile || BOOT_ID_FILE;
   this.uptime = opts.uptime || os.uptime;
   this.now = opts.now || Date.now;
-  this.until = 0;     // uptime; the switch, or an unlink seen
-  this.closedAt = 0;  // when it was switched off: ends the hours that began before
-  this.closedFile = 0;
+  this.offFile = opts.offFile;
+  this.until = 0; // uptime; the switch, or an unlink seen
+  this.off = fs.existsSync(this.offFile); // by hand: no hours, only the switch
 }
 
 LinkWindow.prototype.open = function () {
@@ -48,21 +50,27 @@ LinkWindow.prototype.open = function () {
 
 LinkWindow.prototype.close = function () {
   this.until = 0;
-  this.closedAt = this.now();
-  this.closedFile = this._installerUntil();
+  this.off = true;
+  fs.writeFileSync(this.offFile, '');
 };
 
 /** Seconds the page still takes a code; `status` is the service's status (index.js _readStatus). */
 LinkWindow.prototype.secondsLeft = function (status) {
   var up = this.uptime();
-  if (isLinked(status)) this.until = 0;
-  if (status && status.state === 'idle' && UNLINKED.test(String(status.detail)) && status.writtenAt > this.closedAt) {
+  if (isLinked(status)) {
+    this.until = 0;
+    if (this.off) {
+      this.off = false;
+      fs.unlink(this.offFile, function () {});
+    }
+    return 0;
+  }
+  if (this.off) return Math.max(0, this.until - up);
+  if (status && status.state === 'idle' && UNLINKED.test(String(status.detail))) {
     var age = (this.now() - status.writtenAt) / 1000;
     if (age >= 0) this.until = Math.max(this.until, up + AFTER_UNLINK_S - age);
   }
-  var installer = this._installerUntil();
-  if (installer === this.closedFile) installer = 0;
-  return Math.max(0, this.until - up, installer - up);
+  return Math.max(0, this.until - up, this._installerUntil() - up);
 };
 
 /** The end of the installer's hour, in this boot's uptime; 0 without one. */

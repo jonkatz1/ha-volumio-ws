@@ -150,7 +150,7 @@ before(async () => {
   fs.mkdirSync(pairDir);
   controller.statusFile = statusFile;
   controller.pairDir = pairDir;
-  controller.linkWindow = new LinkWindow({ openFile: path.join(scratch, "no-hour") });
+  controller.linkWindow = new LinkWindow({ openFile: path.join(scratch, "no-hour"), offFile: path.join(scratch, "linking-off") });
   controller.linkWindow.open();
   apiBaseFile = path.join(scratch, "fixture-api-base");
   fs.writeFileSync(apiBaseFile, "https://preview.example \nignored\n");
@@ -628,7 +628,10 @@ function windowAt(file = null) {
   fs.writeFileSync(bootIdFile, "11111111-2222-3333-4444-555555555555\n");
   if (file === null) fs.rmSync(openFile, { force: true });
   else fs.writeFileSync(openFile, file);
-  return [new LinkWindow({ openFile, bootIdFile, uptime: () => clock.up, now: () => clock.wall }), clock, bootIdFile, openFile];
+  const offFile = path.join(scratch, "linking-off-unit");
+  fs.rmSync(offFile, { force: true });
+  const start = () => new LinkWindow({ openFile, bootIdFile, offFile, uptime: () => clock.up, now: () => clock.wall });
+  return [start(), clock, bootIdFile, openFile, start];
 }
 const idle = { state: "idle", detail: "waiting for pairing code" };
 const BOOT = "11111111-2222-3333-4444-555555555555";
@@ -647,10 +650,28 @@ test("linking: closed by default; the installer's hour ends by itself and never 
   for (const bad of ["", "x", `${BOOT} 99999999999999\n`, `${BOOT} -5\n`, `${BOOT} 5000`]) assert.equal(windowAt(bad)[0].secondsLeft(idle), 0, bad);
 });
 
-test("linking: the switch is 10 minutes, ends with a link, and off means off for hours already running", () => {
-  const [w, clock, , openFile] = windowAt(`${BOOT} ${1000 + HOUR}\n`);
+test("linking: switched off by hand stays off over a restart and an update, until the player was linked", async () => {
+  let [w, clock, , openFile, start] = windowAt(`${BOOT} ${1000 + HOUR}\n`);
   w.close();
   assert.equal(w.secondsLeft(idle), 0);
+  w = start();
+  assert.equal(w.secondsLeft(idle), 0, "Volumio restarted");
+  fs.writeFileSync(openFile, `${BOOT} ${clock.up + HOUR}\n`);
+  w = start();
+  assert.equal(w.secondsLeft(idle), 0, "updated");
+  w.open();
+  assert.equal(w.secondsLeft(idle), 600, "the switch still works");
+  clock.pass(600);
+  assert.equal(w.secondsLeft(idle), 0, "and goes back to off");
+  assert.equal(w.secondsLeft({ state: "waiting-tunnel" }), 0);
+  const unlinked = { state: "idle", detail: "access revoked -- enter a new pairing code", writtenAt: clock.wall };
+  assert.equal(w.secondsLeft(unlinked), HOUR);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(start().secondsLeft(unlinked), HOUR);
+});
+
+test("linking: the switch is 10 minutes and ends with a link; the installer opens it again", () => {
+  const [w, clock, , openFile] = windowAt();
   w.open();
   assert.equal(w.secondsLeft(idle), 600);
   clock.pass(600);

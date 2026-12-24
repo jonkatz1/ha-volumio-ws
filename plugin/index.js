@@ -73,6 +73,10 @@ function openSealed(pairKey, sealed) {
   }
 }
 
+// Linking switched off by hand. In LitGUI's folder with Volumio's settings: kept over an update, gone
+// with an uninstall, and not served by any web server.
+var LINKING_OFF_FILE = '/data/configuration/user_interface/litgui/linking-off';
+
 module.exports = ControllerLitGUI;
 
 // T72 P-1: exact-match Host allowlist for every /api route. A DNS
@@ -150,7 +154,7 @@ function ControllerLitGUI(context) {
   this.statusFile = STATUS_FILE;
   this.pairDir = PAIR_DIR;
   this.apiBaseFile = API_BASE_FILE;
-  this.linkWindow = new linking.LinkWindow();
+  this.linkWindow = new linking.LinkWindow({ offFile: LINKING_OFF_FILE });
   this.pairKey = null;
   this.linkPollMs = 2000;
   this.linkPoll = null;
@@ -321,7 +325,11 @@ ControllerLitGUI.prototype.setLinking = function (data) {
     self.linkWindow.open();
     self._tellEveryone('LINKING_NOW_ON');
   } else if (open === false) {
-    self.linkWindow.close();
+    try {
+      self.linkWindow.close();
+    } catch (e) {
+      self.logger.warn('[LitGUI] Linking is off only until the next restart: ' + e.message);
+    }
     self._tellEveryone('LINKING_NOW_OFF');
   }
   return self.commandRouter.getUIConfigOnPlugin('user_interface', 'litgui', {}).then(function (config) {
@@ -349,6 +357,7 @@ ControllerLitGUI.prototype._announceLink = function () {
     var linked = linking.isLinked(status);
     if (!linked && Date.now() < end) return;
     clearInterval(self.linkPoll);
+    self.linkWindow.secondsLeft(status); // sees the link
     if (linked) self._tellEveryone('NOW_LINKED');
   }, self.linkPollMs);
   self.linkPoll.unref();
