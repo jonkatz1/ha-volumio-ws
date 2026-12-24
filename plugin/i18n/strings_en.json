@@ -10,6 +10,7 @@
   "LINKING_IS_ON": "Linking is allowed for %d more minutes.",
   "LINKING_LINKED": "This player is linked. LitGUI's Settings page shows its name and ID on the dashboard.",
   "LINKING_NOT_NOW": "Remote access isn't waiting for a code right now. LitGUI's Settings page shows its state.",
+  "LINKING_NEEDS_V4": "Remote access needs Volumio 4.",
   "LINKING_NOW_ON": "Linking to LitGUI Cloud is open for 10 minutes.",
   "LINKING_NOW_OFF": "Linking is off.",
   "NOW_LINKED": "This player is now linked to a LitGUI account."

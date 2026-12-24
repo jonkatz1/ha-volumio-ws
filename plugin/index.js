@@ -790,7 +790,8 @@ ControllerLitGUI.prototype.getUIConfig = function () {
 ControllerLitGUI.prototype._fillLinkingSection = function (section) {
   var status = this._readStatus();
   if (!linking.waitsForCode(status)) {
-    section.description = this._text(linking.isLinked(status) ? 'LINKING_LINKED' : 'LINKING_NOT_NOW');
+    var needsV4 = status && status.state === 'unsupported' && status.detail === 'needs Volumio 4'; // the wrapper's detail
+    section.description = this._text(linking.isLinked(status) ? 'LINKING_LINKED' : needsV4 ? 'LINKING_NEEDS_V4' : 'LINKING_NOT_NOW');
     return;
   }
   var minutes = Math.ceil(this.linkWindow.secondsLeft(status) / 60);

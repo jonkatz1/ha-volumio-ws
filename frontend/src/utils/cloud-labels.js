@@ -92,6 +92,7 @@ export function cloudStateLabel(status) {
   const state = cloudState(status);
   const detail = status && typeof status.detail === "string" ? status.detail : "";
   if (state === "error") return errorLabel(detail);
+  if (state === "unsupported" && detail === "needs Volumio 4") return "Remote access needs Volumio 4.";
   // T71 B-1: the wrapper's "lapsed" state (token 402); detail = the server's reason.
   if (state === "lapsed") return LAPSED_LABELS[detail] || LAPSED_LABELS.suspended;
   if (state === "revoked" && detail.startsWith("verifying with server")) {

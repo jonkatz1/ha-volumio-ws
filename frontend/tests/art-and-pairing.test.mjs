@@ -133,6 +133,14 @@ test("pairing: while linking is off the page says how to switch it on, and takes
   assert.match(settings({ ...waiting, linkOpen: true }), /pair-input/);
 });
 
+test("a player that can't have remote access says why, and takes no code", () => {
+  const older = settings({ ...waiting, state: "unsupported", detail: "needs Volumio 4", linkOpen: true });
+  assert.match(older, /Remote access needs Volumio 4\./);
+  const cpu = settings({ ...waiting, state: "unsupported", detail: "no pinned cloudflared for architecture mips", linkOpen: true });
+  assert.match(cpu, /unsupported processor/);
+  for (const out of [older, cpu]) assert.doesNotMatch(out, /pair-input|Linking is off/);
+});
+
 test("where the page sends people to Volumio, it says what to do while LitGUI is the active interface", () => {
   for (const status of [{ ...waiting, linkOpen: false }, { ...waiting, state: "running", deviceId: "x" }]) {
     const out = settings(status);

@@ -2271,6 +2271,29 @@ arch_run() {  # arch_run <uname -m> [preexisting-binary-content]
   printf '%s|%s|%s|%s|%s|%s' "$rc" "$asset" "$sha" "$(cat "$T/curl.log" 2>/dev/null)" "$(status_get state)" "$(status_get detail)"
 }
 
+# basenc / openssl as on Volumio 3
+NO_BASENC='command() { if [ "$*" = "-v basenc" ]; then return 1; fi; builtin command "$@"; }'
+OLD_OPENSSL='openssl() { if [ "$*" = "pkeyutl -help" ]; then echo "Usage: pkeyutl [options]"; else command openssl "$@"; fi; }'
+case_t59_needs_volumio_4() {
+  local tools
+  for tools in "$NO_BASENC" "$OLD_OPENSSL"; do
+    rm -f "$T/run/status.json"
+    WRAPPER_EXTRA="$tools; ensure_cloudflared() { touch \"\$T/downloaded\"; }"
+    start_wrapper
+    wait_for 30 wrapper_exited
+    stop_wrapper
+    check "ends, no restart" test "$WRAPPER_RC" = 0
+    check "says why" test "$(status_get state)|$(status_get detail)|$(status_get claimed)" = "unsupported|needs Volumio 4|false"
+    check "nothing downloaded, nothing asked" eval '[ ! -e "$T/downloaded" ] && [ "$(total_reqs)" = 0 ]'
+  done
+  WRAPPER_EXTRA=""
+  pair_running || { bad "setup pair"; return; }
+  stop_wrapper
+  WRAPPER_EXTRA="$OLD_OPENSSL"
+  start_wrapper
+  check "a linked player never ends up there" wait_for 30 eval 'cf_starts_at_least 2 && state_is running'
+}
+
 case_arch_table() {
   local m want got
   for m in aarch64:cloudflared-linux-arm64:59816ce9b16db71f5bc2a86d59b3632a96c8c3ee934bde2bc8641ee83a6070eb \
@@ -2648,6 +2671,7 @@ ALL_CASES=(
   binary_reverified_before_launch
   download_failure_cleans_temp
   logs_carry_no_bodies
+  t59_needs_volumio_4
   arch_table
   arch_unknown_fails_closed
   arch_existing_good_binary_kept

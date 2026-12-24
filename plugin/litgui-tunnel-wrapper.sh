@@ -655,6 +655,15 @@ store_save() {  # store_save <deviceId> <store>
   STORE_ID="$2"
 }
 
+# Signing needs basenc (coreutils 8.31) and Ed25519 on raw input (OpenSSL
+# 3): Volumio 4 has both, Volumio 3 neither.
+signing_tools() {
+  local help
+  command -v basenc > /dev/null || return 1
+  help="$(openssl pkeyutl -help 2>&1)" || true
+  [[ "$help" == *-rawin* ]]
+}
+
 # -- 1. Ensure pinned cloudflared --------------------------------
 ensure_cloudflared() {
   if ! cf_select_asset; then
@@ -1751,6 +1760,14 @@ main() {
   status_write starting "service starting"
   # Response / signing temp dirs left by a run killed mid-request.
   rm -rf -- "$RUN_DIR"/.http.* "$RUN_DIR"/.sig.* 2>/dev/null || true
+  # Checked before anything is downloaded, and only while there is no
+  # identity: a linked player has had these tools. NON-pairable state, as
+  # for the architecture (ensure_cloudflared); Volumio 4 comes with a reboot.
+  if ! identity_present && ! signing_tools; then
+    log "basenc or openssl 3 is missing -- remote access needs Volumio 4"
+    status_write unsupported "needs Volumio 4"
+    exit 0
+  fi
   ensure_cloudflared
   load_api_base
   check_origin

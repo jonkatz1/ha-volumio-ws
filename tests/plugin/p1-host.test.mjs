@@ -643,6 +643,11 @@ test("the switch on Volumio's settings page: on for 10 minutes, off again, none 
     const linked = await section();
     assert.deepEqual(linked.content, []);
     assert.match(linked.description, /This player is linked/);
+    fs.writeFileSync(statusFile, JSON.stringify({ state: "unsupported", detail: "needs Volumio 4" }));
+    const older = await section();
+    assert.deepEqual([older.content, older.description], [[], "Remote access needs Volumio 4."]);
+    setStatus("unsupported"); // the processor
+    assert.match((await section()).description, /isn't waiting for a code/);
   } finally {
     controller.commandRouter = saved;
     controller.linkWindow.open();
