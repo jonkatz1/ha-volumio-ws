@@ -173,7 +173,9 @@ test("player list: what each plugin state says", () => {
   for (const [plugin, { text }] of Object.entries(pluginStates.labels)) {
     assert.equal(playerStatus({ ...ME, plugin }), text);
   }
-  assert.match(playerStatus({ ...ME, online: false }), /^Offline since /);
+  assert.match(playerStatus({ ...ME, online: false }), /^Offline since [^.]*$/);
+  assert.match(playerStatus({ ...ME, online: false }, true), /^Offline since .*\. A VPN is on and may block it\.$/);
+  assert.equal(playerStatus(ME, true), "Ready");
   assert.equal(playerStatus({ ...ME, home: false }), "Ready, away from home");
   assert.equal(playerStatus({ ...ME, online: false, remote: { state: "removed" } }), "Remote access was removed for this phone.");
 });

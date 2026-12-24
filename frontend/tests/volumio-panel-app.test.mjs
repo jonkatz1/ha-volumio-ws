@@ -219,7 +219,7 @@ function app(fields) {
   const calls = [];
   const litnet = Object.fromEntries(["stopDiscovery", "startDiscovery", "link"].map((m) => [m, async () => { calls.push(m); }]));
   litnet.onPlayers = (cb) => { litnet.tell = cb; };
-  const el = bare(customElements.get("litgui-app"), { litnet, cache: { last: async () => null }, _players: [], _player: null, _last: new Map(), _note: "", _addError: "", ...fields });
+  const el = bare(customElements.get("litgui-app"), { litnet, cache: { last: async () => null }, _players: [], _player: null, _vpn: false, _last: new Map(), _note: "", _addError: "", ...fields });
   return { el, litnet, calls };
 }
 
@@ -447,4 +447,18 @@ test("unlink asks once more, then says when LitGUI couldn't be told", async () =
   await press();
   assert.match(el._note, /still linked/);
   assert.doesNotMatch(el._note, /dropped/);
+});
+
+test("a VPN that may keep the phone from the players is said, also while none is known", () => {
+  const said = (v) => (v?.strings ? v.strings.reduce((s, x, i) => s + x + said(v.values[i]), "") : Array.isArray(v) ? v.map(said).join("") : ["string", "number"].includes(typeof v) ? String(v) : "");
+  const list = (fields) => said(bare(customElements.get("litgui-app-players"), { players: [], last: new Map(), _confirm: "", ...fields }).render());
+  assert.match(list({ vpn: true }), /Looking for players on this network….*A VPN is on and may block them/s);
+  assert.doesNotMatch(list({ vpn: false }), /VPN/);
+  assert.match(list({ vpn: true, players: [{ id: "a", name: "Office", address: "192.168.1.20", online: false, plugin: "current" }] }), /Offline\. A VPN is on/);
+  assert.match(list({ addError: "no_player" }), /Something answered/);
+  let tell;
+  const el = bare(customElements.get("litgui-app"), { litnet: { onPlayers: (cb) => { tell = cb; }, startDiscovery() {} }, cache: {}, _players: [], _player: null, _vpn: false, _last: new Map(), _adding: false, _addError: "", _note: "" });
+  el._start();
+  tell([], true);
+  assert.equal(said(el.render()).length > 0 && el._vpn, true);
 });

@@ -29,7 +29,7 @@
  *   artBase(id)               -> URL prefix the native layer serves this player's /albumart under
  *   art(id, ref, { signal })  -> Response for a player-relative art ref ("/albumart?…")
  *   clearArt()                -> forget every cached picture
- *   onPlayers(cb)             -> unsubscribe; cb([{ id, name, address, home, online, plugin, remote?, … }])
+ *   onPlayers(cb)             -> unsubscribe; cb(players, vpn), players [{ id, name, address, home, online, plugin, remote?, … }],
  *                                now and on every change (components/app-players.js)
  *
  * Offline (§6): the last state, queue and every page seen are cached per player. A cached page is
