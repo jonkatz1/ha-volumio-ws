@@ -1363,37 +1363,35 @@ function eachItem(res, fn) {
 }
 
 /**
- * What a Build's searches found, in bounded memory: for each query up to PER_QUERY_MAX different songs, and up
- * to CANDIDATES_MAX that a search for an artist found by someone else. No song that is queued. A song is one entry
+ * What a Build's searches found, in bounded memory: for each query up to PER_QUERY_MAX different songs, and as
+ * many others: what a search for an artist found by someone else. No song that is queued. A song is one entry
  * {c, copies} wherever it was found: c = its best copy (local -> Qobuz -> Tidal), copies = where its year can come from.
  */
 function SongPool(queries, queued) {
   this.queries = queries;
   this.queued = queued;
   this.lists = queries.map(function () { return []; });
-  this.others = [];
+  this.others = queries.map(function () { return []; });
   this.songs = new Map(); // song key -> entry
   this.tracks = new Map(); // service + URI of a best copy -> entry: one track can be listed under two titles
 }
 
-/** Puts a song into a list of at most `max`; whether that made the list longer. A copy of a song in the pool always counts. */
-SongPool.prototype.add = function (list, max, c) {
-  if (isQueued(c, this.queued)) return false;
+/** Puts a song into a list of at most PER_QUERY_MAX. A copy of a song in the pool always counts. */
+SongPool.prototype.add = function (list, c) {
+  if (isQueued(c, this.queued)) return;
   var track = itemKey(c);
   var e = this.songs.get(c.key) || this.tracks.get(track);
   if (!e) {
-    if (list.length >= max) return false;
+    if (list.length >= PER_QUERY_MAX) return;
     e = { c: c, copies: {} };
     this.songs.set(c.key, e);
     this.tracks.set(track, e);
-  } else if (e.c.key === c.key && SERVICE_RANK[c.service] < SERVICE_RANK[e.c.service]) {
+  } else if (e.c.key === c.key && SERVICE_RANK[c.service] < SERVICE_RANK[e.c.service] && !this.tracks.has(track)) {
     e.c = c;
     this.tracks.set(track, e);
   }
   if (e.c.key === c.key) noteCopy(e, c);
-  if (list.length >= max || list.indexOf(e) !== -1) return false;
-  list.push(e);
-  return true;
+  if (list.length < PER_QUERY_MAX && list.indexOf(e) === -1) list.push(e);
 };
 
 /** Live recordings and other copies of a song don't share a year (one key covers both without want.versions). */
@@ -1424,7 +1422,7 @@ function songYear(e, years) {
 /**
  * The songs of one search and of one album it found; the years of the albums seen go into `years`. The search
  * is a plain word search, so a query for an artist keeps that artist's songs, wherever they stand in the
- * answer, and only PER_QUERY_MAX others, apart. The album is the first one found, or the artist's when the
+ * answer, and the others apart. The album is the first one found, or the artist's when the
  * search alone has enough of their songs for a Build (none then, when it found none of theirs).
  */
 AiRadio.prototype._gatherQuery = function (job, pool, n, years) {
@@ -1435,14 +1433,12 @@ AiRadio.prototype._gatherQuery = function (job, pool, n, years) {
   var byArtist = function (artist) {
     return name ? isCredited(keyText(artist), name) : query.kind === 'artist' && fold(keyText(artist)).trim() === fold(query.q).trim(); // "!!!"
   };
-  var others = 0;
   /** Whether the item is a song at all. */
   var take = function (it) {
     var c = validSong(it);
     if (!c) return false;
     if (job.versions) c.key = recordingKey(c.full.artist, c.full.title);
-    if (query.kind !== 'artist' || byArtist(c.full.artist)) pool.add(list, PER_QUERY_MAX, c);
-    else if (others < PER_QUERY_MAX && pool.add(pool.others, CANDIDATES_MAX, c)) others++;
+    pool.add(query.kind !== 'artist' || byArtist(c.full.artist) ? list : pool.others[n], c);
     return true;
   };
   return Promise.resolve()
@@ -1481,9 +1477,10 @@ AiRadio.prototype._gatherQuery = function (job, pool, n, years) {
 
 /**
  * Fills `body.candidates`, up to CANDIDATES_MAX and PICK_BYTES_MAX, and returns id -> song. First a song of each
- * artist query in turn, so that none is cut off, up to their share; then of each other query in turn; with
- * fewer than MIN_PICKS, what the artist searches found by others. No candidate is left out for a year. What is
- * left of the cap goes to more songs of the artists, with their years. `queued` = the queue now.
+ * artist query in turn, so that none is cut off, up to their share; then of each other query in turn; then what
+ * the searches with fewer than MIN_PICKS songs of their artist found by others: the player may write the name
+ * differently. No candidate is left out for a year. What is left of the cap goes to more songs of the artists,
+ * with their years. `queued` = the queue now.
  */
 SongPool.prototype.fill = function (body, years, queued) {
   var rows = body.candidates;
@@ -1491,8 +1488,9 @@ SongPool.prototype.fill = function (body, years, queued) {
   var size = Buffer.byteLength(JSON.stringify(body), 'utf8');
   var done = new Set();
   var queries = this.queries;
-  var artists = this.lists.filter(function (l, i) { return queries[i].kind === 'artist'; });
-  var rest = this.lists.filter(function (l, i) { return queries[i].kind !== 'artist'; });
+  var lists = this.lists;
+  var artists = lists.filter(function (l, i) { return queries[i].kind === 'artist'; });
+  var rest = lists.filter(function (l, i) { return queries[i].kind !== 'artist'; });
   var admit = function (e, dated) {
     if (!e || done.has(e) || rows.length >= CANDIDATES_MAX || isQueued(e.c, queued)) return;
     var c = e.c;
@@ -1513,7 +1511,9 @@ SongPool.prototype.fill = function (body, years, queued) {
   var share = Math.min(PER_QUERY_MAX, Math.floor(ARTIST_SHARE / Math.max(1, artists.length)));
   inTurn(artists, 0, share, false);
   inTurn(rest, 0, PER_QUERY_MAX, false);
-  if (rows.length < MIN_PICKS) this.others.forEach(function (e) { admit(e, false); });
+  inTurn(this.others.filter(function (l, i) {
+    return lists[i].filter(function (e) { return !isQueued(e.c, queued); }).length < MIN_PICKS;
+  }), 0, PER_QUERY_MAX, false);
   rows.forEach(function (row) {
     if (row.y !== undefined || size + YEAR_BYTES > PICK_BYTES_MAX) return;
     var y = songYear(map.get(row.id), years);

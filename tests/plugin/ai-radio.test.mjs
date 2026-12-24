@@ -1199,11 +1199,29 @@ test("artist queries: a huge answer is held to the pool's bounds", withEnv(async
   const fill = env.ai.constructor.prototype._gatherQuery;
   env.ai._gatherQuery = function (job, p, ...more) { pool = p; return fill.call(this, job, p, ...more); };
   await gathered(env, ["Queen", "queen live", "queen best"].map((q) => ({ q, kind: "artist" })), { Queen: many, "queen live": many, "queen best": many });
-  assert.ok(pool.others.length <= 200 && pool.songs.size <= 200 + 3 * 25 && pool.tracks.size <= 2 * pool.songs.size, `${pool.songs.size} ${pool.tracks.size}`);
+  assert.ok([...pool.lists, ...pool.others].every((l) => l.length <= 25) && pool.songs.size <= 2 * 3 * 25 && pool.tracks.size <= 2 * pool.songs.size, `${pool.songs.size} ${pool.tracks.size}`);
+}));
+
+test("artist queries: a search with fewer than 5 songs of its artist keeps the others' too, also in a plan with enough songs", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const x = await gathered(env, ["坂本龍一", "Queen"].map((q) => ({ q, kind: "artist" })), { 坂本龍一: answer(...by("坂本龍一", 4), ...by("Ryuichi Sakamoto", 9)), Queen: answer(...by("Queen", 5), ...by("ABBA", 9)) });
+  assert.deepEqual(["坂本龍一", "Ryuichi Sakamoto", "Queen", "ABBA"].map((a) => x.artists.filter((b) => b === a).length), [4, 9, 5, 0]);
+}));
+
+test("artist queries: one track listed under two titles is offered once, whatever copies the titles have", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const local = songOf("mpd", "Queen", "Mine", { title: "One" });
+  await gathered(env, [{ q: "Queen", kind: "artist" }], { Queen: answer(local, songOf("tidal", "Queen", "A", { title: "Two" }), { ...local, title: "Two" }, ...by("Queen", 5)) });
+  assert.deepEqual(env.steps[1].body.candidates.map((c) => c.t).slice(0, 2), ["One", "Two"]);
+  const r = env.ai.job.items.map((c) => `${c.service} ${c.uri}`);
+  assert.equal(new Set(r).size, r.length, r.join());
 }));
 
 // What the live plugin (888058b) and this one send for the same plan, answers, queue and failing albums.
-test("against the live plugin: 5 candidates there are 5 here, and every artist with a song left has one in the request", async (t) => {
+// left out = the live candidates only a search with 5 or more songs of its artist found, by someone else: the filter's point.
+test("against the live plugin: 5 candidates there are 5 here; none missing up to 3 x count but the ones left out; every artist with a song left has one", async (t) => {
   let live;
   try {
     live = execFileSync("git", ["-C", fileURLToPath(new URL("../..", import.meta.url)), "show", "888058b:plugin/ai-radio.js"], { encoding: "utf8", maxBuffer: 1 << 24, stdio: ["ignore", "pipe", "ignore"] });
@@ -1221,14 +1239,17 @@ test("against the live plugin: 5 candidates there are 5 here, and every artist w
   };
   const ARTISTS = ["Lamb", "Lamb of God", "Queen", "Queen Latifah", "Zed Bias", "Кино", "Tyler, The Creator"];
   const candidates = async (AiRadio, { queries, answers, albums, queue, want }) => {
-    let body = null;
+    let body = null, pool = null;
+    const opened = [];
     const ai = new AiRadio({ tunnelUid: 0, volumioGid: 0, volumio: { readState: () => ({ queue, position: 0, status: "stop", service: "" }), search: async (q) => answers[q],
-      browse: async (uri) => { if (uri && !albums[uri]) throw new Error("down"); return uri ? albums[uri] : {}; } },
+      browse: async (uri) => { if (uri && !albums[uri]) throw new Error("down"); if (uri) opened.push(uri); return uri ? albums[uri] : {}; } },
     postStep: async (b) => (b.stage === "plan" ? { status: 200, body: { title: "x", queries, want } } : ((body = structuredClone(b)), { status: 503, body: {} })) });
     ai._gate = () => ({ token: "", iss: "" });
     const job = (ai.job = { id: "x", phase: "planning", prompt: "x", count: 10, seed: null, error: null });
+    const gather = ai._gatherQuery;
+    ai._gatherQuery = function (j, p, ...more) { pool = p; return gather.call(this, j, p, ...more); };
     await ai._runJob(job);
-    return body?.candidates ?? [];
+    return { rows: body?.candidates ?? [], pool, opened };
   };
   let builds = 0, rescued = 0;
   for (let round = 0; round < 1500; round++) {
@@ -1245,7 +1266,15 @@ test("against the live plugin: 5 candidates there are 5 here, and every artist w
       answers[q] = answer(...found, ...pick([4, 12, 150][rnd(3)]));
     }
     const share = rnd(10), queue = songs.filter(() => rnd(10) < share).map(queuedAs), at = { queries, answers, albums, queue, want: { artists: [], versions: rnd(4) === 0, like: [] } };
-    const before = await candidates(old.exports.AiRadio, at), now = await candidates(AiRadio, at);
+    const { rows: before } = await candidates(old.exports.AiRadio, at), { rows: now, pool, opened } = await candidates(AiRadio, at);
+    // What each search and the albums opened here gave; a title is only ever one song.
+    const id = (c) => `${c.a ?? c.artist}|${(c.t ?? c.title).trim()}`, kept = new Set();
+    queries.forEach(({ q, kind }, i) => {
+      const filtered = kind === "artist" && pool.lists[i].length >= 5;
+      for (const it of answers[q].navigation.lists[0].items) if (it.type === "song" && (!filtered || it.artist === q)) kept.add(id(it));
+    });
+    const due = Math.min(30, before.filter((c) => kept.has(id(c))).length);
+    assert.ok(now.length >= due, JSON.stringify({ round, due, before: before.length, now: now.length, opened }));
     const shown = JSON.stringify({ round, before: before.length, now: now.length });
     if (before.length >= 5) { builds++; assert.ok(now.length >= 5, shown); } else if (now.length >= 5) rescued++;
     if (now.length >= 5) for (const { q, kind } of queries) {
