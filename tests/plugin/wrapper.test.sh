@@ -13,16 +13,6 @@
 # Needs: bash, node, curl, openssl (ed25519), basenc, sha256sum.
 set -u
 
-# Git Bash on Windows creates symlinks (the pairing drop) only when
-# MSYS=winsymlinks:sys is set at the ROOT of the process tree: relaunch
-# once through node.
-if [ "$(uname -o 2>/dev/null)" = "Msys" ] && [ -z "${LITGUI_SYMLINK_RELAUNCHED:-}" ]; then
-  exec node -e '
-    const r = require("child_process").spawnSync(process.argv[1], process.argv.slice(2),
-      { stdio: "inherit", env: { ...process.env, MSYS: "winsymlinks:sys", LITGUI_SYMLINK_RELAUNCHED: "1" } });
-    process.exit(r.status === null ? 1 : r.status);' "$BASH" "${BASH_SOURCE[0]}" "$@"
-fi
-
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # WRAPPER_UNDER_TEST: run the cases against another copy (e.g. an older
 # revision, to show a case catches the old behaviour).
@@ -194,12 +184,9 @@ log_has() { grep -q -- "$1" "$T/wrapper.log"; }
 # (default: the current api-base). DROP_UNTAGGED=1: the pre-round-7
 # format, to run cases against an older wrapper (WRAPPER_UNDER_TEST).
 drop_code() {
-  local base="${2:-$(head -n1 "$T/conf/api-base")}"
   if [ "${DROP_UNTAGGED:-0}" = 1 ]; then printf '%s\n' "$1" > "$T/pair/code"
-  elif [ "${DROP_FILE:-0}" = 1 ]; then printf 'origin %s\n%s\n' "$base" "$1" > "$T/pair/code"
-  else ln -s "origin $base"$'\n'"$1" "$T/pair/code"; fi
+  else printf 'origin %s\n%s\n' "${2:-$(head -n1 "$T/conf/api-base")}" "$1" > "$T/pair/code"; fi
 }
-no_drop() { [ ! -e "$T/pair/code" ] && [ ! -L "$T/pair/code" ]; }
 # Hand-seeded identity/record from a T72 install: its origin is recorded.
 seed_origin() { echo "$BASE" > "$T/state/api-origin"; }
 # A field of a fresh challenge 200 from the stub; the stub's store id now,
@@ -1289,7 +1276,7 @@ case_r5_origin_flip_discards_queued_code() {
   drop_code QUEU1234          # accepted by /api/pair just before the restart
   echo "http://127.0.0.1:$(cat "$T/stub2/port")" > "$T/conf/api-base"
   start_wrapper
-  check "flip discards the queued code and starts idle" wait_for 10 eval 'state_is idle && log_has "Discarded a queued pairing code" && no_drop'
+  check "flip discards the queued code and starts idle" wait_for 10 eval 'state_is idle && log_has "Discarded a queued pairing code" && [ ! -e "$T/pair/code" ]'
   command sleep 1
   check "nothing was sent to the new origin" test "$(wc -l < "$T/stub2/requests.jsonl")" = 0
   kill "$stub2" 2>/dev/null || true; wait "$stub2" 2>/dev/null || true
@@ -1322,17 +1309,12 @@ case_r5_upgrade_legacy_differs_or_missing() {
 case_r5_take_code_normalisation() {
   local got
   local tk='source "$WRAPPER"; eval "$WRAPPER_PATHS"; API_BASE="$BASE"'
-  got="$(eval "$tk"; ln -s "origin $BASE"$'\n ab-cd 12' "$PAIR_DIR/code"; take_code; printf '[%s|%s]' "$CODE_IN" "$CODE_DROP")"
-  check "drop ' ab-cd 12' -> ABCD12" test "$got" = "[ABCD12|]"
-  got="$(eval "$tk"; ln -s "origin $BASE"$'\n'"$(printf %033d 0)" "$PAIR_DIR/code"; take_code; printf '[%s|%s]' "$CODE_IN" "$CODE_DROP")"
+  got="$(eval "$tk"; printf 'origin %s\n ab-cd 12\n' "$BASE" > "$PAIR_DIR/code"; take_code; printf '%s' "$CODE_IN")"
+  check "drop ' ab-cd 12' -> ABCD12" test "$got" = ABCD12
+  got="$(eval "$tk"; printf 'origin %s\n%033d\n' "$BASE" 0 > "$PAIR_DIR/code"; take_code; printf '[%s|%s]' "$CODE_IN" "$CODE_DROP")"
   check "33 alphanumerics -> invalid" test "$got" = "[|invalid]"
-  got="$(eval "$tk"; ln -s "origin $BASE"$'\nABCD12'"$(printf -- '-%.0s' {1..500})" "$PAIR_DIR/code"; take_code; printf '[%s|%s]' "$CODE_IN" "$CODE_DROP")"
+  got="$(eval "$tk"; { printf 'origin %s\nABCD12' "$BASE"; head -c 500 /dev/zero | tr '\0' -; } > "$PAIR_DIR/code"; take_code; printf '[%s|%s]' "$CODE_IN" "$CODE_DROP")"
   check "drop over 512 bytes -> invalid (no truncation)" test "$got" = "[|invalid]"
-  # volumio owns the drop dir: a link to another file must not leak that file
-  printf 'origin %s\nSECRET12\n' "$BASE" > "$T/victim"
-  got="$(eval "$tk"; ln -s "$T/victim" "$PAIR_DIR/code"; take_code; printf '[%s|%s]' "$CODE_IN" "$CODE_DROP")"
-  check "a link to a file is never followed (its text has no origin tag)" test "$got" = "[|untagged]"
-  check "each drop consumed" no_drop
   check "same result as index.js / the stub for the same input" \
     test "$(node -e 'const n=s=>{const v=String(s).replace(/[^A-Za-z0-9]/g,"").toUpperCase();return v.length>=1&&v.length<=32?v:""};process.stdout.write(n(" ab-cd 12\n"))')" = ABCD12
 }
@@ -1593,24 +1575,12 @@ case_r7_drop_tag_checked() {
   start_wrapper
   check "idle" wait_for 20 state_is idle
   drop_code TAGG1234 "https://other-origin.invalid"
-  check "tag for another origin: discarded, pairable error" wait_for 20 eval 'log_has "queued for another API origin" && state_is error && no_drop'
+  check "tag for another origin: discarded, pairable error" wait_for 20 eval 'log_has "queued for another API origin" && state_is error && [ ! -e "$T/pair/code" ]'
   printf 'TAGG1234\n' > "$T/pair/code"
   check "untagged drop (older plugin): discarded" wait_for 20 eval 'log_has "untagged pairing code" && [ ! -e "$T/pair/code" ]'
   check "nothing sent for either" test "$(total_reqs)" = 0
   drop_code TAGG1234
   check "tag naming this API base: pairs" wait_for 30 eval 'cf_starts_at_least 1 && state_is running'
-}
-
-# A drop in an ordinary file (an older plugin still loaded in Volumio),
-# even tagged for this origin: deleted, never read or sent.
-case_t59_drop_file_never_read() {
-  ctl code '{"code":"OLDP1234","name":"Den"}' > /dev/null
-  start_wrapper
-  check "idle" wait_for 20 state_is idle
-  DROP_FILE=1 drop_code OLDP1234
-  check "deleted, asked to enter it again" wait_for 20 eval 'state_is error && no_drop'
-  command sleep 1
-  check "nothing sent" test "$(total_reqs)" = 0
 }
 
 case_r7_first_start_untagged_queued_code() {
@@ -1634,7 +1604,7 @@ case_r7_publisher_rename_after_origin_reset() {
   start_wrapper
   check "origin reset to the new base" wait_for 20 eval 'log_has "API base changed" && state_is idle'
   drop_code LATE1234 "https://old-origin.invalid"
-  check "late old-origin drop discarded" wait_for 20 eval 'log_has "queued for another API origin" && no_drop'
+  check "late old-origin drop discarded" wait_for 20 eval 'log_has "queued for another API origin" && [ ! -e "$T/pair/code" ]'
   command sleep 1
   check "nothing sent" test "$(total_reqs)" = 0
 }
@@ -2599,7 +2569,6 @@ ALL_CASES=(
   r6_unverified_owner_terminal
   r7_legacy_migration_interrupted
   r7_drop_tag_checked
-  t59_drop_file_never_read
   r7_first_start_untagged_queued_code
   r7_publisher_rename_after_origin_reset
   r7_origin_mismatch_on_claim

@@ -28,7 +28,7 @@ curl -sSL https://litgui.com/install.sh | bash
 
 Then enable it in **Settings → Plugins → Installed Plugins → LitGUI** (toggle on), and open `http://<your-volumio>:7777`.
 
-Uninstalling the plugin in Volumio also ends LitGUI remote access and forgets the pairing. A later install has to be paired again; remove the old entry on your LitGUI dashboard.
+**Remote access (optional):** the installer asks for a pairing code from your LitGUI dashboard. To link the player later, or to another account, run `sudo litgui-link` over SSH. Uninstalling the plugin in Volumio ends remote access and forgets the pairing; remove the old entry on your dashboard.
 
 A Volumio plugin store listing (beta channel) is on the way.
 

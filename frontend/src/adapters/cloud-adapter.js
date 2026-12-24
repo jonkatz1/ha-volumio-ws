@@ -93,14 +93,4 @@ export class CloudAdapter extends VolumioAdapter {
   async fetchCloudStatus() {
     return null;
   }
-
-  /**
-   * LAN-only like fetchCloudStatus — always resolves to null.
-   * @param {string} code Pairing code (ignored in cloud mode).
-   * @param {string} [origin] Ignored in cloud mode.
-   * @returns {Promise<null>}
-   */
-  async submitPairCode(code, origin) {
-    return null;
-  }
 }

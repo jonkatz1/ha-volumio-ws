@@ -38,11 +38,9 @@ var DEFAULT_PORT = 7777;
 // tapEndpoint() (the cloud path through the tunnel-auth Worker); the LAN page posts to /api/tap.
 var TAP_ENDPOINT = 'litgui-tap';
 
-var PAIR_DIR = '/var/lib/litgui-pair';
 var STATUS_FILE = '/run/litgui-tunnel/status.json';
-// T72: the tunnel service's API base (root-owned, written by install.sh).
-// A queued code is tagged with it so the service never sends a code to
-// a different API origin than the one it was entered for.
+// The tunnel service's API base (root-owned, written by install.sh): the
+// LitGUI server this player is set up for, named on the page.
 var API_BASE_FILE = '/etc/litgui-tunnel/api-base';
 
 module.exports = ControllerLitGUI;
@@ -82,20 +80,6 @@ function hostAllowed(hostHeader) {
     (self !== '' && (name === self || name === self + '.local'));
 }
 
-// T72: hand the code to the tunnel service atomically and privately.
-// The drop is the target text of a dangling symlink, not a file: Volumio's
-// web server (same user as this process) serves the files this process can
-// read, and a code belongs to whoever claims it first. Only readlink
-// returns the text, and only group litgui-tunnel reaches PAIR_DIR (2770,
-// install.sh). symlink(2) creates the entry complete or not at all, and
-// never over an existing one: a code still waiting for the service is not
-// replaced (EEXIST).
-// Text: "origin <api-base>\n<code>" (the service discards a code whose
-// tag differs from its api-base, and any untagged drop).
-function writePairCode(dir, origin, code) {
-  fs.symlinkSync('origin ' + origin + '\n' + code, path.join(dir, 'code'));
-}
-
 // The API base exactly as the service reads it (first line, whitespace
 // removed); null when missing or not an https origin (install.sh's rule).
 function readApiBase(file) {
@@ -117,10 +101,9 @@ function ControllerLitGUI(context) {
   this.port = DEFAULT_PORT;
   this.expressApp = null;
   this.expressServer = null;
-  // Tunnel-service hand-off paths (instance properties so tests can
+  // Tunnel-service status paths (instance properties so tests can
   // point them at fixtures).
   this.statusFile = STATUS_FILE;
-  this.pairDir = PAIR_DIR;
   this.apiBaseFile = API_BASE_FILE;
   // T70-T round 5: device-checked player taps (tap-command.js), one handler for both paths.
   var logger = this.logger;
@@ -290,9 +273,7 @@ ControllerLitGUI.prototype._startExpress = function () {
   var app = express();
 
   // No other page may show this one in a frame: a framed page takes the
-  // user's clicks and typing without them seeing what they act on. The copy
-  // Volumio's :3000 serves can't carry these headers; there the panel
-  // itself refuses to pair in a frame (settings-panel.js).
+  // user's clicks without them seeing what they act on.
   app.use(function (req, res, next) {
     res.setHeader('Content-Security-Policy', "frame-ancestors 'none'");
     res.setHeader('X-Frame-Options', 'DENY');
@@ -302,7 +283,7 @@ ControllerLitGUI.prototype._startExpress = function () {
   // Serve static assets (index.html, litgui-panel.js, favicon.svg).
   app.use(express.static(uiDir));
 
-  // T72 P-1: Host allowlist on ALL /api routes (pair, cloud, unpair),
+  // T72 P-1: Host allowlist on ALL /api routes,
   // mounted ahead of body parsing and CORS so a rebinding request is
   // refused before either runs.
   app.use('/api', function (req, res, next) {
@@ -312,13 +293,13 @@ ControllerLitGUI.prototype._startExpress = function () {
 
   // Parse JSON request bodies for the cloud API routes below. Mounted
   // before the routes (which read req.body) and before the SPA fallback.
-  // Round 6: bodies are small (pair codes, taps); 4 KiB bounds /api/tap like the Worker's cap.
+  // Round 6: bodies are small; 4 KiB bounds /api/tap like the Worker's cap.
   app.use(express.json({ limit: '4kb' }));
 
   // CORS for the /api routes. The same ui dir is also served by
   // Volumio's :3000, so a page from that origin must be able to call
   // these routes cross-origin — whether the machine was reached by IP
-  // or mDNS name. Security scope: /api/pair is a write endpoint, so
+  // or mDNS name. Security scope: /api/tap is a write endpoint, so
   // Allow-Origin is deliberately reflected-with-validation — the
   // origin's hostname must equal the hostname this request was
   // addressed to (same machine, any port) — and never '*'. Disallowed
@@ -349,79 +330,13 @@ ControllerLitGUI.prototype._startExpress = function () {
   });
 
   // Cloud routes (T55 S3). Registered ahead of the SPA fallback so GET
-  // routes return JSON instead of index.html. pair and cloud are
-  // implemented against the litgui-tunnel service (pairing code goes
-  // into its drop-box file, status comes from its status file); unpair
-  // is deliberately cloud-side — see its comment below.
-
-  // Accept a pairing code and hand it to the tunnel service by writing
-  // the drop-box file. Gated on the service's advertised state: only
-  // "idle" and "error" mean it is waiting for a code. Anything else —
-  // mid-claim, running, revoked, or "unavailable" (status file missing
-  // or unreadable, i.e. the service isn't running to consume a code) —
-  // is a 409. ("unsupported" -- no pinned cloudflared for this
-  // architecture -- is therefore refused too.)
-  app.post('/api/pair', function (req, res) {
-    // T72 P-1: JSON only. A cross-site form or text/plain "simple"
-    // request can't send application/json without a CORS preflight.
-    // The declared header itself is checked (req.is() returns null for
-    // a bodiless request), so an empty JSON POST reaches the 400 below.
-    var mediaType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
-    if (mediaType !== 'application/json') {
-      return res.status(415).json({ error: 'content-type must be application/json' });
-    }
-    var raw = req.body && req.body.code;
-    if (typeof raw !== 'string') {
-      return res.status(400).json({ error: 'invalid code' });
-    }
-    var code = String(raw).replace(/[^A-Za-z0-9]/g, '').toUpperCase();
-    if (!code || code.length > 32) {
-      return res.status(400).json({ error: 'invalid code' });
-    }
-
-    // ONE status snapshot decides both "waiting for a code" and the API
-    // origin the running service has published (T72 round 8). It must
-    // equal root's api-base: during an api-base change the old service
-    // can still say idle for the old origin, and its code must not be
-    // tagged for the new one -> 409 "transition". A client may send the
-    // origin it displayed ("origin"); a different one is stale -> 409.
-    // The drop is tagged from the validated snapshot.
-    var state = 'unavailable';
-    var status = null;
-    try {
-      status = JSON.parse(fs.readFileSync(self.statusFile, 'utf8'));
-      if (status && status.state) state = status.state;
-    } catch (e) {}
-    if (state !== 'idle' && state !== 'error') {
-      return res.status(409).json({ error: 'pairing unavailable', state: state });
-    }
-    var origin = readApiBase(self.apiBaseFile);
-    if (!origin) {
-      return res.status(409).json({ error: 'pairing unavailable', state: 'unavailable' });
-    }
-    if (typeof status.origin !== 'string' || status.origin !== origin) {
-      return res.status(409).json({ error: 'pairing unavailable', state: 'transition' });
-    }
-    if (req.body.origin !== undefined && req.body.origin !== status.origin) {
-      return res.status(409).json({ error: 'pairing unavailable', state: 'stale' });
-    }
-
-    try {
-      writePairCode(self.pairDir, status.origin, code);
-    } catch (e) {
-      // The service takes a queued code within seconds; the first one stands.
-      if (e && e.code === 'EEXIST') {
-        return res.status(409).json({ error: 'pairing unavailable', state: 'queued' });
-      }
-      // Never the exception text: a symlink error quotes the link's target, which is the code.
-      self.logger.warn('[LitGUI] Could not write pairing code (' + ((e && e.code) || 'unknown error') + ')');
-      return res.status(500).json({ error: 'could not write pairing code' });
-    }
-    res.status(200).json({ accepted: true });
-  });
+  // routes return JSON instead of index.html. There is no pairing route:
+  // Volumio has no login, so whatever this server accepts, any guest on the
+  // network can send. A player is linked in the installer's terminal, as
+  // root (install.sh link_player).
 
   // T70-T round 5: a player tap from the LAN page (same handler as the pluginEndpoint path).
-  // JSON only, like /api/pair (a cross-site form can't send it without a preflight); the P-1
+  // JSON only (a cross-site form can't send it without a preflight); the P-1
   // Host allowlist and the same-host CORS rule above apply.
   app.post('/api/tap', function (req, res) {
     var mediaType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
@@ -453,7 +368,7 @@ ControllerLitGUI.prototype._startExpress = function () {
     } else {
       // T59 PC-8: the UI's dashboard link comes from root's api-base
       // (root-owned 0644 in root-owned /etc/litgui-tunnel, the file
-      // /api/pair already reads), never from the service-writable status
+      // the tunnel service reads too), never from the service-writable status
       // file: a compromised tunnel service must not choose where the LAN
       // page sends the user. Always set here, so a status file's own
       // `apiBase` never passes through; null when root's file is missing

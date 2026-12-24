@@ -1,16 +1,15 @@
-// T72 P-1: Host allowlist on /api + 415 on non-JSON /api/pair.
+// T72 P-1: Host allowlist on /api. T59: no pairing route, and no reply can be framed.
 // T70-T round 5: the same rules on /api/tap, and the pluginEndpoint registration.
 //
 // Runs the REAL plugin/index.js Express app. The plugin is copied into
 // a scratch dir under LITGUI_PLUGIN_DEPS (a dir whose node_modules holds
 // express@4 + kew) so require() resolves there and _startExpress's
 // cloud-config.json write never touches the repo. The controller's
-// statusFile/pairDir point at fixtures in that scratch dir, so the real
-// tunnel-service paths are never read or written (asserted below).
+// statusFile/apiBaseFile point at fixtures in that scratch dir, so the real
+// tunnel-service paths are never read.
 //
 //   LITGUI_PLUGIN_DEPS=<dir> node --test tests/plugin/p1-host.test.mjs
 
-import "./posix-links.mjs";
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -34,7 +33,6 @@ let scratch;
 let controller;
 let port;
 let statusFile;
-let pairDir;
 let apiBaseFile;
 let Controller_;
 // T70-T round 5: the Volumio calls a tap may make, logged.
@@ -71,19 +69,12 @@ let tapSeq = 0;
 const tapId = () => `p1tap${String(++tapSeq).padStart(17, "0")}`;
 const tap = (host, body, contentType = "application/json") =>
   request({ method: "POST", urlPath: "/api/tap", host, contentType, body: typeof body === "string" ? body : JSON.stringify(body) });
-// The real drop file as this host resolves it (C:\var\lib\... on
-// Windows): must be no more present after the suite than before.
-const REAL_CODE_FILE = path.resolve("/var/lib/litgui-pair/code");
-const realCodeExistedBefore = fs.existsSync(REAL_CODE_FILE);
-
 // origin: the API origin the service advertises (round 8); default the
 // fixture api-base, null = a pre-round-8 status without the field.
 function setStatus(state, origin = "https://preview.example") {
   if (state === null) fs.rmSync(statusFile, { force: true });
   else fs.writeFileSync(statusFile, JSON.stringify({ state, detail: "", deviceId: "", name: "", ...(origin === null ? {} : { origin }) }));
 }
-const pairDirEntries = () => fs.readdirSync(pairDir).sort();
-const droppedText = () => fs.readlinkSync(path.join(pairDir, "code"));
 
 function freePort() {
   return new Promise((resolve, reject) => {
@@ -118,8 +109,7 @@ function request({ method = "GET", urlPath, host, contentType, body }) {
   });
 }
 
-const pair = (host, contentType = "application/json", body = '{"code":"ABCD1234"}') =>
-  request({ method: "POST", urlPath: "/api/pair", host, contentType, body });
+const cloud = (host) => request({ urlPath: "/api/cloud", host });
 
 before(async () => {
   scratch = fs.mkdtempSync(path.join(DEPS, "plugin-"));
@@ -137,10 +127,7 @@ before(async () => {
     configManager: {},
   });
   statusFile = path.join(scratch, "fixture-status.json");
-  pairDir = path.join(scratch, "fixture-pair");
-  fs.mkdirSync(pairDir);
   controller.statusFile = statusFile;
-  controller.pairDir = pairDir;
   apiBaseFile = path.join(scratch, "fixture-api-base");
   fs.writeFileSync(apiBaseFile, "https://preview.example \nignored\n");
   controller.apiBaseFile = apiBaseFile;
@@ -156,7 +143,6 @@ before(async () => {
 after(async () => {
   await new Promise((resolve) => controller.expressServer.close(resolve));
   fs.rmSync(scratch, { recursive: true, force: true });
-  assert.equal(fs.existsSync(REAL_CODE_FILE), realCodeExistedBefore, "real pairing drop file touched");
 });
 
 const ALLOWED = [
@@ -189,16 +175,16 @@ const DENIED = [
 ];
 
 for (const host of ALLOWED) {
-  test(`pair: allowed Host ${host} reaches the route (409 unavailable)`, async () => {
-    const r = await pair(host);
-    assert.equal(r.status, 409, r.body);
+  test(`allowed Host ${host} reaches the route`, async () => {
+    const r = await cloud(host);
+    assert.equal(r.status, 200, r.body);
     assert.equal(JSON.parse(r.body).state, "unavailable");
   });
 }
 
 for (const host of DENIED) {
-  test(`pair: Host ${JSON.stringify(host)} -> 403`, async () => {
-    const r = await pair(host);
+  test(`Host ${JSON.stringify(host)} -> 403`, async () => {
+    const r = await cloud(host);
     assert.equal(r.status, 403, r.body);
     assert.deepEqual(JSON.parse(r.body), { error: "forbidden host" });
   });
@@ -207,39 +193,24 @@ for (const host of DENIED) {
 // Node >= 20 rejects an HTTP/1.1 request without Host itself (400,
 // requireHostHeader) before Express runs; older Node (V3's 14) lets it
 // through to the guard (403). Either way it never reaches the route.
-test("pair: missing Host header -> refused (400 by Node or 403 by guard)", async () => {
-  const r = await pair(undefined);
+test("missing Host header -> refused (400 by Node or 403 by guard)", async () => {
+  const r = await cloud(undefined);
   assert.ok(r.status === 400 || r.status === 403, `status ${r.status}`);
 });
 
-test("pair: text/plain -> 415", async () => {
-  const r = await pair("localhost", "text/plain");
-  assert.equal(r.status, 415, r.body);
+test("bad Host wins over a bad Content-Type and malformed JSON (guard runs before body parsing)", async () => {
+  for (const [ct, body] of [["text/plain", "{}"], ["application/json", "{not json"]]) {
+    assert.equal((await tap("volumio.lan", body, ct)).status, 403);
+  }
 });
 
-test("pair: form-urlencoded -> 415", async () => {
-  const r = await pair("localhost", "application/x-www-form-urlencoded", "code=ABCD1234");
-  assert.equal(r.status, 415, r.body);
-});
-
-test("pair: no Content-Type -> 415", async () => {
-  const r = await request({ method: "POST", urlPath: "/api/pair", host: "localhost", body: '{"code":"ABCD1234"}' });
-  assert.equal(r.status, 415, r.body);
-});
-
-test("pair: application/json; charset=utf-8 passes the 415 gate", async () => {
-  const r = await pair("localhost", "application/json; charset=utf-8");
-  assert.equal(r.status, 409, r.body);
-});
-
-test("pair: bad Host wins over bad Content-Type (403 before 415)", async () => {
-  const r = await pair("volumio.lan", "text/plain");
-  assert.equal(r.status, 403);
-});
-
-test("pair: bad Host + malformed JSON -> 403 (guard runs before body parsing)", async () => {
-  const r = await pair("volumio.lan", "application/json", "{not json");
-  assert.equal(r.status, 403);
+test("a player can't be linked over the network: no pairing route, whatever state the service is in", async () => {
+  for (const state of ["idle", "error", "running"]) {
+    setStatus(state);
+    const r = await request({ method: "POST", urlPath: "/api/pair", host: "localhost", contentType: "application/json", body: '{"code":"ABCD1234","origin":"https://preview.example"}' });
+    assert.equal(r.status, 404, r.body);
+  }
+  setStatus(null);
 });
 
 test("cloud: allowed Host -> 200 status JSON", async () => {
@@ -266,7 +237,7 @@ test("CORS preflight from a rebinding host gets 403, no CORS headers", async () 
   const r = await new Promise((resolve, reject) => {
     const req = http.request(
       {
-        host: "127.0.0.1", port, method: "OPTIONS", path: "/api/pair", setHost: false,
+        host: "127.0.0.1", port, method: "OPTIONS", path: "/api/tap", setHost: false,
         headers: { Host: "evil.example:7777", Origin: "http://evil.example:7777" },
       },
       (res) => { res.resume(); res.on("end", () => resolve(res)); }
@@ -282,7 +253,7 @@ test("CORS reflects a cross-port IPv6 same-host origin", async () => {
   const r = await new Promise((resolve, reject) => {
     const req = http.request(
       {
-        host: "127.0.0.1", port, method: "OPTIONS", path: "/api/pair", setHost: false,
+        host: "127.0.0.1", port, method: "OPTIONS", path: "/api/tap", setHost: false,
         headers: { Host: "[fe80::1]:7777", Origin: "http://[fe80::1]:3000" },
       },
       (res) => { res.resume(); res.on("end", () => resolve(res)); }
@@ -298,7 +269,7 @@ test("CORS does not reflect a different IPv6 host", async () => {
   const r = await new Promise((resolve, reject) => {
     const req = http.request(
       {
-        host: "127.0.0.1", port, method: "OPTIONS", path: "/api/pair", setHost: false,
+        host: "127.0.0.1", port, method: "OPTIONS", path: "/api/tap", setHost: false,
         headers: { Host: "[fe80::1]:7777", Origin: "http://[fe80::2]:3000" },
       },
       (res) => { res.resume(); res.on("end", () => resolve(res)); }
@@ -307,135 +278,6 @@ test("CORS does not reflect a different IPv6 host", async () => {
     req.end();
   });
   assert.equal(r.headers["access-control-allow-origin"], undefined);
-});
-
-test("pair: empty JSON POST (no body framing at all) reaches the route's 400, not 415", async () => {
-  // Raw socket: neither Content-Length nor Transfer-Encoding, the case
-  // where req.is() returns null although application/json is declared.
-  const raw = await new Promise((resolve, reject) => {
-    const s = net.connect(port, "127.0.0.1", () => {
-      s.end("POST /api/pair HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n");
-    });
-    let data = "";
-    s.on("data", (c) => (data += c));
-    s.on("end", () => resolve(data));
-    s.on("error", reject);
-  });
-  assert.match(raw, /^HTTP\/1\.1 400 /, raw.split("\r\n")[0]);
-});
-
-test("pair: idle service -> 200, code dropped ONLY in the fixture dir, as text no file read returns", async () => {
-  setStatus("idle");
-  try {
-    const r = await pair("localhost", "application/json", '{"code":"ab-cd 1234"}');
-    assert.equal(r.status, 200, r.body);
-    assert.deepEqual(pairDirEntries(), ["code"]);
-    assert.equal(droppedText(), "origin https://preview.example\nABCD1234");
-    // Volumio's web server returns what opening the path returns: nothing.
-    assert.throws(() => fs.readFileSync(path.join(pairDir, "code")), { code: "ENOENT" });
-  } finally {
-    fs.rmSync(path.join(pairDir, "code"), { force: true });
-    setStatus(null);
-  }
-});
-
-// T72 round 7: the drop is tagged with the service's API base; without a
-// usable one there is nothing to tag it with.
-for (const [label, content] of [["missing", null], ["not https", "http://preview.example\n"], ["with a path", "https://preview.example/x\n"]]) {
-  test(`pair: api-base ${label} -> 409 unavailable, nothing written`, async () => {
-    setStatus("idle");
-    if (content === null) fs.rmSync(apiBaseFile, { force: true });
-    else fs.writeFileSync(apiBaseFile, content);
-    try {
-      const r = await pair("localhost");
-      assert.equal(r.status, 409, r.body);
-      assert.equal(JSON.parse(r.body).state, "unavailable");
-      assert.deepEqual(pairDirEntries(), []);
-    } finally {
-      fs.writeFileSync(apiBaseFile, "https://preview.example \nignored\n");
-      setStatus(null);
-    }
-  });
-}
-
-// T72 round 8: the service's advertised origin (same status snapshot as
-// idle/error) must equal root's api-base; the tag comes from it.
-test("pair: installer flipped api-base while the old service still says idle -> 409 transition", async () => {
-  setStatus("idle", "https://preview.example");
-  fs.writeFileSync(apiBaseFile, "https://litgui.com\n");
-  try {
-    const r = await pair("localhost");
-    assert.equal(r.status, 409, r.body);
-    assert.equal(JSON.parse(r.body).state, "transition");
-    assert.deepEqual(pairDirEntries(), [], "no code tagged for an origin the running service is not on");
-  } finally {
-    fs.writeFileSync(apiBaseFile, "https://preview.example \nignored\n");
-    setStatus(null);
-  }
-});
-
-for (const [label, origin] of [["without an origin (pre-round-8 service)", null], ["with an empty origin", ""], ["with a non-string origin", 5]]) {
-  test(`pair: status ${label} -> 409 transition, nothing written`, async () => {
-    setStatus("error", origin);
-    try {
-      const r = await pair("localhost");
-      assert.equal(r.status, 409, r.body);
-      assert.equal(JSON.parse(r.body).state, "transition");
-      assert.deepEqual(pairDirEntries(), []);
-    } finally {
-      setStatus(null);
-    }
-  });
-}
-
-test("pair: client-sent origin must match the snapshot (stale -> 409; same -> 200)", async () => {
-  setStatus("idle");
-  try {
-    const stale = await pair("localhost", "application/json", '{"code":"ABCD1234","origin":"https://litgui.com"}');
-    assert.equal(stale.status, 409, stale.body);
-    assert.equal(JSON.parse(stale.body).state, "stale");
-    assert.deepEqual(pairDirEntries(), []);
-    const ok = await pair("localhost", "application/json", '{"code":"ABCD1234","origin":"https://preview.example"}');
-    assert.equal(ok.status, 200, ok.body);
-    assert.equal(droppedText(), "origin https://preview.example\nABCD1234");
-  } finally {
-    fs.rmSync(path.join(pairDir, "code"), { force: true });
-    setStatus(null);
-  }
-});
-
-test("pair: a code still waiting for the service is not replaced -> 409 queued; once taken, the next is accepted", async () => {
-  setStatus("idle");
-  const code = path.join(pairDir, "code");
-  try {
-    assert.equal((await pair("localhost", "application/json", '{"code":"FIRST111"}')).status, 200);
-    const second = await pair("localhost", "application/json", '{"code":"SECOND22"}');
-    assert.equal(second.status, 409, second.body);
-    assert.equal(JSON.parse(second.body).state, "queued");
-    assert.equal(droppedText(), "origin https://preview.example\nFIRST111");
-    fs.rmSync(code); // the service took it
-    assert.equal((await pair("localhost", "application/json", '{"code":"SECOND22"}')).status, 200);
-    assert.equal(droppedText(), "origin https://preview.example\nSECOND22");
-  } finally {
-    fs.rmSync(code, { force: true });
-    setStatus(null);
-  }
-});
-
-test("pair: a drop that can't be created -> 500; the log names the error code, never the pairing code", async () => {
-  setStatus("idle");
-  const { pairDir: dir, logger } = controller;
-  const lines = [];
-  controller.pairDir = path.join(scratch, "no-such-dir");
-  controller.logger = { ...logger, warn: (m) => lines.push(m) };
-  try {
-    const r = await pair("localhost", "application/json", '{"code":"SECRET99"}');
-    assert.equal(r.status, 500, r.body);
-    assert.deepEqual(lines, ["[LitGUI] Could not write pairing code (ENOENT)"]);
-  } finally {
-    Object.assign(controller, { pairDir: dir, logger });
-    setStatus(null);
-  }
 });
 
 test("every reply refuses to be framed: page, bundle, deep link, API, refusals", async () => {
@@ -449,20 +291,6 @@ test("every reply refuses to be framed: page, bundle, deep link, API, refusals",
     assert.equal(r.headers["x-frame-options"], "DENY", urlPath);
   }
 });
-
-for (const state of ["unsupported", "starting", "claiming", "running", "revoked", "waiting-tunnel", "server_mismatch", "lapsed"]) {
-  test(`pair: service state "${state}" -> 409, nothing written`, async () => {
-    setStatus(state);
-    try {
-      const r = await pair("localhost");
-      assert.equal(r.status, 409, r.body);
-      assert.equal(JSON.parse(r.body).state, state);
-      assert.deepEqual(pairDirEntries(), []);
-    } finally {
-      setStatus(null);
-    }
-  });
-}
 
 test("cloud: returns the fixture status", async () => {
   setStatus("unsupported");
@@ -522,7 +350,7 @@ test("CORS still reflects a same-host origin for an allowed Host", async () => {
   const r = await new Promise((resolve, reject) => {
     const req = http.request(
       {
-        host: "127.0.0.1", port, method: "OPTIONS", path: "/api/pair", setHost: false,
+        host: "127.0.0.1", port, method: "OPTIONS", path: "/api/tap", setHost: false,
         headers: { Host: "192.168.0.26:7777", Origin: "http://192.168.0.26:3000" },
       },
       (res) => { res.resume(); res.on("end", () => resolve(res)); }

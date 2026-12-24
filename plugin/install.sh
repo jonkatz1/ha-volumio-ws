@@ -13,9 +13,12 @@
 #   3. writes the root-owned API base file (override or prod default)
 #   4. places the root-owned tunnel wrapper (pinned cloudflared)
 #   5. creates the pairing drop dir + hardened systemd unit
+#   6. asks for a pairing code if the player is not linked yet and there
+#      is a terminal to ask on; the same question later: sudo litgui-link
+#      (this script under that name)
 #
 # T72 privilege rule: the state dir (/var/lib/litgui-tunnel) and the
-# pairing dir are writable by unprivileged users once created. On every
+# pairing dir are writable by the service user once created. On every
 # (re)install root therefore NEVER writes, truncates, chowns or chmods
 # THROUGH a path component another UID can write: it only manages the
 # directory entries themselves (whose parents are root-owned), creates
@@ -53,7 +56,9 @@ API_BASE_FILE="$CONF_DIR/api-base"
 DEFAULT_API_BASE="https://litgui.com"
 PAIR_DIR="/var/lib/litgui-pair"
 WRAPPER_DST="/usr/local/sbin/litgui-tunnel-wrapper"
+LINK_DST="/usr/local/sbin/litgui-link"
 UNIT_FILE="/etc/systemd/system/litgui-tunnel.service"
+STATUS_FILE="/run/litgui-tunnel/status.json"
 PLUGIN_DIR=""
 
 die() {
@@ -182,25 +187,32 @@ setup_api_base() {
 # as litgui-tunnel) self-heals the binary into $STATE_DIR/bin -- no
 # network needed at install.
 setup_wrapper() {
-  src="$PLUGIN_DIR/litgui-tunnel-wrapper.sh"
+  place_command litgui-tunnel-wrapper.sh "$WRAPPER_DST"
+  place_command install.sh "$LINK_DST"
+}
+
+place_command() {  # <file next to this script> <destination>
+  src="$PLUGIN_DIR/$1"
   # A symlink could lead out of the installer's directory: refused.
   if [ -L "$src" ] || [ ! -f "$src" ]; then
-    die "litgui-tunnel-wrapper.sh missing from the installer's directory (or not a regular file)"
+    die "$1 missing from the installer's directory (or not a regular file)"
   fi
-  cp "$src" "$WRAPPER_DST"
-  chown root:root "$WRAPPER_DST"
-  chmod 0755 "$WRAPPER_DST"
-  echo "Tunnel wrapper placed at $WRAPPER_DST"
+  cp "$src" "$2"
+  chown root:root "$2"
+  chmod 0755 "$2"
+  echo "Placed $2"
 }
 
 # -- 4b. Pairing drop dir -----------------------------------------
-# volumio's /api/pair drops the code here (as a symlink's target text);
-# the SERVICE consumes and deletes it (claim is signed in service
-# context -- volumio never touches the key). Owner volumio (writes),
-# group litgui-tunnel (reads + deletes); setgid so new files inherit
-# the litgui-tunnel group; no access for anyone else (2770).
+# link_player leaves the code here; the SERVICE consumes and deletes it
+# (claim is signed in service context). Owner root (writes), group
+# litgui-tunnel (reads + deletes); no access for anyone else (2770), so
+# not for volumio either: its web server hands the files it can read to
+# the whole network. Older versions let volumio write here; what it left
+# is removed.
 setup_pair_dir() {
-  ensure_dir "$PAIR_DIR" 2770 "volumio:$TUNNEL_USER"
+  ensure_dir "$PAIR_DIR" 2770 "root:$TUNNEL_USER"
+  rm -rf -- "$PAIR_DIR/code" "$PAIR_DIR"/.code.*
 }
 
 # -- 5. Hardened systemd unit (systemd 252) -----------------------
@@ -247,6 +259,174 @@ UNIT
   echo "litgui-tunnel service enabled + started"
 }
 
+# -- 6. Link the player to a LitGUI account ------------------------
+# Only here. Volumio has no login, so any page on the player that took a
+# code would take it from every guest on the network. The question is
+# asked on the terminal itself (stdin is not the user's: the one-liner is
+# piped into bash and runs this script through sudo), and the code is
+# never an argument, in a shell history or in a file volumio can read.
+# No terminal, an empty answer or none in 15 minutes changes nothing.
+LINK_LATER="Not linked. To link later, run this on the player: sudo litgui-link"
+
+has_terminal() { (: < /dev/tty) 2>/dev/null; }
+read_answer() { ANSWER="$(timeout --foreground 900 head -n 1 < /dev/tty)" || true; }
+
+# Linked, and to the server this player is set up for: the service drops a
+# link made at another one as it starts (check_origin).
+is_linked() {
+  [ -f "$STATE_DIR/claimed" ] &&
+    [ "$(timeout 5 head -c 512 "$STATE_DIR/api-origin" 2>/dev/null)" = "$(cat "$API_BASE_FILE")" ]
+}
+
+# One field of the service's status. The file is the service's: callers
+# keep only characters that are safe on root's terminal.
+status_field() {  # <name>
+  timeout 5 head -c 4096 "$STATUS_FILE" 2>/dev/null | sed -n 's/.*"'"$1"'":"\([^"\\]*\)".*/\1/p' | head -n 1
+}
+
+# The player as its account's dashboard lists it: "Den" (ID 0b6f...).
+link_label() {
+  name="$(status_field name | LC_ALL=C tr -c "A-Za-z0-9 ._'()&\n-" '?' | cut -c1-50)"
+  id="$(timeout 5 head -n 1 "$STATE_DIR/device-id" 2>/dev/null | LC_ALL=C tr -cd '0-9a-f-' | cut -c1-36)"
+  if [ -n "$name" ]; then echo "\"$name\" (ID $id)"; else echo "ID $id"; fi
+}
+
+# The pairing is these entries of the service's directory. Root moves or
+# removes the entries only, and only while the service is stopped.
+move_link() {  # <from> <to>
+  for f in claimed has-fetched claim device-id store; do
+    if [ -e "$1/$f" ] || [ -L "$1/$f" ]; then mv -T "$1/$f" "$2/$f"; fi
+  done
+}
+forget_link() {
+  for f in claimed has-fetched claim device-id store; do rm -rf -- "$STATE_DIR/$f"; done
+}
+
+# While a new code is tried, the working link waits in KEEP; it comes
+# back unless the new one holds, also when the terminal goes away.
+KEEP=""
+restore_link() {
+  if [ -z "$KEEP" ]; then return 0; fi
+  systemctl stop litgui-tunnel.service || true
+  rm -rf -- "$PAIR_DIR/code"
+  forget_link
+  move_link "$KEEP" "$STATE_DIR"
+  rmdir "$KEEP"
+  KEEP=""
+  systemctl start litgui-tunnel.service
+}
+
+# The code in the form the service takes, tagged with the server it is
+# for; complete before it appears.
+drop_code() {  # <code>
+  stage="$(mktemp -d "$STAGING_PARENT/.litgui-install.XXXXXX")"
+  (umask 077 && printf 'origin %s\n%s\n' "$(cat "$API_BASE_FILE")" "$1" > "$stage/code")
+  chown "root:$TUNNEL_USER" "$stage/code"
+  chmod 0640 "$stage/code"
+  mv -T "$stage/code" "$PAIR_DIR/code"
+  rmdir "$stage"
+}
+
+# 0 linked, 1 the server refused the code, 2 no answer yet, 3 no remote
+# access on this processor. On a first install the service downloads
+# cloudflared before it takes the code.
+wait_for_link() {
+  left=600
+  while [ "$left" -gt 0 ]; do
+    if is_linked; then return 0; fi
+    case "$(status_field state)" in
+      error) return 1 ;;
+      unsupported) return 3 ;;
+    esac
+    sleep 2
+    left=$((left - 2))
+    if [ $((left % 30)) = 0 ]; then echo "Still working..."; fi
+  done
+  return 2
+}
+
+# Sets RESULT to wait_for_link's answer. (Not a return value: a caller
+# testing it would switch set -e off in here.)
+try_code() {  # <code>
+  systemctl stop litgui-tunnel.service
+  if is_linked; then
+    trap restore_link EXIT
+    trap 'exit 1' HUP INT TERM
+    KEEP="$(mktemp -d "$STAGING_PARENT/.litgui-link.XXXXXX")"
+    move_link "$STATE_DIR" "$KEEP"
+  fi
+  forget_link
+  rm -f -- "$STATUS_FILE"
+  drop_code "$1"
+  systemctl start litgui-tunnel.service
+  echo "Linking... the first time this can take a few minutes."
+  RESULT=0
+  wait_for_link || RESULT=$?
+  if [ -n "$KEEP" ]; then
+    if [ "$RESULT" = 0 ]; then rm -rf -- "$KEEP"; KEEP=""; else restore_link; fi
+    trap - EXIT HUP INT TERM
+  fi
+}
+
+link_player() {
+  if ! has_terminal; then
+    if is_linked; then echo "Link kept."; else echo "$LINK_LATER"; fi
+    return 0
+  fi
+  dashboard="$(cat "$API_BASE_FILE")/dashboard"
+  while :; do
+    old=""
+    echo ""
+    if is_linked; then
+      old="$(link_label)"
+      echo "This player is linked: $old on its account's dashboard."
+      echo "Enter keeps that. To link it to another account, type a new code from $dashboard."
+    else
+      echo "Remote access (optional): on $dashboard choose Pair and type the code here."
+      echo "Enter skips it."
+    fi
+    printf 'Pairing code: '
+    ANSWER=""
+    read_answer
+    code="$(printf '%s' "$ANSWER" | LC_ALL=C tr -cd 'A-Za-z0-9' | LC_ALL=C tr 'a-z' 'A-Z')"
+    if [ -z "$code" ]; then
+      if [ -n "$old" ]; then echo "Link kept."; else echo "$LINK_LATER"; fi
+      return 0
+    fi
+    if [ "${#code}" -ne 8 ]; then
+      echo "That is not a pairing code: a code has 8 letters and digits."
+      continue
+    fi
+    if [ -n "$old" ]; then
+      printf 'Replace the link %s? Type yes: ' "$old"
+      ANSWER=""
+      read_answer
+      if [ "$ANSWER" != yes ]; then echo "Link kept."; return 0; fi
+    fi
+    try_code "$code"
+    if [ "$RESULT" = 0 ]; then
+      echo "Linked. Open the player from $dashboard"
+      if [ -n "$old" ]; then
+        echo "The old entry $old still takes a device slot on its account until it is removed on that dashboard."
+      fi
+      return 0
+    fi
+    if [ "$RESULT" = 3 ]; then
+      echo "Remote access isn't supported on this player's processor."
+      return 0
+    elif [ "$RESULT" = 1 ]; then
+      echo "The server refused the code. Possible reasons: a typo, older than 15 minutes, already used,"
+      echo "your email address isn't confirmed yet, or your plan's device limit is reached."
+    elif [ -z "$old" ]; then
+      echo "Still working. LitGUI keeps trying; its Settings page on the player shows the result."
+      return 0
+    else
+      echo "No answer from the server."
+    fi
+    if [ -n "$old" ]; then echo "The old link is back."; fi
+  done
+}
+
 main() {
   echo "Installing LitGUI"
   PLUGIN_DIR="$(script_dir "$0")" ||
@@ -258,8 +438,20 @@ main() {
   setup_wrapper
   setup_pair_dir
   setup_unit
-  # -- 6. Completion marker -----------------------------------------
+  if is_linked; then
+    echo "Link kept. To change it: sudo litgui-link"
+  else
+    link_player
+  fi
+  # -- 7. Completion marker -----------------------------------------
   echo "plugininstallend"
 }
 
-[ "${LITGUI_INSTALL_LIB:-}" = 1 ] || main "$@"
+if [ "${LITGUI_INSTALL_LIB:-}" != 1 ]; then
+  if [ "$(basename "$0")" = litgui-link ]; then
+    [ "$(id -u)" = 0 ] || die "run it as: sudo litgui-link"
+    link_player
+  else
+    main "$@"
+  fi
+fi

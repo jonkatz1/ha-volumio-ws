@@ -1110,9 +1110,9 @@ export class VolumioAdapter {
     return data.value;
   }
 
-  // ── Cloud pairing (plugin Express, discovered port) ───────
+  // ── Cloud status (plugin Express, discovered port) ───────
   //
-  // The /api/cloud and /api/pair routes live on the plugin's Express
+  // The /api/cloud and /api/tap routes live on the plugin's Express
   // server, whose port is discovered at runtime from cloud-config.json
   // — written by the plugin on every start and served by BOTH origins
   // from the shared ui dir. That keeps these methods working when the
@@ -1170,39 +1170,6 @@ export class VolumioAdapter {
       return await resp.json();
     } catch {
       return unavailable;
-    }
-  }
-
-  /**
-   * Submit a pairing code to the plugin's Express server. Resolves to
-   * { ok, status, body } where body is the parsed JSON response, or
-   * null when the response has no JSON body. Never throws — failed
-   * port discovery or a network failure resolves to
-   * { ok: false, status: 0, body: null }.
-   * T70: `origin` is the API origin the last /api/cloud snapshot showed; when it is a string it is
-   * sent along, so the plugin refuses (409 "stale") a code typed against another server.
-   */
-  async submitPairCode(code, origin) {
-    const base = await this._cloudApiBase();
-    if (!base) return { ok: false, status: 0, body: null };
-    try {
-      const resp = await fetch(`${base}/api/pair`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(typeof origin === "string" ? { code, origin } : { code }),
-      });
-      let body = null;
-      const contentType = resp.headers.get("content-type") || "";
-      if (contentType.includes("application/json")) {
-        try {
-          body = await resp.json();
-        } catch {
-          // JSON content-type but unparseable body — leave body null.
-        }
-      }
-      return { ok: resp.ok, status: resp.status, body };
-    } catch {
-      return { ok: false, status: 0, body: null };
     }
   }
 

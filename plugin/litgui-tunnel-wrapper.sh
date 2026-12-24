@@ -1123,12 +1123,8 @@ sleep_capped() {
   if [ "$s" -gt 0 ]; then sleep "$s"; fi
 }
 
-# Read and consume the pairing-code drop. It is the target text of a
-# symlink: Volumio's web server serves the files volumio can read, and a
-# code belongs to whoever claims it first. The link is read with readlink,
-# never followed. Anything else there (an older plugin's file) is deleted
-# unread and counts as untagged.
-# T72: the drop is "origin <api-base>\n<code>" (index.js tags it with
+# Read and consume the pairing-code drop file (never through a symlink).
+# T72: the drop is "origin <api-base>\n<code>\n" (index.js tags it with
 # the API base it was entered for). A tag other than API_BASE byte for
 # byte (CODE_DROP=origin) or no tag at all (CODE_DROP=untagged: a
 # pre-round-7 plugin, whose origin can't be established -- including a
@@ -1137,18 +1133,20 @@ sleep_capped() {
 # Code normalisation (contract, shared with index.js and the server's
 # lookup, stored MAC and replay MAC): delete every character outside
 # ASCII [A-Za-z0-9], then ASCII-uppercase; valid iff 1-32 characters.
-# A drop over 512 bytes is invalid (CODE_IN="", CODE_DROP=invalid).
+# A drop file over 512 bytes is invalid (CODE_IN="", CODE_DROP=invalid).
 take_code() {
-  local content="" first
+  local size content first
   CODE_IN=""; CODE_DROP=""
   if [ -L "$PAIR_DIR/code" ]; then
-    # (readlink fails, and reads nothing, if the link was just replaced by a file)
-    content="$(readlink -- "$PAIR_DIR/code")" || content=""
-  elif [ ! -e "$PAIR_DIR/code" ]; then
+    rm -f "$PAIR_DIR/code"
     return 1
   fi
-  rm -f -- "$PAIR_DIR/code" 2>/dev/null || return 1
-  if [ "${#content}" -gt 512 ]; then CODE_DROP=invalid; return 0; fi
+  [ -f "$PAIR_DIR/code" ] || return 1
+  size="$(wc -c < "$PAIR_DIR/code")" || size=513
+  content=""
+  if [ "$size" -le 512 ]; then content="$(head -c 512 "$PAIR_DIR/code" 2>/dev/null)" || content=""; fi
+  rm -f "$PAIR_DIR/code"
+  if [ "$size" -gt 512 ]; then CODE_DROP=invalid; return 0; fi
   first="${content%%$'\n'*}"
   if [ "$first" = "$content" ] || [[ "$first" != "origin "* ]]; then CODE_DROP=untagged; return 0; fi
   if [ "${first#origin }" != "$API_BASE" ]; then CODE_DROP=origin; return 0; fi

@@ -13,8 +13,7 @@
 import { LitElement, html, css } from "lit";
 import { unsafeHTML } from "lit/directives/unsafe-html.js";
 import { iconDark } from "../assets/branding/index.js";
-import { cloudState, cloudStateLabel, cloudDotClass, dashboardLink, linkedHint, pairAllowed, pairBlockedMessage, STALE_PAIR_MESSAGE } from "../utils/cloud-labels.js";
-import { PairDraft } from "../utils/pair-draft.js";
+import { cloudState, cloudStateLabel, cloudDotClass, dashboardLink, linkState, LINK_COMMAND } from "../utils/cloud-labels.js";
 
 class VolumioSettingsPanel extends LitElement {
   static get properties() {
@@ -26,8 +25,6 @@ class VolumioSettingsPanel extends LitElement {
       standalone: { type: Boolean },
       uiPort: { type: String, attribute: "ui-port" },
       cloudStatus: { type: Object },
-      cloudPairPending: { type: Boolean },
-      cloudPairError: { type: String },
     };
   }
 
@@ -315,42 +312,16 @@ class VolumioSettingsPanel extends LitElement {
         border-color: var(--primary-color, #03a9f4);
       }
 
-      /* ── Cloud pairing ─────────────── */
-      .pair-input {
-        flex: 1;
-        min-width: 0;
-        padding: 8px 12px;
-        border-radius: 8px;
-        border: 1px solid var(--divider-color, rgba(255, 255, 255, 0.12));
-        background: var(--card-background-color, #1e1e1e);
+      /* ── Cloud ─────────────────────── */
+      .link-steps {
+        margin: 6px 0 0;
+        padding-left: 20px;
+      }
+      .link-steps code {
         color: var(--primary-text-color);
-        font-size: 14px;
-      }
-      .pair-input:focus {
-        outline: none;
-        border-color: var(--primary-color, #03a9f4);
-      }
-      .btn {
-        padding: 6px 16px;
-        border: none;
-        border-radius: 8px;
-        background: var(--primary-color, #03a9f4);
-        color: #fff;
-        font-size: 13px;
-        font-weight: 500;
-        cursor: pointer;
-        flex-shrink: 0;
-        transition: background 0.15s, color 0.15s, opacity 0.15s;
-      }
-      .btn:disabled {
-        opacity: 0.4;
-        cursor: default;
-      }
-      .pair-error {
-        font-size: 12px;
-        color: var(--error-color, #f44336);
-        margin-top: 4px;
-        line-height: 1.4;
+        font-family: monospace;
+        user-select: all;
+        overflow-wrap: anywhere;
       }
       .status-dot {
         display: inline-block;
@@ -392,9 +363,6 @@ class VolumioSettingsPanel extends LitElement {
     this.standalone = false;
     this.uiPort = "";
     this.cloudStatus = null;
-    this._pairDraft = new PairDraft();
-    this.cloudPairPending = false;
-    this.cloudPairError = "";
   }
 
   render() {
@@ -487,35 +455,9 @@ class VolumioSettingsPanel extends LitElement {
               <div class="setting-label"><span class="status-dot ${this._cloudDotClass()}"></span>Remote access</div>
               <div class="setting-desc">${this._cloudStateLabel()}</div>
               ${this._renderDashboardLink()}
-              ${linkedHint(this.cloudStatus) ? html`<div class="setting-desc linked-hint">${linkedHint(this.cloudStatus)}</div>` : ""}
+              ${this._renderLink()}
             </div>
           </div>
-          ${this._waitsForCode() && this._framed() ? html`
-            <div class="setting-desc pair-framed">Pairing is off while LitGUI is shown inside another page. <a class="cloud-link" href=${window.location.href} target="_blank" rel="noopener noreferrer">Open LitGUI in its own tab</a> to enter the code.</div>
-          ` : this._waitsForCode() ? html`
-            <div class="setting-row">
-              <input
-                class="pair-input"
-                type="text"
-                placeholder="Pairing code"
-                .value=${this._pairDraft.code}
-                @input=${this._onPairInput}
-              />
-              <button
-                class="btn"
-                ?disabled=${this.cloudPairPending || !pairAllowed(this.cloudStatus) || !(this._pairDraft.canSubmit() || this._pairDraft.needsConfirmation(this.cloudStatus))}
-                @click=${this._onPairClick}
-              >${this._pairDraft.needsConfirmation(this.cloudStatus) ? this._pairConfirmLabel() : "Pair"}</button>
-            </div>
-            ${this._pairDraft.needsConfirmation(this.cloudStatus) ? html`
-              <div class="setting-desc">This code will be sent to ${this._pairServerHost() || "the LitGUI server this device is set up for"}. Pair only if it came from that server's dashboard.</div>
-            ` : pairBlockedMessage(this.cloudStatus) ? html`
-              <div class="setting-desc pair-blocked">${pairBlockedMessage(this.cloudStatus)}</div>
-            ` : ""}
-            ${this.cloudPairError ? html`
-              <div class="pair-error">${this.cloudPairError}</div>
-            ` : ""}
-          ` : ""}
         </div>
       ` : ""}
 
@@ -611,15 +553,37 @@ class VolumioSettingsPanel extends LitElement {
     return cloudDotClass(this.cloudStatus);
   }
 
-  _waitsForCode() {
-    return this._cloudState() === "idle" || this._cloudState() === "error";
+  // A player is linked to an account in a terminal on it, never from this page: Volumio has no login,
+  // so what this page may do every guest on the network may do. The page says how, and for a linked
+  // player what the dashboard calls it: the player doesn't know whose account it is, the dashboard does.
+  _renderLink() {
+    const link = linkState(this.cloudStatus);
+    if (!link) return "";
+    if (link === "unlinked") {
+      return html`<div class="setting-desc link-help">To use this player from anywhere, link it to your LitGUI account:${this._renderLinkSteps()}</div>`;
+    }
+    const { name, deviceId } = this.cloudStatus;
+    return html`
+      <div class="setting-desc link-help">On the dashboard: ${name ? html`"${name}", ` : ""}ID ${deviceId}</div>
+      <details class="setting-desc link-help">
+        <summary>Not on your dashboard?</summary>
+        Then this player is linked to someone else's account. Link it to yours:${this._renderLinkSteps()}
+        To end remote access instead, uninstall LitGUI in Volumio → Plugins.
+      </details>
+    `;
   }
 
-  // A page around this one can hide it and take the user's clicks and typing, so no code is entered
-  // in a frame. The plugin's own server forbids framing by header; Volumio's :3000, which serves the
-  // same files, does not.
-  _framed() {
-    return window.top !== window.self;
+  _renderLinkSteps() {
+    const volumio = this.aboutInfo.volumioUrl || "";
+    const host = /^https?:\/\/([^:/]+)/.exec(volumio)?.[1] || "volumio.local";
+    return html`
+      <ol class="link-steps">
+        <li>Open <a class="cloud-link" href="${volumio}/dev" target="_blank" rel="noopener noreferrer">${volumio}/dev</a> and switch SSH on.</li>
+        <li>In a terminal on your computer: <code>ssh volumio@${host}</code> (password <code>volumio</code> unless you changed it).</li>
+        <li>Run <code>${LINK_COMMAND}</code>. When it asks for the code, choose Pair on your LitGUI dashboard and type the code you get.</li>
+        <li>Switch SSH off again on the same page.</li>
+      </ol>
+    `;
   }
 
   // T59 PC-8: a link to the dashboard of the server this device is set up for, in every state. The
@@ -631,54 +595,6 @@ class VolumioSettingsPanel extends LitElement {
     return html`
       <div class="setting-desc"><a class="cloud-link dashboard-link" href=${link.href} target="_blank" rel="noopener noreferrer">Open your LitGUI dashboard on ${link.host}</a></div>
     `;
-  }
-
-  // T59 P4: the server the pairing confirmation names is the host of the plugin's `apiBase` (root's
-  // api-base file), like the dashboard link, never the service-written `origin`; null without a
-  // valid apiBase (older plugin), and the text then names no host. The draft's own origin logic is
-  // unchanged: /api/pair still refuses unless the service's origin equals root's api-base.
-  _pairServerHost() {
-    const link = dashboardLink(this.cloudStatus && this.cloudStatus.apiBase);
-    return link ? link.host : null;
-  }
-
-  _pairConfirmLabel() {
-    const host = this._pairServerHost();
-    return host ? `Pair with ${host}` : "Confirm and pair";
-  }
-
-  // T70 round 3 (A): a draft belongs to the server whose origin was shown when it was typed. A new
-  // origin, or the plugin's "stale" answer, clears it: the code must come from the new server.
-  willUpdate(changed) {
-    if (changed.has("cloudStatus")) this._pairDraft.observe(this.cloudStatus);
-    if (changed.has("cloudPairError") && this.cloudPairError === STALE_PAIR_MESSAGE) this._pairDraft.clear();
-  }
-
-  _onPairInput(e) {
-    // _pairCode is deliberately not reactive — the click handler reads it
-    // directly. Only the empty/non-empty flip needs a render, because it
-    // gates the Pair button's disabled state.
-    // T70 round 2 (#9): the draft captures the shown API origin when entry starts.
-    const wasEmpty = !this._pairDraft.code.trim();
-    this._pairDraft.input(e.target.value, this.cloudStatus);
-    if (wasEmpty !== !this._pairDraft.code.trim()) this.requestUpdate();
-  }
-
-  // T70 round 5: a draft typed while no server was shown is sent only after this click confirms the
-  // server the button names; it never silently takes the latest polled origin.
-  _onPairClick() {
-    // T70-L round 3/4: the same gate as the button, on the LATEST status: only a device waiting for
-    // a code (idle / error) that names its server gets one, even for a draft that captured an
-    // origin from an earlier poll, and also for a click that lands before the re-render.
-    if (!pairAllowed(this.cloudStatus)) return;
-    this._pairDraft.confirm(this.cloudStatus);
-    const detail = this._pairDraft.submit();
-    if (!detail) return;
-    this.requestUpdate();
-    this.dispatchEvent(new CustomEvent("volumio-cloud-pair", {
-      detail,
-      bubbles: true, composed: true,
-    }));
   }
 }
 

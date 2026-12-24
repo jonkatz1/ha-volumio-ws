@@ -550,7 +550,7 @@ export class HAAdapter {
     return data.value;
   }
 
-  // ── Cloud pairing (standalone-only stubs) ─────────────────
+  // ── Cloud status (standalone-only stub) ─────────────────
 
   /**
    * Contract parity with VolumioAdapter.fetchCloudStatus. Cloud pairing
@@ -561,16 +561,6 @@ export class HAAdapter {
    * @returns {Promise<null>}
    */
   async fetchCloudStatus() {
-    return null;
-  }
-
-  /**
-   * Contract parity with VolumioAdapter.submitPairCode — standalone-only
-   * like fetchCloudStatus. Always resolves to null.
-   * @param {string} code Pairing code (ignored in HA mode).
-   * @returns {Promise<null>}
-   */
-  async submitPairCode(code) {
     return null;
   }
 

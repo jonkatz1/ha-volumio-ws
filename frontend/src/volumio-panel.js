@@ -15,7 +15,6 @@ import { detectQuality } from "./utils/quality-utils.js";
 import { resolveArt, resolvePlayerArt } from "./utils/format-utils.js";
 import { safeGet, safeSet, safeRemove } from "./utils/storage-utils.js";
 import { createAdapter } from "./adapters/index.js";
-import { pairErrorMessage } from "./utils/cloud-labels.js";
 import { APP_VERSION } from "./version.js";
 import "./components/litgui-icon.js";
 import "./components/top-bar.js";
@@ -127,8 +126,6 @@ class VolumioPanel extends LitElement {
       _settingBrowseViewMode: { type: String, state: true },
       // Cloud pairing state (standalone)
       _cloudStatus: { type: Object, state: true },
-      _cloudPairPending: { type: Boolean, state: true },
-      _cloudPairError: { type: String, state: true },
     };
   }
 
@@ -744,9 +741,6 @@ class VolumioPanel extends LitElement {
     this._settingBrowseViewMode = safeGet("volumio-browse-view-mode", "grid");
     // Cloud pairing state (standalone; polled while settings view is active)
     this._cloudStatus = null;
-    this._pairSubmittedAt = 0;
-    this._cloudPairPending = false;
-    this._cloudPairError = "";
     this._cloudPollTimer = null;
   }
 
@@ -1021,7 +1015,6 @@ class VolumioPanel extends LitElement {
         @volumio-history-clear=${this._onHistoryClear}
         @volumio-setting-change=${this._onSettingChange}
         @volumio-set-ui=${this._onSetUi}
-        @volumio-cloud-pair=${this._onCloudPair}
       >
         <volumio-top-bar
           active-view="${this._activeView}"
@@ -1177,7 +1170,6 @@ class VolumioPanel extends LitElement {
         @volumio-history-clear=${this._onHistoryClear}
         @volumio-setting-change=${this._onSettingChange}
         @volumio-set-ui=${this._onSetUi}
-        @volumio-cloud-pair=${this._onCloudPair}
       >
         <volumio-top-bar
           ?mobile=${true}
@@ -1618,8 +1610,6 @@ class VolumioPanel extends LitElement {
         browse-view-mode="${this._settingBrowseViewMode}"
         .standalone=${this._mode === "volumio"}
         .cloudStatus=${this._cloudStatus}
-        .cloudPairPending=${this._cloudPairPending}
-        .cloudPairError=${this._cloudPairError}
         ui-port="${typeof window !== "undefined" && window.location ? window.location.port : ""}"
         .aboutInfo=${{
           volumioUrl: this._adapter.getVolumioUrl(),
@@ -2587,7 +2577,7 @@ class VolumioPanel extends LitElement {
     }, 1500);
   }
 
-  // ── Cloud pairing (standalone settings) ────────────────────
+  // ── Cloud status (standalone settings) ────────────────────
 
   /**
    * Start/stop the cloud status poll so it runs exactly while the
@@ -2609,48 +2599,7 @@ class VolumioPanel extends LitElement {
   async _fetchCloudStatus() {
     // Adapter contract: never throws; the HA adapter returns null.
     const fetched = await this._adapter.fetchCloudStatus();
-    // Suppress idle for 60s after a submit: the wrapper's 5s file poll
-    // hasn't consumed the code yet — an idle overwrite would flash
-    // "Not paired" mid-pair. Any real progression (claiming, running,
-    // error, revoked) always wins and ends the window.
-    const inWindow = this._pairSubmittedAt && Date.now() - this._pairSubmittedAt < 60000;
-    if (fetched && fetched.state === "idle" && inWindow) return;
-    this._pairSubmittedAt = 0;
     this._cloudStatus = fetched;
-  }
-
-  /**
-   * Pair-code submit from the settings panel's Cloud section (standalone
-   * only — the section that fires this is gated to standalone). The
-   * adapter owns the fetch. Success writes an optimistic "claiming"
-   * status (T57 — the wrapper hasn't consumed the code file yet); the
-   * real status poll takes over from there, with _fetchCloudStatus
-   * suppressing idle overwrites for the submit window.
-   */
-  async _onCloudPair(e) {
-    const { code, origin } = e.detail || {};
-    this._cloudPairPending = true;
-    this._cloudPairError = "";
-    // T70 round 2 (#9): the API origin captured when the code was entered (settings-panel's
-    // PairDraft), never the latest poll - the plugin answers 409 "stale" if the device has since
-    // been pointed at another server.
-    const result = await this._adapter.submitPairCode(code, typeof origin === "string" ? origin : undefined);
-    if (result && result.ok) {
-      this._pairSubmittedAt = Date.now();
-      // Optimistic: the wrapper hasn't seen the code file yet — render
-      // "Pairing…" now; the real status poll takes over from here.
-      this._cloudStatus = {
-        state: "claiming",
-        detail: "code submitted",
-        deviceId: (this._cloudStatus && this._cloudStatus.deviceId) || "",
-      };
-      this._fetchCloudStatus();
-    } else {
-      this._cloudPairError = pairErrorMessage(result);
-      // 409 (not waiting for a code / origin changed): show the device's current state.
-      if (result && result.status === 409) this._fetchCloudStatus();
-    }
-    this._cloudPairPending = false;
   }
 
   _onSourceSelect(e) {

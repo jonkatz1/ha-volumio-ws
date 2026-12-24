@@ -6,8 +6,7 @@
 # everything install.sh added outside the plugin directory is removed,
 # this player's device key and pairing included. A later install starts
 # unpaired. (The player stays listed on the dashboard of the account it
-# was paired with until it is removed there.) This is also how an owner
-# takes back a player that somebody else paired.
+# was paired with until it is removed there.)
 #
 # Volumio removes the plugin directory after this script. If the service
 # can't be stopped the script fails, and Volumio reports the uninstall as
@@ -27,6 +26,7 @@ remove_all() {
   # Every parent is root-owned, and rm -r follows no symlink.
   rm -rf -- "$ROOT/etc/systemd/system/litgui-tunnel.service" \
     "$ROOT/usr/local/sbin/litgui-tunnel-wrapper" \
+    "$ROOT/usr/local/sbin/litgui-link" \
     "$ROOT/etc/litgui-tunnel" \
     "$ROOT/var/lib/litgui-tunnel" \
     "$ROOT/var/lib/litgui-pair" \

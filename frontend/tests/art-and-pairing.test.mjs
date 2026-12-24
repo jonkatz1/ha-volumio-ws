@@ -1,10 +1,10 @@
-// Art addresses and types, and the pairing part of the settings panel: in a frame, and once linked.
+// Art addresses and types, and what the settings panel says about linking the player.
 // Run: npm test --prefix frontend
 import { test, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { resolveArt, resolvePlayerArt } from "../src/utils/format-utils.js";
 import { loadArt, releaseArt } from "../src/utils/art-loader.js";
-import { NOT_YOURS_HINT } from "../src/utils/cloud-labels.js";
+import { LINK_COMMAND } from "../src/utils/cloud-labels.js";
 import "../src/components/settings-panel.js";
 
 const PLAYER = "http://192.168.1.20:3000";
@@ -47,7 +47,7 @@ test("current track: HA's own picture passes; without one the browser loads the 
 
 // ── types ───────────────────────────────────────────────────────
 
-const saved = { fetch: globalThis.fetch, create: URL.createObjectURL, revoke: URL.revokeObjectURL, window: globalThis.window };
+const saved = { fetch: globalThis.fetch, create: URL.createObjectURL, revoke: URL.revokeObjectURL };
 let blobs;
 beforeEach(() => {
   blobs = [];
@@ -58,8 +58,6 @@ afterEach(() => {
   globalThis.fetch = saved.fetch;
   URL.createObjectURL = saved.create;
   URL.revokeObjectURL = saved.revoke;
-  if (saved.window === undefined) delete globalThis.window;
-  else globalThis.window = saved.window;
 });
 
 async function load(type, body = "bytes") {
@@ -92,7 +90,7 @@ test("downloaded art: any other type is dropped, the bytes stay", async () => {
   }
 });
 
-// ── pairing ─────────────────────────────────────────────────────
+// ── linking ─────────────────────────────────────────────────────
 
 function flatten(v) {
   if (v == null || v === false || typeof v === "function") return "";
@@ -101,37 +99,39 @@ function flatten(v) {
   return typeof v === "object" ? "" : String(v);
 }
 
-function settings(cloudStatus, { framed = false, standalone = true } = {}) {
-  const self = { location: { href: "http://volumio.local:3000/settings" } };
-  self.self = self;
-  self.top = framed ? {} : self;
-  globalThis.window = self;
+function settings(cloudStatus, standalone = true) {
   const panel = new (customElements.get("volumio-settings-panel"))();
-  Object.assign(panel, { standalone, cloudStatus });
+  Object.assign(panel, { standalone, cloudStatus, aboutInfo: { volumioUrl: PLAYER } });
   return flatten(panel.render());
 }
 
-const waiting = { state: "idle", detail: "", origin: "https://litgui.com", apiBase: "https://litgui.com" };
+const ID = "0b6f6a0e-3c1a-4c8e-9a43-0d6a1f0c2b11";
+const status = (state) => ({ state, detail: "", name: "Den", deviceId: ID, origin: "https://litgui.com", apiBase: "https://litgui.com" });
+const hasSteps = (out) => out.includes("http://192.168.1.20:3000/dev") && out.includes("ssh volumio@192.168.1.20") && out.includes(LINK_COMMAND) && out.includes("Switch SSH off again");
 
-test("pairing: the code field shows on LitGUI's own page and never inside another page", () => {
+test("the panel takes no pairing code; an unlinked player gives the whole way to link it", () => {
   for (const state of ["idle", "error"]) {
-    assert.match(settings({ ...waiting, state }), /class="pair-input"/);
-    const framed = settings({ ...waiting, state }, { framed: true });
-    assert.doesNotMatch(framed, /pair-input|class="btn"/);
-    assert.match(framed, /Pairing is off while LitGUI is shown inside another page/);
-    assert.match(framed, /href=http:\/\/volumio\.local:3000\/settings target="_blank"/);
+    const out = settings(status(state));
+    assert.doesNotMatch(out, /<input[^>]*type="text"|<button class="btn"/);
+    assert.ok(hasSteps(out), state);
+    assert.doesNotMatch(out, /Not on your dashboard/);
   }
-  assert.doesNotMatch(settings({ ...waiting, state: "running" }, { framed: true }), /Pairing is off/);
 });
 
-test("a linked player says how to tell whose it is and how to take it back; an unlinked one doesn't", () => {
+test("a linked player shows the dashboard's name and ID for it, and the way to take it back", () => {
   for (const state of ["running", "waiting-tunnel", "lapsed"]) {
-    const out = settings({ ...waiting, state, name: "Den" });
-    assert.ok(out.includes(NOT_YOURS_HINT), state);
+    const out = settings(status(state));
+    assert.ok(out.includes(`On the dashboard: "Den", ID ${ID}`), state);
+    assert.match(out, /Not on your dashboard\?/);
+    assert.ok(hasSteps(out), state);
     assert.match(out, /Open your LitGUI dashboard on litgui\.com/);
   }
-  for (const state of ["idle", "error", "claiming", "unavailable", "unsupported", "starting", "revoked"]) {
-    assert.ok(!settings({ ...waiting, state }).includes(NOT_YOURS_HINT), state);
+  assert.ok(settings({ ...status("waiting-tunnel"), name: "" }).includes(`On the dashboard: ID ${ID}`));
+});
+
+test("no linking help while neither applies, nor outside the player's own page", () => {
+  for (const state of ["claiming", "unavailable", "unsupported", "starting", "revoked"]) {
+    assert.ok(!settings(status(state)).includes(LINK_COMMAND), state);
   }
-  assert.ok(!settings({ ...waiting, state: "running" }, { standalone: false }).includes(NOT_YOURS_HINT));
+  assert.ok(!settings(status("running"), false).includes(LINK_COMMAND));
 });

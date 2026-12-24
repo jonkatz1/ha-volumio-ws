@@ -86,13 +86,34 @@ run_main() {  # run_main <script> <cwd> [hook]
         API_BASE_FILE="$CONF_DIR/api-base"
         PAIR_DIR="$R/var/lib/litgui-pair"
         WRAPPER_DST="$R/usr/local/sbin/litgui-tunnel-wrapper"
+        LINK_DST="$R/usr/local/sbin/litgui-link"
         UNIT_FILE="$R/etc/systemd/system/litgui-tunnel.service"
         PLUGIN_DIR="$R/plugin"
+        STATUS_FILE="$R/run/litgui-tunnel/status.json"
         chown() { echo "chown $*" >> "$R/ops.log"; }
         chmod() { echo "chmod $*" >> "$R/ops.log"; command chmod "$@"; }
-        systemctl() { echo "systemctl $*" >> "$R/ops.log"; }
+        sleep() { :; }
+        # The customer: one line of $R/answers per question; no file = no terminal.
+        has_terminal() { [ -e "$R/answers" ]; }
+        read_answer() { IFS= read -r ANSWER < "$R/answers"; sed -i 1d "$R/answers"; }
+        # The service, once started: takes the drop; GOOD... is a valid code, SLOW... gets no answer.
+        systemctl() {
+          echo "systemctl $*" >> "$R/ops.log"
+          [ "$1" = start ] || return 0
+          drop="$R/var/lib/litgui-pair/code"
+          [ -f "$drop" ] || return 0
+          cat "$drop" >> "$R/drops.log"
+          ls "$R/var/lib/litgui-tunnel" >> "$R/drops.log"
+          case "$(tail -n1 "$drop")" in
+            GOOD*) head -n1 "$drop" | cut -d" " -f2 > "$R/var/lib/litgui-tunnel/api-origin"; echo new-id > "$R/var/lib/litgui-tunnel/claimed" ;;
+            HANG*) kill -TERM $$ ;;
+            SLOW*) mkdir -p "$R/run/litgui-tunnel"; echo "{\"state\":\"starting\"}" > "$STATUS_FILE" ;;
+            *) mkdir -p "$R/run/litgui-tunnel"; echo "{\"state\":\"error\",\"detail\":\"claim failed HTTP 400\"}" > "$STATUS_FILE" ;;
+          esac
+          rm -f "$drop"
+        }
         setup_user() { echo "setup_user" >> "$R/ops.log"; eval "$HOOK"; }
-        main
+        if [ -n "${LINK_ONLY:-}" ]; then PLUGIN_DIR=""; link_player; else main; fi
       ' "$1"
   ) > "$R/out.log" 2>&1
 }
@@ -140,7 +161,7 @@ case_fresh_install() {
   check "no chown/chmod through the key path" no_op_through "$R/var/lib/litgui-tunnel/device.key"
   check "staging dir removed" test -z "$(ls -A "$R/var/lib" | grep '^\.litgui-install')"
   check "api-base = prod default" test "$(api_base)" = "https://litgui.com"
-  check "pair dir 2770 volumio:litgui-tunnel requested" eval 'grep -q "^chown volumio:litgui-tunnel $R/var/lib/litgui-pair$" "$R/ops.log" && grep -q "^chmod 2770 $R/var/lib/litgui-pair$" "$R/ops.log"'
+  check "pair dir 2770 root:litgui-tunnel requested" eval 'grep -q "^chown root:litgui-tunnel $R/var/lib/litgui-pair$" "$R/ops.log" && grep -q "^chmod 2770 $R/var/lib/litgui-pair$" "$R/ops.log"'
 }
 
 case_key_symlink_attack() {
@@ -324,6 +345,115 @@ case_manual_plugin_dir_run_keeps_override() {
   check "relative: wrapper placed" cmp -s "$WRAPPER_SRC" "$(wrapper_dst)"
 }
 
+# Linking the player: asked in the installer's terminal, by root.
+answers() {  # answers <line>... (none: no terminal)
+  rm -f "$R/answers" "$R/drops.log"; : > "$R/ops.log"
+  if [ "$#" -gt 0 ]; then printf '%s\n' "$@" > "$R/answers"; fi
+}
+installer() { answers "$@"; run_main "$R/stage/install.sh" "$R/stage"; }
+link_command() { answers "$@"; LINK_ONLY=1 run_main "$R/stage/install.sh" "$R/stage"; }
+said() { grep -qF -- "$1" "$R/out.log"; }
+OLD_ID=0b6f6a0e-3c1a-4c8e-9a43-0d6a1f0c2b11
+seed_link() {
+  local s="$R/var/lib/litgui-tunnel"
+  echo "$OLD_ID" | tee "$s/device-id" > "$s/claimed"
+  echo "${1:-https://litgui.com}" > "$s/api-origin"
+  : > "$s/has-fetched"; echo "$OLD_ID storestorestorestore" > "$s/store"
+  mkdir -p "$R/run/litgui-tunnel"
+  printf '{"state":"running","detail":"tunnel healthy","deviceId":"%s","name":"Den","origin":"https://litgui.com"}\n' "$OLD_ID" > "$R/run/litgui-tunnel/status.json"
+}
+old_link_intact() {
+  local s="$R/var/lib/litgui-tunnel"
+  [ "$(cat "$s/claimed")" = "$OLD_ID" ] && [ "$(cat "$s/device-id")" = "$OLD_ID" ] && [ -e "$s/has-fetched" ] && [ -e "$s/store" ]
+}
+nothing_left() { [ -z "$(ls -A "$R/var/lib/litgui-pair")" ] && ! ls -A "$R/var/lib" | grep -q '^\.litgui'; }
+started_last() { [ "$(grep systemctl "$R/ops.log" | tail -n1)" = "systemctl start litgui-tunnel.service" ]; }
+
+case_t59_link_asked_only_with_a_terminal() {
+  make_stage
+  installer
+  check "no terminal: completed, not asked, says how to link later" eval 'completed && ! said "Pairing code:" && said "Not linked. To link later, run this on the player: sudo litgui-link"'
+  installer ""
+  check "Enter: completed, nothing dropped, says how to link later" eval 'completed && [ ! -e "$R/drops.log" ] && said "sudo litgui-link"'
+  check "the command is in place" cmp -s "$INSTALL" "$R/usr/local/sbin/litgui-link"
+}
+
+case_t59_link_with_a_code() {
+  make_stage
+  installer " good-23ab "
+  check "completed and linked" eval 'completed && said "Linked. Open the player from https://litgui.com/dashboard"'
+  check "the service got the code, tagged for its server" test "$(head -n2 "$R/drops.log" | paste -sd,)" = "origin https://litgui.com,GOOD23AB"
+  check "drop: root's file for the service's group, 0640" eval 'grep -q "^chown root:litgui-tunnel $R/var/lib/.litgui-install.*/code$" "$R/ops.log" && grep -q "^chmod 0640 $R/var/lib/.litgui-install.*/code$" "$R/ops.log"'
+  check "nothing for volumio, nothing left behind" eval '! grep -q "chown volumio" "$R/ops.log" && nothing_left'
+  check "the code is in no logged command and not in the output" eval '! grep -qi "good.\?23ab" "$R/ops.log" "$R/out.log"'
+}
+
+case_t59_link_asks_again_in_place() {
+  make_stage
+  installer "nope" "BADC2345" "GOOD2345"
+  check "linked with the third answer" eval 'completed && said "Linked." && [ "$(grep -c "Pairing code:" "$R/out.log")" = 3 ]'
+  check "a refusal lists the reasons" eval 'said "a typo, older than 15 minutes, already used" && said "confirmed yet, or your plan" '
+  check "a mistyped code goes nowhere" eval '! grep -q NOPE "$R/drops.log"'
+  rm -f "$R/var/lib/litgui-tunnel/claimed"
+  installer "SLOW2345"
+  check "no answer in time: still working, not refused, service left running" eval 'completed && said "Still working. LitGUI keeps trying" && ! said refused && started_last'
+}
+
+case_t59_update_never_touches_a_link() {
+  make_stage
+  installer; seed_link
+  installer "GOOD2345"
+  check "a linked player isn't asked" eval 'completed && ! said "Pairing code:" && said "Link kept" && old_link_intact'
+  installer
+  check "nor without a terminal" eval 'completed && old_link_intact'
+  seed_link https://preview.litgui.com
+  installer "GOOD2345"
+  check "a link made at another server is none here: asked, linked" eval 'completed && said "Linked." && ! said "Replace the link"'
+}
+
+case_t59_link_command_keeps_unless_confirmed() {
+  make_stage
+  installer; seed_link
+  link_command ""
+  check "names the link as the dashboard does; Enter keeps it" eval 'said "linked: \"Den\" (ID $OLD_ID)" && said "Link kept." && old_link_intact && ! grep -q systemctl "$R/ops.log"'
+  link_command
+  check "no terminal keeps it" eval 'said "Link kept." && old_link_intact'
+  link_command "GOOD2345" "y"
+  check "anything but yes keeps it" eval 'said "Replace the link \"Den\" (ID $OLD_ID)?" && old_link_intact && [ ! -e "$R/drops.log" ]'
+  link_command "GOOD2345" "yes"
+  check "yes replaces it" eval 'said "Linked." && [ "$(cat "$R/var/lib/litgui-tunnel/claimed")" = new-id ] && [ ! -e "$R/var/lib/litgui-tunnel/store" ]'
+  check "  the service saw only the new code, no old link" test "$(sed 1,2d "$R/drops.log" | paste -sd,)" = api-origin,device.key
+  check "  names the old entry's slot; nothing left behind" eval 'said "The old entry \"Den\" (ID $OLD_ID) still takes a device slot" && nothing_left'
+}
+
+case_t59_link_comes_back_unless_the_new_one_holds() {
+  local code
+  for code in BADC2345 SLOW2345; do
+    make_stage; installer
+    seed_link
+    link_command "$code" yes ""
+    check "$code: the old link is back and running" eval 'old_link_intact && started_last && said "The old link is back." && nothing_left'
+  done
+  seed_link
+  link_command HANG2345 yes
+  check "terminal gone in the middle: the old link is back and running" eval 'old_link_intact && started_last && nothing_left'
+}
+
+case_t59_link_planted_entries() {
+  make_stage
+  installer
+  mkdir -p "$R/var/lib/litgui-pair/code/x"; echo old > "$R/var/lib/litgui-pair/.code.1.ab"
+  ln -s "$R/victims" "$R/var/lib/litgui-tunnel/claim"
+  installer "GOOD2345"
+  check "what others left in the drop directory is gone; linked" eval 'completed && nothing_left && said "Linked."'
+  check "no symlink followed" victims_intact
+  seed_link
+  printf '{"state":"running","name":"D\033[2J\302\233n","x":""}\n' > "$R/run/litgui-tunnel/status.json"
+  printf '\033[2Jx\n' > "$R/var/lib/litgui-tunnel/device-id"
+  link_command ""
+  check "no control byte from the service reaches root's terminal" eval '! LC_ALL=C grep -q "$(printf "[\001-\010\033\200-\377]")" "$R/out.log"'
+}
+
 # Uninstall ends remote access: run uninstall.sh's remove_all on what a
 # real install (plus a pairing) left in the scratch root.
 UNINSTALL="$(dirname "$INSTALL")/uninstall.sh"
@@ -394,6 +524,13 @@ ALL_CASES=(
   run_without_own_file_refused
   staged_wrapper_symlink_refused
   manual_plugin_dir_run_keeps_override
+  t59_link_asked_only_with_a_terminal
+  t59_link_with_a_code
+  t59_link_asks_again_in_place
+  t59_update_never_touches_a_link
+  t59_link_command_keeps_unless_confirmed
+  t59_link_comes_back_unless_the_new_one_holds
+  t59_link_planted_entries
   t59_uninstall_ends_remote_access
   t59_uninstall_fails_if_service_keeps_running
   posix_sh_syntax

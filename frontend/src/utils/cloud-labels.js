@@ -23,17 +23,17 @@ const STATE_LABELS = {
 };
 
 const CODE_INVALID =
-  "That code isn't valid. It may have expired (codes last 15 minutes) or already been used, or your email isn't verified yet. Get a new code from your dashboard.";
+  "That code isn't valid. It may have expired (codes last 15 minutes) or already been used, your email isn't confirmed yet, or your plan's device limit is reached.";
 
 // Wrapper error details -> user copy. Exact strings first, then prefixes.
 const ERROR_EXACT = {
   "claim failed HTTP 400": CODE_INVALID,
   "claim failed HTTP 429": "Too many attempts. Wait a minute, then try again.",
   "pairing code expired -- enter a new one":
-    "That code expired before it could be used. Get a new one from your dashboard.",
-  "enter the pairing code again": "Enter the pairing code again.",
-  "pairing code was for another server -- enter it again": "Enter the pairing code again.",
-  "claim prep failed (invalid code)": "That code isn't valid. Check it and try again.",
+    "That code expired before it could be used.",
+  "enter the pairing code again": "The pairing code was not used.",
+  "pairing code was for another server -- enter it again": "The pairing code was for another LitGUI server.",
+  "claim prep failed (invalid code)": "That code isn't valid.",
   "401 pre-first-fetch":
     "The server didn't recognise this device right after pairing. Remove it on your dashboard and pair again.",
 };
@@ -48,7 +48,7 @@ function errorLabel(detail) {
   const http = /^claim failed HTTP (\d{3})$/.exec(detail);
   if (http) return `Couldn't reach the LitGUI server (HTTP ${http[1]}). Try again shortly.`;
   if (detail.startsWith("pairing not confirmed -- ")) {
-    return "Pairing wasn't confirmed. Enter the code again, or get a new one.";
+    return "Pairing wasn't confirmed.";
   }
   return "Error: " + (detail || "unknown");
 }
@@ -103,16 +103,14 @@ export function cloudStateLabel(status) {
   return STATE_LABELS[state] || state;
 }
 
-/**
- * Shown while the player is linked to an account: how an owner finds out it is not theirs, and takes
- * it back. The player doesn't know whose account it is, the dashboard does. Uninstalling the plugin
- * removes the pairing (uninstall.sh). "" in every other state.
- */
-export const NOT_YOURS_HINT =
-  "Not on your LitGUI dashboard? Then this player is linked to someone else's account. To take it back, uninstall LitGUI in Volumio → Plugins, install it again and pair it with your own code.";
+/** The command that links this player to an account, in a terminal on the player (plugin/install.sh). */
+export const LINK_COMMAND = "sudo litgui-link";
 
-export function linkedHint(status) {
-  return ["running", "waiting-tunnel", "lapsed"].includes(cloudState(status)) ? NOT_YOURS_HINT : "";
+/** "linked", "unlinked" (it can be linked now) or "" (neither can be said). */
+export function linkState(status) {
+  const state = cloudState(status);
+  if (state === "idle" || state === "error") return "unlinked";
+  return state === "running" || state === "waiting-tunnel" || state === "lapsed" ? "linked" : "";
 }
 
 /** Status dot class. */
@@ -132,46 +130,4 @@ export function cloudDotClass(status) {
   };
   // idle, unavailable, unsupported and unknown states read as inactive grey.
   return DOTS[state] || "dot-grey";
-}
-
-/**
- * T70-L round 2: a device waiting for a code (idle / error) whose status names no LitGUI server
- * runs a plugin older than T72 round 8 (the first to report `origin` in /api/cloud). A code can't
- * be tied to a server there, so pairing stays off: this says why and what to do. "" otherwise.
- */
-export const PAIR_UPDATE_MESSAGE =
-  "This device's LitGUI plugin needs an update before it can be paired. Update LitGUI on the device (Volumio → Plugins), then enter the pairing code.";
-
-export function pairBlockedMessage(status) {
-  const state = cloudState(status);
-  if (state !== "idle" && state !== "error") return "";
-  return status && typeof status.origin === "string" ? "" : PAIR_UPDATE_MESSAGE;
-}
-
-/**
- * T70-L round 4: may a pairing code be submitted against this (latest) status? Only while the
- * device waits for a code (idle / error) AND names its LitGUI server (origin). The submit gate;
- * pairBlockedMessage() is for display only.
- */
-export function pairAllowed(status) {
-  const state = cloudState(status);
-  return (state === "idle" || state === "error") && typeof status.origin === "string";
-}
-
-/**
- * Message for a refused POST /api/pair ({ ok, status, body } from submitPairCode). The plugin
- * answers 409 { state } when it isn't waiting for a code (or the API origin changed), 415/400 for
- * a malformed request, 500 when it could not store the code.
- */
-export const STALE_PAIR_MESSAGE =
-  "This device is now set up for a different LitGUI server. Get a new pairing code from that server's dashboard and enter it.";
-
-export function pairErrorMessage(result) {
-  const status = result ? result.status : 0;
-  const state = result && result.body ? result.body.state : undefined;
-  if (status === 409 && state === "stale") return STALE_PAIR_MESSAGE;
-  if (status === 409) return "Pairing isn't available right now. Try again in a few seconds.";
-  if (status === 400 || status === 415) return "That code isn't valid. Check it and try again.";
-  if (status >= 500) return "The device couldn't save the code. Try again.";
-  return "Couldn't reach the device's pairing service. Try again.";
 }

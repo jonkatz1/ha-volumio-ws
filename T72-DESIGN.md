@@ -317,7 +317,8 @@ Build deltas against §1–§8:
 - **Ambiguous claim.** `claim.js` burns the code and binds the key before it provisions the tunnel, so a claim timeout or 5xx may hide a committed claim. The wrapper writes `claim-pending` before sending the claim. On 000 or 5xx it keeps the original deviceId and reconciles with an authenticated token fetch for that id: 200, or a 503 carrying `"bound":true`, means paired; 401 means not committed (the kept code is retried with a fresh register); anything else retries. No new id is minted while a claim is pending, and the marker survives restarts. It is abandoned after the 15-minute code TTL, leaving a pairable error state.
 - **Server contract (for T69).** On `POST /api/devices/token`, the authenticated-but-unprovisioned 503 body adds `"bound": true`; no other 503 (middleware, limiter) carries it. Together with the consumeChallenge DB-error → 503 fix, this makes 401 mean "no binding" and 503+bound mean "bound". Without the field, a committed claim whose tunnel never provisions keeps reconciling until the TTL.
 - **Monotonic clock.** Poll deadlines, the 60-second confirmation and the pairing-code age use `/proc/uptime` (`mono_now`), never `SECONDS` or wall time. Scheduling still counts from poll start.
-- **No secrets in argv.** Request bodies go to curl on stdin (`--data-binary @-`). `/api/pair` hands the code over as the target text of a dangling symlink (Volumio's web server returns any ordinary file `volumio` can read) and never replaces one that is still waiting; `install.sh` makes the pairing dir 2770 volumio:litgui-tunnel (setgid).
+- **T59: the pairing form is gone.** Everything below about `/api/pair` is history: install.sh (`link_player`, also `sudo litgui-link`) asks for the code in a terminal, as root, and writes the same tagged drop. The pairing dir is 2770 root:litgui-tunnel. The wrapper is unchanged.
+- **No secrets in argv.** Request bodies go to curl on stdin (`--data-binary @-`). `/api/pair` writes the code through an O_EXCL temp file, forced to 0640, then renames it into place; `install.sh` makes the pairing dir 2770 volumio:litgui-tunnel (setgid).
 - **Smaller wrapper fixes.**
   - A confirmation 200 without `connEpoch` keeps the remembered epoch.
   - TERM during a launch is deferred until `CF_PID` is captured.
@@ -566,7 +567,7 @@ Base `d674a99`. Only the wrapper-owned findings are covered here; the server fin
   - Every start removes a legacy file still present next to a published origin, which finishes an interrupted upgrade.
   - A stop before or after the publish never leaves an identity without either record.
 - **Origin-tagged pairing drop (CombSecCodex1 F7).**
-  - Format: `index.js` reads `/etc/litgui-tunnel/api-base` per request (first line, whitespace removed, must match install.sh's https rule, else 409 `unavailable`). It writes the drop as `origin <api-base>\n<code>` (atomic; the target text of a symlink).
+  - Format: `index.js` reads `/etc/litgui-tunnel/api-base` per request (first line, whitespace removed, must match install.sh's https rule, else 409 `unavailable`). It writes the drop as `origin <api-base>\n<code>\n` (atomic, 0640, as before).
   - Checking:
     - `take_code` reads the file once (≤ 512 bytes) and removes it.
     - A tag other than `API_BASE` byte for byte is discarded with a pairable error "pairing code was for another server -- enter it again".
