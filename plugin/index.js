@@ -309,12 +309,10 @@ ControllerLitGUI.prototype.onStart = function () {
 };
 
 // The tunnel service's status, or null when absent or not a JSON object.
-// writtenAt: the file's own time, for LinkWindow.
 ControllerLitGUI.prototype._readStatus = function () {
   try {
     var status = JSON.parse(fs.readFileSync(this.statusFile, 'utf8'));
     if (!status || typeof status !== 'object' || Array.isArray(status)) return null;
-    Object.defineProperty(status, 'writtenAt', { value: fs.statSync(this.statusFile).mtimeMs });
     return status;
   } catch (e) {
     return null;

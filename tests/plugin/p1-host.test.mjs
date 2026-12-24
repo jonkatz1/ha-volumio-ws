@@ -666,8 +666,7 @@ test("every open Volumio page is told once when a code has linked the player, an
 // ---- link-window.js ----
 const HOUR = 3600;
 function windowAt(file = null) {
-  const clock = { up: 1000, wall: 1_800_000_000_000 };
-  clock.pass = (s) => { clock.up += s; clock.wall += s * 1000; };
+  const clock = { up: 1000, pass: (s) => { clock.up += s; } };
   const openFile = path.join(scratch, "link-open");
   const bootIdFile = path.join(scratch, "boot-id");
   fs.writeFileSync(bootIdFile, "11111111-2222-3333-4444-555555555555\n");
@@ -675,7 +674,7 @@ function windowAt(file = null) {
   else fs.writeFileSync(openFile, file);
   const offFile = path.join(scratch, "linking-off-unit");
   fs.rmSync(offFile, { force: true });
-  const start = () => new LinkWindow({ openFile, bootIdFile, offFile, uptime: () => clock.up, now: () => clock.wall });
+  const start = () => new LinkWindow({ openFile, bootIdFile, offFile, uptime: () => clock.up });
   return [start(), clock, bootIdFile, openFile, start];
 }
 const idle = { state: "idle", detail: "waiting for pairing code" };
@@ -709,7 +708,7 @@ test("linking: switched off by hand stays off over a restart and an update, unti
   clock.pass(600);
   assert.equal(w.secondsLeft(idle), 0, "and goes back to off");
   assert.equal(w.secondsLeft({ state: "waiting-tunnel" }), 0);
-  const unlinked = { state: "idle", detail: "access revoked -- enter a new pairing code", writtenAt: clock.wall };
+  const unlinked = { state: "idle", unlinked: `${BOOT} ${clock.up}` };
   assert.equal(w.secondsLeft(unlinked), HOUR);
   await new Promise((r) => setTimeout(r, 50));
   assert.equal(start().secondsLeft(unlinked), HOUR);
@@ -728,20 +727,24 @@ test("linking: the switch is 10 minutes and ends with a link; the installer open
   assert.equal(w.secondsLeft(idle), HOUR);
 });
 
-test("linking: an hour after a confirmed removal, kept through a refused code", () => {
-  const [w, clock] = windowAt();
-  const unlinked = { state: "idle", detail: "access revoked -- enter a new pairing code", writtenAt: clock.wall };
+test("linking: an hour after a confirmed removal, by uptime and within that boot", () => {
+  const [w, clock, bootIdFile, , start] = windowAt();
+  const unlinked = { state: "idle", detail: "access revoked -- enter a new pairing code", unlinked: `${BOOT} ${clock.up}` };
   clock.pass(60);
   assert.equal(w.secondsLeft(unlinked), HOUR - 60);
-  assert.equal(w.secondsLeft({ state: "error", detail: "claim failed HTTP 400", writtenAt: clock.wall }), HOUR - 60);
+  assert.equal(w.secondsLeft({ ...unlinked, state: "error", detail: "claim failed HTTP 400" }), HOUR - 60, "a refused code");
+  assert.equal(start().secondsLeft(unlinked), HOUR - 60, "Volumio restarted");
   clock.pass(HOUR);
   assert.equal(w.secondsLeft(unlinked), 0);
-  const [w2, clock2] = windowAt();
-  const again = { ...unlinked, writtenAt: clock2.wall - 1000 };
-  assert.ok(w2.secondsLeft(again) > 0);
-  w2.close();
-  assert.equal(w2.secondsLeft(again), 0, "switched off");
-  assert.equal(w2.secondsLeft({ state: "revoked", detail: "verifying with server", writtenAt: clock2.wall + 1 }), 0, "not before it is confirmed");
+  assert.equal(w.secondsLeft({ ...unlinked, writtenAt: Date.now() }), 0, "whatever the clock and the file's time say");
+  for (const bad of ["", 5, null, `${BOOT} ${clock.up + 1}`, `${BOOT} x`]) assert.equal(w.secondsLeft({ ...unlinked, unlinked: bad }), 0, String(bad));
+  const again = { ...unlinked, unlinked: `${BOOT} ${clock.up}` };
+  assert.equal(w.secondsLeft(again), HOUR);
+  fs.writeFileSync(bootIdFile, "99999999-2222-3333-4444-555555555555\n");
+  assert.equal(w.secondsLeft(again), 0, "rebooted");
+  fs.writeFileSync(bootIdFile, `${BOOT}\n`);
+  w.close();
+  assert.equal(w.secondsLeft(again), 0, "switched off");
 });
 
 test("every reply refuses to be framed: page, bundle, deep link, API, refusals", async () => {

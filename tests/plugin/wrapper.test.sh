@@ -303,8 +303,15 @@ case_t59_revoke_discards_waiting_code() {
   check "back to idle" wait_for 40 state_is idle
   check "no longer linked: status says so" test "$(status_get claimed)" = false
   check "waiting code deleted" no_drop
+  local at; at="$(status_get unlinked)"
+  check "when it ended: this boot, its uptime (got $at)" eval '[ "${at%% *}" = boot-1 ] && in_range "${at#* }" $(( $(mono_harness) - 30 )) "$(mono_harness)"'
   command sleep 2
   check "never claimed with it" eval 'state_is idle && [ "$(reqs claim)" = 1 ] && [ "$(reqs register)" = 1 ]'
+  ctl code '{"code":"NEWCODE2","name":"Den"}' > /dev/null
+  drop_code NOTVALID
+  check "a refused code: the time stays" wait_for 30 eval 'state_is error && [ "$(status_get unlinked)" = "$at" ]'
+  drop_code NEWCODE2
+  check "linked again: gone" wait_for 30 eval 'state_is running && [ -z "$(status_get unlinked)" ]'
 }
 
 case_revoke_confirmed_returns_idle() {

@@ -204,14 +204,17 @@ json_escape() {
 # origin root's api-base names, and tags the drop with it.
 # "claimed": this player has an identity, whatever the tunnel does (an
 # "error" can be a crashed tunnel): /api/pair takes no code then.
+# "unlinked": "<boot id> <uptime>" of the last confirmed removal, until
+# the player is linked again: link-window.js takes a code for a while.
+UNLINKED_AT=""
 ACTIVE_ORIGIN=""
 status_write() {
   local id="" claimed=false tmp="$RUN_DIR/.status.json.$$"
   [[ "$DEVICE_ID" =~ $UUID_RE ]] && id="$DEVICE_ID"
-  [ ! -f "$CLAIMED_FLAG" ] || claimed=true
+  if [ -f "$CLAIMED_FLAG" ]; then claimed=true; UNLINKED_AT=""; fi
   {
-    printf '{"state":"%s","detail":"%s","deviceId":"%s","name":"%s","origin":"%s","claimed":%s}\n' \
-      "$(json_escape "$1")" "$(json_escape "${2:-}")" "$id" "${DEVICE_NAME:-}" "$(json_escape "$ACTIVE_ORIGIN")" "$claimed" \
+    printf '{"state":"%s","detail":"%s","deviceId":"%s","name":"%s","origin":"%s","claimed":%s,"unlinked":"%s"}\n' \
+      "$(json_escape "$1")" "$(json_escape "${2:-}")" "$id" "${DEVICE_NAME:-}" "$(json_escape "$ACTIVE_ORIGIN")" "$claimed" "$(json_escape "$UNLINKED_AT")" \
       > "$tmp" && mv -f "$tmp" "$RUN_DIR/status.json"
   } 2>/dev/null || rm -f "$tmp" 2>/dev/null || true
 }
@@ -1429,6 +1432,8 @@ confirm_revoke() {
         clear_identity
         LAPSED_STATE=""
         IDLE_DETAIL="access revoked -- enter a new pairing code"
+        boot_id; mono_now
+        UNLINKED_AT="$BOOT $NOW"
         CONFIRM_RESULT=cleared
         return 0
         ;;

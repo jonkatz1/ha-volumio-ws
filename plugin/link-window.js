@@ -19,8 +19,6 @@ var OPEN_FILE = '/etc/litgui-tunnel/link-open';
 var BOOT_ID_FILE = '/proc/sys/kernel/random/boot_id';
 var AFTER_UNLINK_S = 3600;
 var SWITCH_S = 600;
-// litgui-tunnel-wrapper.sh confirm_revoke: the detail of "idle" after a confirmed removal.
-var UNLINKED = /^access revoked\b/;
 var LINKED = { running: true, 'waiting-tunnel': true, lapsed: true };
 
 /** Of a service status (index.js _readStatus; null: none): linked to an account, whatever the tunnel does. */
@@ -38,9 +36,8 @@ function LinkWindow(opts) {
   this.openFile = opts.openFile || OPEN_FILE;
   this.bootIdFile = opts.bootIdFile || BOOT_ID_FILE;
   this.uptime = opts.uptime || os.uptime;
-  this.now = opts.now || Date.now;
   this.offFile = opts.offFile;
-  this.until = 0; // uptime; the switch, or an unlink seen
+  this.until = 0; // uptime; the switch
   this.off = fs.existsSync(this.offFile); // by hand: no hours, only the switch
 }
 
@@ -66,19 +63,28 @@ LinkWindow.prototype.secondsLeft = function (status) {
     return 0;
   }
   if (this.off) return Math.max(0, this.until - up);
-  if (status && status.state === 'idle' && UNLINKED.test(String(status.detail))) {
-    var age = (this.now() - status.writtenAt) / 1000;
-    if (age >= 0) this.until = Math.max(this.until, up + AFTER_UNLINK_S - age);
-  }
-  return Math.max(0, this.until - up, this._installerUntil() - up);
+  // The wrapper's status: when it dropped a link the server confirmed as removed.
+  var unlinkedAt = this._ofThisBoot(status && status.unlinked);
+  var afterUnlink = unlinkedAt > 0 && unlinkedAt <= up ? unlinkedAt + AFTER_UNLINK_S - up : 0;
+  return Math.max(0, this.until - up, afterUnlink, this._installerUntil() - up);
 };
 
 /** The end of the installer's hour, in this boot's uptime; 0 without one. */
 LinkWindow.prototype._installerUntil = function () {
   try {
-    var m = /^([0-9a-f-]{36}) ([0-9]{1,12})\n$/.exec(fs.readFileSync(this.openFile, 'utf8'));
-    if (!m || m[1] !== fs.readFileSync(this.bootIdFile, 'utf8').trim()) return 0;
-    return Number(m[2]);
+    var line = fs.readFileSync(this.openFile, 'utf8');
+    return line.slice(-1) === '\n' ? this._ofThisBoot(line.slice(0, -1)) : 0;
+  } catch (e) {
+    return 0;
+  }
+};
+
+/** The uptime in "<boot id> <uptime>"; 0 for another boot's or anything else. */
+LinkWindow.prototype._ofThisBoot = function (text) {
+  var m = /^([0-9a-f-]{36}) ([0-9]{1,12})$/.exec(text);
+  if (!m) return 0;
+  try {
+    return m[1] === fs.readFileSync(this.bootIdFile, 'utf8').trim() ? Number(m[2]) : 0;
   } catch (e) {
     return 0;
   }
