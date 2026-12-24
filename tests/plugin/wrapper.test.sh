@@ -1678,6 +1678,7 @@ case_r7_origin_mismatch_on_token_never_clears() {
   WRAPPER_EXTRA="$D1_TRACE"
   pair_running || { bad "setup pair"; return; }
   local t0 c0
+  t0="$(reqs token)"; wait_for 30 eval '[ "$(reqs token)" -gt "$t0" ]' # between two rechecks, not inside one
   t0="$(reqs token)"; c0="$(reqs challenge)"
   ctl auth '{"origin":"https://litgui.com"}' > /dev/null
   check "rechecks: many mismatches, no token request" wait_for 60 eval '[ "$(reqs challenge)" -ge $(( c0 + 6 )) ] && [ "$(reqs token)" = "$t0" ]'
