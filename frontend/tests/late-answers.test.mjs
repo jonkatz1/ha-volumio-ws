@@ -27,6 +27,10 @@ class FakeSocket {
   send(m) { this.sent.push(m); }
 }
 
+/** What the page keeps between visits. */
+const kept = new Map();
+globalThis.localStorage = { getItem: (k) => kept.get(k) ?? null, setItem: (k, v) => kept.set(k, String(v)), removeItem: (k) => kept.delete(k) };
+
 /** `proven`: this player has shown that it returns the ref. */
 async function connected(proven = true) {
   globalThis.WebSocket = FakeSocket;
@@ -38,6 +42,22 @@ async function connected(proven = true) {
   socket.receive("pushMyCollectionStats", { songs: 1 });
   if (proven) await prove(adapter, socket);
   return { adapter, socket };
+}
+
+/** The next connection, up to where lists may be asked for. */
+async function reconnected(version) {
+  const socket = FakeSocket.last;
+  socket.listeners.message({ data: "40" });
+  socket.receive("pushMyCollectionStats", { songs: 1 });
+  if (version) socket.receive("pushSystemVersion", { systemversion: version });
+  await tick();
+  return socket;
+}
+
+function lose(socket) {
+  socket.readyState = 3;
+  socket.listeners.close({ code: 1006 });
+  mock.timers.tick(5000);
 }
 
 async function prove(adapter, socket) {
@@ -56,6 +76,7 @@ function timed(name, fn) {
     } finally {
       mock.timers.reset();
       globalThis.WebSocket = RealWebSocket;
+      kept.clear();
     }
   });
 }
@@ -112,7 +133,7 @@ timed("browse: a Volumio that doesn't return the ref gets one list request at a 
   await adapter.disconnect();
 });
 
-timed("browse: the first answer with a ref lets the others go together; a new connection has to show it again", async () => {
+timed("browse: the first answer with a ref lets the others go together", async () => {
   const { adapter, socket } = await connected(false);
   const lists = ["a", "b", "c"].map((uri) => adapter.call("browse", { uri }));
   await tick();
@@ -124,18 +145,78 @@ timed("browse: the first answer with a ref lets the others go together; a new co
   socket.receive("pushBrowseLibrary", page("c", c.ref));
   socket.receive("pushBrowseLibrary", page("b", b.ref));
   assert.deepEqual((await Promise.all(lists)).map(first), ["a", "b", "c"]);
-
-  socket.readyState = 3;
-  socket.listeners.close({ code: 1006 });
-  mock.timers.tick(5000);
-  const next = FakeSocket.last;
-  next.listeners.message({ data: "40" });
-  next.receive("pushMyCollectionStats", { songs: 1 });
-  adapter.call("browse", { uri: "d" });
-  adapter.call("browse", { uri: "e" });
-  await tick();
-  assert.deepEqual(uris(next), ["d"]);
   await adapter.disconnect();
+});
+
+timed("browse: once a player has returned the ref, the list it sends after a removal is never taken for an answer: not on the next connection, nor after the page was opened again", async () => {
+  const { adapter, socket } = await connected();
+  socket.receive("pushSystemVersion", { systemversion: "4.119" });
+  lose(socket);
+  const check = async (a, s) => {
+    await a.call("favorites_remove", { uri: "x" });
+    const lists = [a.call("browse", { uri: "a" }), a.call("browse", { uri: "b" })];
+    await tick();
+    assert.deepEqual(uris(s), ["a", "b"], "nor do lists wait for each other");
+    s.receive("pushBrowseLibrary", page("favourites left"));
+    await tick();
+    const [ra, rb] = s.of("browseLibrary");
+    s.receive("pushBrowseLibrary", page("a", ra.ref));
+    s.receive("pushBrowseLibrary", page("b", rb.ref));
+    assert.deepEqual((await Promise.all(lists)).map(first), ["a", "b"]);
+  };
+  await check(adapter, await reconnected());
+  assert.deepEqual([...kept.values()], ["4.119"], "also before the version is known again");
+  await adapter.disconnect();
+
+  const later = await connected(false);
+  await check(later.adapter, later.socket);
+  await later.adapter.disconnect();
+});
+
+timed("browse: another Volumio version on the player has to show it again", async () => {
+  const { adapter, socket } = await connected();
+  socket.receive("pushSystemVersion", { systemversion: "4.119" });
+  lose(socket);
+  const next = await reconnected("4.120");
+  const lists = [adapter.call("browse", { uri: "a" }), adapter.call("browse", { uri: "b" })];
+  await tick();
+  assert.deepEqual(uris(next), ["a"]);
+  next.receive("pushBrowseLibrary", page("a"));
+  await tick();
+  next.receive("pushBrowseLibrary", page("b"));
+  assert.deepEqual((await Promise.all(lists)).map(first), ["a", "b"]);
+  // Said only while a list is out that relied on it: that one is asked for again.
+  await adapter.disconnect();
+  assert.equal(kept.size, 0);
+  kept.set("litgui-list-refs:player", "4.119");
+  const { adapter: b, socket: s } = await connected(false);
+  const list = b.call("browse", { uri: "c" });
+  await tick();
+  s.receive("pushSystemVersion", { systemversion: "4.120" });
+  await tick();
+  const fresh = await reconnected("4.120");
+  assert.deepEqual(uris(fresh), ["c"]);
+  fresh.receive("pushBrowseLibrary", page("c"));
+  assert.equal(first(await list), "c");
+  await b.disconnect();
+});
+
+timed("browse: a player that never returned the ref, after a removal: which list this is can't be known, so it is asked for on a new connection", async () => {
+  for (const [service, data] of [["favorites_remove", { uri: "x" }], ["playlist_remove_track", { name: "p", uri: "x" }], ["playlist_delete", { name: "p" }]]) {
+    const { adapter, socket } = await connected(false);
+    await adapter.call(service, data);
+    const a = adapter.call("browse", { uri: "a" });
+    await tick();
+    socket.receive("pushBrowseLibrary", page("what is left"));
+    await tick();
+    const next = FakeSocket.last;
+    assert.notEqual(next, socket, service);
+    await reconnected();
+    assert.deepEqual(uris(next), ["a"]);
+    next.receive("pushBrowseLibrary", page("a"));
+    assert.equal(first(await a), "a");
+    await adapter.disconnect();
+  }
 });
 
 timed("browse: without a ref, a list given up takes its socket with it, and the one that waited goes out on the next", async () => {
