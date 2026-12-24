@@ -474,10 +474,19 @@ ControllerLitGUI.prototype._startExpress = function () {
   // T70-T round 5: a player tap from the LAN page (same handler as the pluginEndpoint path).
   // JSON only, like /api/pair (a cross-site form can't send it without a preflight); the P-1
   // Host allowlist and the same-host CORS rule above apply.
+  // P9: the phone app remembers addresses, and another player can take one over. It names the
+  // player it means in X-LitGUI-Player (the uuid Volumio gives in pushDeviceInfo); anything but
+  // this player's own id is refused before the tap is looked at. A header, not a body field:
+  // plugins from before this refuse unknown body fields but ignore the header. Without it (LAN
+  // page, older apps) nothing is compared.
   app.post('/api/tap', function (req, res) {
     var mediaType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
     if (mediaType !== 'application/json') {
       return res.status(415).json({ error: 'content-type must be application/json' });
+    }
+    var player = req.headers['x-litgui-player'];
+    if (player !== undefined && player !== self.commandRouter.sharedVars.get('system.uuid')) {
+      return res.status(403).json({ error: 'wrong_player' });
     }
     self.taps.handle(req.body).then(function (r) {
       res.status(r.status).json(r.body);
