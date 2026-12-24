@@ -12,9 +12,10 @@
  *                                the player's socket.io WebSocket, frames as they are
  *                                It opens only once the device at the other end proved to be this
  *                                player; taps, rest and art need that socket open
- *   tap(id, body)             -> { status, body }; rejects with code "not_sent" when nothing left
- *                                the phone, with anything else when no answer came. The tap names
- *                                the player: another one's plugin answers 403 wrong_player
+ *   tap(id, body, socket)     -> { status, body }; rejects with code "not_sent" when nothing left
+ *                                the phone, with anything else when no answer came. It goes out only
+ *                                while `socket` (from openSocket) is open, and names the player:
+ *                                another one's plugin answers 403 wrong_player
  *   rest(id, endpoint, data)  -> { status, body } of Volumio's pluginEndpoint
  *   artBase(id)               -> URL prefix the native layer serves this player's /albumart under
  *   art(id, ref, { signal })  -> Response for a player-relative art ref ("/albumart?…")
@@ -143,7 +144,8 @@ export class AppAdapter extends VolumioAdapter {
   async _tapSend(body, signal) {
     this._wrongPlayer = false;
     const socket = this._ws;
-    const sent = this._litnet.tap(this._playerId, body);
+    if (!socket) return null;
+    const sent = this._litnet.tap(this._playerId, body, socket);
     // Also when this try has timed out by then: the retry must not go out on the same connection.
     sent.then((r) => { if (isWrongPlayer(r.status, r.body)) this._leaveWrongPlayer(socket); }, () => {});
     try {

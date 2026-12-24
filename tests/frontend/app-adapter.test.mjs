@@ -53,10 +53,10 @@ class FakePipe extends EventTarget {
 
 function fakeLitNet() {
   const net = {
-    pipes: [], taps: [], rests: [], arts: [], artCleared: 0, watchers: new Set(), players: [ME],
+    pipes: [], taps: [], tapPipes: [], rests: [], arts: [], artCleared: 0, watchers: new Set(), players: [ME],
     onTap: async (body) => ({ status: 200, body: { id: body.id, outcome: "ok", state: null } }),
     openSocket(id) { assert.equal(id, ME.id); const p = new FakePipe(); net.pipes.push(p); return p; },
-    tap(id, body) { assert.equal(id, ME.id); net.taps.push(body); return net.onTap(body); },
+    tap(id, body, pipe) { assert.equal(id, ME.id); net.taps.push(body); net.tapPipes.push(net.pipes.indexOf(pipe)); return net.onTap(body); },
     async rest(id, endpoint, data) { net.rests.push([id, endpoint, data]); return { status: 200, body: { success: true, data: { success: true, value: "bio" } } }; },
     artBase: (id) => `https://localhost/_litnet/art/${id}`,
     async art(id, ref) { net.arts.push([id, ref]); return new Response("img"); },
@@ -233,8 +233,18 @@ test("wrong_player after the page's try timed out: that connection is left once,
   assert.equal(await tap, "ok");
   assert.equal(net.taps.length, 2);
   assert.equal(net.taps[0].id, net.taps[1].id);
+  assert.deepEqual(net.tapPipes, [0, 1], "each try names the connection it was made on");
   assert.equal(net.pipes.length, 2);
   assert.equal(net.pipe.readyState, 1);
+});
+
+test("a tap without a connection isn't handed to the native layer", async () => {
+  const { a, net } = await connected();
+  net.pipe.drop();
+  const tap = a._tap("pause");
+  for (let i = 0; i < 3; i++) { await flush(); mock.timers.tick(250); }
+  assert.equal(await tap, "not_delivered");
+  assert.deepEqual(net.taps, []);
 });
 
 test("wrong_player from an earlier connection leaves a newer one and its taps alone", async () => {
