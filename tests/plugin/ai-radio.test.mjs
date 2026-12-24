@@ -8,12 +8,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
 import { withEnv, flush, stateFile, PLAN, songs, queuedAs, hexN, uuid, T0, UID, GID } from "./ai-harness.mjs";
 
 const require = createRequire(import.meta.url);
-const { songKey } = require("../../plugin/ai-radio.js");
+const { songKey, AiRadio } = require("../../plugin/ai-radio.js");
 
 // ── §3.2 T-R1..T-R6, LAN re-check ─────────────────────────────────────────────
 
@@ -1130,9 +1132,12 @@ test("artist queries: 25 different songs, whatever copies they have; the pick re
   const names = Array.from({ length: 10 }, (_, i) => `Artist ${i}`);
   const y = await gathered(env, names.map((q) => ({ q, kind: "artist" })), Object.fromEntries(names.map((q) => [q, answer(...twice(q, 30))])));
   assert.ok(y.artists.length <= 200 && Buffer.byteLength(JSON.stringify(env.steps[1].body)) <= 20480 - 1024);
-  assert.deepEqual(names.map((a) => y.artists.filter((b) => b === a).length), Array(10).fill(10), "ten artists share 100");
+  assert.deepEqual(names.map((a) => y.artists.filter((b) => b === a).length), Array(10).fill(20), "ten artists, in turn");
   const mixed = await gathered(env, [...names.slice(0, 4).map((q) => ({ q, kind: "artist" })), { q: "rock", kind: "genre" }], { ...Object.fromEntries(names.map((q) => [q, answer(...twice(q, 30))])), rock: answer(...by("Other", 25)) });
-  assert.equal(mixed.artists.length, 125, "only artist queries share it");
+  assert.deepEqual([mixed.artists.length, mixed.artists.filter((a) => a === "Other").length], [125, 25]);
+  const crowded = await gathered(env, [...names.slice(0, 8).map((q) => ({ q, kind: "artist" })), ...["rock", "pop"].map((q) => ({ q, kind: "genre" }))],
+    { ...Object.fromEntries(names.map((q) => [q, answer(...twice(q, 30))])), rock: answer(...by("Rock", 25)), pop: answer(...by("Pop", 25)) });
+  assert.deepEqual(["Rock", "Pop"].map((g) => crowded.artists.filter((a) => a === g).length), [25, 25], "the artists leave the other queries their songs");
   // with want.versions each recording is a song
   env.stepScript.plan = { status: 200, body: { title: "x", queries: [{ q: "Queen", kind: "artist" }], want: { artists: ["Queen"], versions: true } } };
   await yearsFor(env, { Queen: answer(...["Live", "Demo", "Remix", "Acoustic", "Live at Wembley"].map((v) => songOf("qobuz", "Queen", "A", { title: `Innuendo (${v})` })), ...by("ABBA", 3)) });
@@ -1147,7 +1152,7 @@ test("artist queries: eight artists with long Cyrillic titles all fit the pick r
     songOf("qobuz", a, album, { title: `${i} Последний герой нашего времени и его песни` })), albumOf("qobuz", a, album, 1985 + k))]));
   await gathered(env, names.map((q) => ({ q, kind: "artist" })), results);
   const rows = env.steps[1].body.candidates;
-  assert.deepEqual(names.map((a) => rows.filter((c) => c.a === a).length), Array(8).fill(12));
+  assert.ok(names.every((a) => rows.filter((c) => c.a === a).length >= 12), rows.length);
   assert.deepEqual(rows.filter((c) => c.y !== 1985 + names.indexOf(c.a)), []);
 }));
 
@@ -1166,6 +1171,91 @@ test("artist queries: the same Build again, its songs still queued: what the sea
   assert.deepEqual((await gathered(env, plan, many)).artists.slice(0, 6), Array(6).fill("Queen"));
 }));
 
+test("artist queries: with fewer than 5 of the artist's songs in the search, the first album is the one opened, as for any query", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const compilation = albumOf("qobuz", "Various Artists", "UK Garage"), theirs = albumOf("qobuz", "Zed Bias", "Gone");
+  const results = (n) => ({ "Zed Bias": answer(compilation, theirs, ...by("Zed Bias", n)), [`browse:${compilation.uri}`]: answer(...by("Wookie", 4)), [`browse:${theirs.uri}`]: answer() });
+  const x = await gathered(env, [{ q: "Zed Bias", kind: "artist" }], results(4));
+  assert.deepEqual([x.artists, x.albums], [[...Array(4).fill("Zed Bias"), ...Array(4).fill("Wookie")], [compilation.uri]]);
+  assert.deepEqual((await gathered(env, [{ q: "Zed Bias", kind: "artist" }], results(5))).albums, [theirs.uri]);
+}));
+
+test("artist queries: queued songs don't use up an artist's places", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const names = ["A one", "B two", "C three"], results = Object.fromEntries(names.map((a) => [a, answer(...by(a, 40))]));
+  env.v.queue.push(...results["A one"].navigation.lists[0].items.slice(0, 30).map(queuedAs));
+  const x = await gathered(env, names.map((q) => ({ q, kind: "artist" })), results);
+  assert.deepEqual(names.map((a) => x.artists.filter((b) => b === a).length), [10, 25, 25]);
+}));
+
+test("artist queries: a huge answer is held to the pool's bounds", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const item = (artist, i, service = "qobuz") => ({ type: "song", service, title: `${artist} ${i}`, artist, album: `Album ${i}`, uri: `${service}://song/${artist.length}${i}` });
+  const many = { navigation: { lists: Array.from({ length: 3000 }, (_, i) => ({ items: [item("Queen", i), item("Queen", i, "tidal"), item("Somebody", i)] })) } };
+  let pool;
+  const fill = env.ai.constructor.prototype._gatherQuery;
+  env.ai._gatherQuery = function (job, p, ...more) { pool = p; return fill.call(this, job, p, ...more); };
+  await gathered(env, ["Queen", "queen live", "queen best"].map((q) => ({ q, kind: "artist" })), { Queen: many, "queen live": many, "queen best": many });
+  assert.ok(pool.others.length <= 200 && pool.songs.size <= 200 + 3 * 25 && pool.tracks.size <= 2 * pool.songs.size, `${pool.songs.size} ${pool.tracks.size}`);
+}));
+
+// What the live plugin (888058b) and this one send for the same plan, answers, queue and failing albums.
+test("against the live plugin: 5 candidates there are 5 here, and every artist with a song left has one in the request", async (t) => {
+  let live;
+  try {
+    live = execFileSync("git", ["-C", fileURLToPath(new URL("../..", import.meta.url)), "show", "888058b:plugin/ai-radio.js"], { encoding: "utf8", maxBuffer: 1 << 24, stdio: ["ignore", "pipe", "ignore"] });
+  } catch {
+    return t.skip("888058b is not in this clone");
+  }
+  const old = { exports: {} };
+  new Function("module", "exports", "require", live)(old, old.exports, createRequire(import.meta.url));
+  let seed = 7;
+  const rnd = (n) => { // mulberry32
+    let x = (seed = (seed + 0x6d2b79f5) | 0);
+    x = Math.imul(x ^ (x >>> 15), x | 1);
+    x ^= x + Math.imul(x ^ (x >>> 7), x | 61);
+    return Math.floor((((x ^ (x >>> 14)) >>> 0) / 4294967296) * n);
+  };
+  const ARTISTS = ["Lamb", "Lamb of God", "Queen", "Queen Latifah", "Zed Bias", "Кино", "Tyler, The Creator"];
+  const candidates = async (AiRadio, { queries, answers, albums, queue, want }) => {
+    let body = null;
+    const ai = new AiRadio({ tunnelUid: 0, volumioGid: 0, volumio: { readState: () => ({ queue, position: 0, status: "stop", service: "" }), search: async (q) => answers[q],
+      browse: async (uri) => { if (uri && !albums[uri]) throw new Error("down"); return uri ? albums[uri] : {}; } },
+    postStep: async (b) => (b.stage === "plan" ? { status: 200, body: { title: "x", queries, want } } : ((body = structuredClone(b)), { status: 503, body: {} })) });
+    ai._gate = () => ({ token: "", iss: "" });
+    const job = (ai.job = { id: "x", phase: "planning", prompt: "x", count: 10, seed: null, error: null });
+    await ai._runJob(job);
+    return body?.candidates ?? [];
+  };
+  let builds = 0, rescued = 0;
+  for (let round = 0; round < 1500; round++) {
+    let n = 0;
+    const songs = [], pick = (k) => Array.from({ length: rnd(k) }, () => {
+      if (songs.length && rnd(4) === 0) return songs[rnd(songs.length)];
+      const service = ["mpd", "qobuz", "tidal"][rnd(3)], id = ++n, it = { type: "song", service, title: `${"Песня ".repeat(rnd(12))}Song ${rnd(200)}`, artist: ARTISTS[rnd(ARTISTS.length)], album: `Album ${rnd(5)}`, uri: service === "mpd" ? `music-library/${id}.flac` : `${service}://song/${id}` };
+      songs.push(it);
+      return it;
+    });
+    const queries = ARTISTS.slice(0, rnd(2) ? 1 : ARTISTS.length).map((q) => ({ q, kind: rnd(5) ? "artist" : "genre" })), albums = {}, answers = {};
+    for (const { q } of queries) {
+      const found = Array.from({ length: rnd(3) }, () => { const a = albumOf("qobuz", rnd(2) ? q : "Various Artists", `Album ${rnd(5)}`, 1990 + rnd(9)); if (rnd(2)) albums[a.uri] = answer(...pick(12)); return a; });
+      answers[q] = answer(...found, ...pick([4, 12, 150][rnd(3)]));
+    }
+    const share = rnd(10), queue = songs.filter(() => rnd(10) < share).map(queuedAs), at = { queries, answers, albums, queue, want: { artists: [], versions: rnd(4) === 0, like: [] } };
+    const before = await candidates(old.exports.AiRadio, at), now = await candidates(AiRadio, at);
+    const shown = JSON.stringify({ round, before: before.length, now: now.length });
+    if (before.length >= 5) { builds++; assert.ok(now.length >= 5, shown); } else if (now.length >= 5) rescued++;
+    if (now.length >= 5) for (const { q, kind } of queries) {
+      const left = answers[q].navigation.lists[0].items.some((it) => it.type === "song" && it.artist === q && !queue.some((x) => x.artist === it.artist && x.title === it.title || x.uri === queuedAs(it).uri));
+      if (kind === "artist" && left) assert.ok(now.some((c) => c.a === q), `${q} ${shown}`);
+    }
+  }
+  assert.ok(builds > 700, `${builds} ${rescued}`);
+});
+
 test("artist queries: which credits are the artist's", withEnv(async (env) => {
   env.start();
   await env.consent();
@@ -1175,6 +1265,9 @@ test("artist queries: which credits are the artist's", withEnv(async (env) => {
     ["Queen", ["Queen", "The Queen", "Queen + Adam Lambert", "Queen/David Bowie"], ["Queens of the Stone Age", "Queen Latifah"]],
     ["Florence and the Machine", ["Florence + The Machine", "Calvin Harris vs. Florence & The Machine"], ["Florence Welch", "Machine Head"]],
     ["AC/DC", ["AC/DC", "ACDC"], ["AC", "DC Talk"]],
+    ["Tyler, The Creator", ["Tyler The Creator", "Kali Uchis & Tyler, The Creator"], ["Tyler", "The Creator"]],
+    ["Tyler The Creator", ["Tyler, The Creator"], ["Bonnie Tyler"]],
+    ["!!!", ["!!!"], ["Bang!", "???"]],
     ["Beyonce", ["Beyoncé", "JAY-Z & Beyoncé"], ["Beyond"]],
     ["Bill Evans", ["Bill Evans Trio", "Tony Bennett and Bill Evans"], ["Bill Evans Smith", "Gil Evans"]],
     ["The Jimi Hendrix Experience", ["Jimi Hendrix"], ["Jimi Goodwin"]],
