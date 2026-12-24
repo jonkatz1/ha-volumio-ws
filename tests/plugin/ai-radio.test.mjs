@@ -1121,6 +1121,37 @@ test("artist queries: with fewer than 5 different songs of the artist, everythin
   assert.deepEqual([a.artists.length, a.albums], [9, [other.uri]]);
 }));
 
+test("artist queries: 25 different songs, whatever copies they have; the pick request keeps its own limits", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const twice = (artist, n) => Array.from({ length: n }, (_, i) => ["qobuz", "tidal"].map((s) => songOf(s, artist, "A", { title: `${artist} ${i}` }))).flat();
+  const x = await gathered(env, [{ q: "Queen", kind: "artist" }], { Queen: answer(...twice("Queen", 30)) });
+  assert.equal(x.artists.length, 25);
+  const names = Array.from({ length: 10 }, (_, i) => `Artist ${i}`);
+  const y = await gathered(env, names.map((q) => ({ q, kind: "artist" })), Object.fromEntries(names.map((q) => [q, answer(...twice(q, 30))])));
+  assert.ok(y.artists.length <= 200 && Buffer.byteLength(JSON.stringify(env.steps[1].body)) <= 20480 - 1024);
+  assert.deepEqual(names.map((a) => y.artists.filter((b) => b === a).length), Array(10).fill(20), "ten artists share the 200");
+  // with want.versions each recording is a song
+  env.stepScript.plan = { status: 200, body: { title: "x", queries: [{ q: "Queen", kind: "artist" }], want: { artists: ["Queen"], versions: true } } };
+  await yearsFor(env, { Queen: answer(...["Live", "Demo", "Remix", "Acoustic", "Live at Wembley"].map((v) => songOf("qobuz", "Queen", "A", { title: `Innuendo (${v})` })), ...by("ABBA", 3)) });
+  assert.deepEqual(env.steps[1].body.candidates.map((c) => c.a), Array(5).fill("Queen"));
+}));
+
+test("artist queries: the same Build again, its songs still queued: what the search left out comes back when fewer than 5 are left", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const results = { Queen: answer(...by("Queen", 9), ...by("ABBA", 12)) }, plan = [{ q: "Queen", kind: "artist" }];
+  assert.deepEqual((await gathered(env, plan, results)).artists, Array(9).fill("Queen"));
+  env.v.queue.push(...results.Queen.navigation.lists[0].items.slice(0, 4).map(queuedAs));
+  assert.deepEqual((await gathered(env, plan, results)).artists, Array(5).fill("Queen"), "5 left: only theirs");
+  env.v.queue.push(...results.Queen.navigation.lists[0].items.slice(4, 7).map(queuedAs));
+  assert.deepEqual((await gathered(env, plan, results)).artists, [...Array(2).fill("Queen"), ...Array(12).fill("ABBA")], "2 left: theirs first");
+  // more than 25 of theirs: the ones over the limit come back before anyone else's
+  const many = { Queen: answer(...by("Queen", 31), ...by("ABBA", 3)) };
+  env.v.queue.push(...many.Queen.navigation.lists[0].items.slice(0, 25).map(queuedAs));
+  assert.deepEqual((await gathered(env, plan, many)).artists.slice(0, 6), Array(6).fill("Queen"));
+}));
+
 test("artist queries: which credits are the artist's", withEnv(async (env) => {
   env.start();
   await env.consent();

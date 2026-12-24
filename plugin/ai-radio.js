@@ -1379,15 +1379,26 @@ function resultItems(res) {
 /**
  * The songs of one search and of its first album; the years of the albums seen go into `years`. The search
  * is a plain word search, so an artist query keeps only that artist's songs and opens only an album of
- * theirs, unless that leaves fewer than ARTIST_SONGS_MIN songs: then it is like any other query.
+ * theirs, unless that leaves fewer than ARTIST_SONGS_MIN songs: then it is like any other query. What it
+ * leaves out goes into `aside`, the artist's own songs first. `most` = how many different songs it keeps.
  */
-AiRadio.prototype._gatherQuery = function (job, query, years) {
+AiRadio.prototype._gatherQuery = function (job, query, years, aside, most) {
   var self = this;
+  var songOf = function (it) {
+    var c = validSong(it);
+    if (c && job.versions) c.key = recordingKey(c.full.artist, c.full.title);
+    return c;
+  };
   var name = query.kind === 'artist' ? creditNames(query.q).join('') : '';
   var byArtist = function (artist) { return isCredited(keyText(artist), name); };
   var gathered = function (found, more) {
+    var any = found.slice(0, PER_QUERY_MAX).concat(more).slice(0, PER_QUERY_MAX);
     var own = found.concat(more).filter(function (c) { return byArtist(c.full.artist); });
-    return (enoughSongs(own) ? own : found.slice(0, PER_QUERY_MAX).concat(more)).slice(0, PER_QUERY_MAX);
+    if (!enoughSongs(own)) return any;
+    var keys = new Set(); // a song's copies on other services count once
+    var kept = new Set(own.filter(function (c) { return keys.has(c.key) || (keys.size < most && keys.add(c.key)); }));
+    own.concat(any).forEach(function (c) { if (!kept.has(c)) aside.push(c); });
+    return Array.from(kept);
   };
   return Promise.resolve()
     .then(function () {
@@ -1401,7 +1412,7 @@ AiRadio.prototype._gatherQuery = function (job, query, years) {
       var album = null;
       var ownAlbum = null;
       items.forEach(function (it) {
-        var c = validSong(it);
+        var c = songOf(it);
         if (c) songs.push(c);
         var service = it && it.type !== 'song' ? albumService(it.uri) : null;
         if (!service) return;
@@ -1423,7 +1434,7 @@ AiRadio.prototype._gatherQuery = function (job, query, years) {
           if (info) noteYear(years, album.service, info.artist, info.album, info.year);
           var more = [];
           resultItems(b).forEach(function (it) {
-            var c = more.length < ALBUM_SONGS_MAX ? validSong(it) : null;
+            var c = more.length < ALBUM_SONGS_MAX ? songOf(it) : null;
             if (c) more.push(c);
           });
           return gathered(songs, more);
@@ -1567,6 +1578,7 @@ AiRadio.prototype._runJob = function (job) {
   var base = { prompt: job.prompt };
   if (job.seed) base.seed = job.seed;
   var want = null;
+  var aside = []; // the songs the artist queries left out
   var years = new Map(); // albumKey -> the album's year: Volumio's song items have none
   return this._services(job)
     .then(function (services) {
@@ -1580,9 +1592,10 @@ AiRadio.prototype._runJob = function (job) {
       job.phase = 'searching';
       var all = [];
       var i = 0;
+      var most = Math.min(PER_QUERY_MAX, Math.floor(CANDIDATES_MAX / qs.length)); // so that the last searches are not cut off
       var worker = function () {
         if (i >= qs.length) return Promise.resolve();
-        return self._gatherQuery(job, qs[i++], years).then(function (songs) { all = all.concat(songs); return worker(); });
+        return self._gatherQuery(job, qs[i++], years, aside, most).then(function (songs) { all = all.concat(songs); return worker(); });
       };
       var pool = [];
       for (var w = 0; w < SEARCH_CONCURRENCY; w++) pool.push(worker());
@@ -1592,19 +1605,22 @@ AiRadio.prototype._runJob = function (job) {
       self._gate(job);
       var s = self._readState();
       var queued = queueKeys(s, job.versions);
-      all = all.filter(function (c) {
-        if (job.versions) c.key = recordingKey(c.full.artist, c.full.title);
-        return !queued.has(itemKey(c));
-      });
-      var borrowed = songYears(all, years); // before any copy is dropped, one track listed twice included
-      var tracks = new Set();
-      all = all.filter(function (c) {
-        var k = itemKey(c);
-        if (tracks.has(k)) return false;
-        tracks.add(k);
-        return true;
-      });
-      var cands = dedupe(all, queued).slice(0, CANDIDATES_MAX);
+      var borrowed;
+      var candidates = function (songs) {
+        songs = songs.filter(function (c) { return !queued.has(itemKey(c)); });
+        borrowed = songYears(songs, years); // before any copy is dropped, one track listed twice included
+        var tracks = new Set();
+        songs = songs.filter(function (c) {
+          var k = itemKey(c);
+          if (tracks.has(k)) return false;
+          tracks.add(k);
+          return true;
+        });
+        return dedupe(songs, queued).slice(0, CANDIDATES_MAX);
+      };
+      var cands = candidates(all);
+      // The artist's songs are queued already, from the last Build of the same request.
+      if (cands.length < MIN_PICKS) cands = candidates(all.concat(aside));
       var rows = [];
       var map = new Map();
       var body = Object.assign({ stage: 'pick' }, base, want ? { want: want } : {}, { count: job.count, candidates: rows });
