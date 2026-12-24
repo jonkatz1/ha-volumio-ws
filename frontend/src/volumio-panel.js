@@ -10,6 +10,7 @@
  *   - Service calls and WS subscriptions are centralized here
  */
 import { LitElement, html, css } from "lit";
+import { showPresses } from "./utils/press-feedback.js";
 import { sharedStyles } from "./styles/shared-styles.js";
 import { detectQuality } from "./utils/quality-utils.js";
 import { formatClock, resolveArt } from "./utils/format-utils.js";
@@ -71,6 +72,14 @@ function readHistory(key) {
   } catch {
     return [];
   }
+}
+
+/** The player answered, but what was tapped didn't happen. */
+function noEffectText(cmd) {
+  if (cmd === "next" || cmd === "prev") return "The player didn't change songs.";
+  if (cmd === "play") return "The player didn't start playing.";
+  if (cmd === "pause") return "The player didn't pause.";
+  return "The player didn't do that.";
 }
 
 class VolumioPanel extends LitElement {
@@ -853,6 +862,8 @@ class VolumioPanel extends LitElement {
     super.connectedCallback();
     this._applyBreakpoint();
     window.addEventListener("resize", this._onResize);
+    // In the phone app the shell does it for every screen.
+    if (this._mode === "volumio" || this._mode === "cloud") this._hidePresses = showPresses(this);
     window.addEventListener("keydown", this._keyHandler);
     window.addEventListener("popstate", this._onPopState);
     // Seed one sentinel so the very first browser-back press lands on the
@@ -897,8 +908,8 @@ class VolumioPanel extends LitElement {
     });
     // T70-T: volumio/cloud adapters send each player tap as one HTTPS request and report the ones
     // that did not succeed. The screen only ever shows pushed state; the toast is the tap's feedback.
-    this._adapter.onTapFailed = ({ outcome }) => {
-      this._showToast(this._tapFailedText(outcome));
+    this._adapter.onTapFailed = ({ cmd, outcome }) => {
+      this._showToast(outcome === "no_effect" ? noEffectText(cmd) : this._tapFailedText(outcome));
       this._tapFailures += 1;
     };
     // Round 2: a tap dropped before any request (replaced, queue full, waited too long): the
@@ -955,6 +966,7 @@ class VolumioPanel extends LitElement {
       clearInterval(this._cloudPollTimer);
       this._cloudPollTimer = null;
     }
+    this._hidePresses?.();
     window.removeEventListener("resize", this._onResize);
     window.removeEventListener("keydown", this._keyHandler);
     window.removeEventListener("popstate", this._onPopState);
@@ -1325,6 +1337,8 @@ class VolumioPanel extends LitElement {
 
         <volumio-player-bar
           player-state="${s.state}"
+          wanted-state="${this._adapter.wantedState || ""}"
+          skipping="${this._adapter.skipping || ""}"
           ?stale=${!!this._adapter.stale}
           stale-text="${this._staleText}"
           title="${s.title}"
@@ -1497,6 +1511,8 @@ class VolumioPanel extends LitElement {
         <volumio-player-bar
           mini
           player-state="${s.state}"
+          wanted-state="${this._adapter.wantedState || ""}"
+          skipping="${this._adapter.skipping || ""}"
           ?stale=${!!this._adapter.stale}
           stale-text="${this._staleText}"
           .tapFailures=${this._tapFailures}
@@ -3920,7 +3936,11 @@ class VolumioPanel extends LitElement {
   async _onCommand(e) {
     const { command, value } = e.detail;
     const s = this._adapter.getState();
-    if (s.state === "unavailable") return;
+    if (s.state === "unavailable") {
+      if (this._mode !== "ha") this._showToast("Couldn't reach your player.");
+      if (command === "seek") e.detail.onOutcome?.("failed");
+      return;
+    }
     if (this._adapter.offline) {
       this._showToast("Player offline");
       if (command === "seek") e.detail.onOutcome?.("failed");

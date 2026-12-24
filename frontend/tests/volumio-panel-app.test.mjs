@@ -583,3 +583,51 @@ test("the player list: its buttons stay with their player too", () => {
   walk(el.render());
   assert.deepEqual(list.values[0].map(list.values[1]), ["b", "cloud-c"]);
 });
+
+// ── A tap shows at once ─────────────────────────────────────
+
+test("the bar shows what was tapped before the player does", () => {
+  const Bar = customElements.get("volumio-player-bar");
+  const bar = (fields) => bare(Bar, { playerState: "playing", wantedState: "", skipping: "", title: "", artist: "", albumArt: "", duration: 0, position: 0, volume: 30, muted: false, volumeEnabled: false, shuffle: false, repeat: "off", stale: false, staleText: "", quality: null, isFavorite: false, trackKey: "", mini: true, positionUpdatedAt: "", _displayPosition: 0, _miniVolOpen: false, _miniMenuOpen: false, ...fields });
+  const icon = (b) => /icon="mdi:(play|pause)"/.exec(spell(b._renderMini()))[1];
+  assert.deepEqual([icon(bar({})), icon(bar({ wantedState: "paused" })), icon(bar({ playerState: "paused", wantedState: "playing" }))], ["pause", "play", "pause"]);
+  const working = (b) => spell(b._renderMini()).split("<button").filter((x) => /^\s+class="ctrl working"/.test(x)).map((x) => /aria-label="([^"]+)"/.exec(x)[1]);
+  assert.deepEqual([working(bar({})), working(bar({ skipping: "next" })), working(bar({ skipping: "prev" }))], [[], ["Next track"], ["Previous track"]]);
+});
+
+test("both layouts tell their bar what was tapped", () => {
+  for (const layout of ["_renderMobileLayout", "_renderDesktopLayout"]) {
+    const p = panel({ _devices: [], _isFavorite: false, _tapFailures: 0, _navMode: "full", _queue: [], _breadcrumbs: [] });
+    for (const name of Object.getOwnPropertyNames(Panel.prototype)) if (name.startsWith("_render") && name !== layout) p[name] = () => "";
+    Object.assign(p._adapter, { wantedState: "paused", skipping: "next", getDevices: () => [] });
+    const bar = spell(p[layout]()).split("<volumio-player-bar")[1].split(">")[0];
+    assert.match(bar, /wanted-state="paused"[\s\S]*skipping="next"/, layout);
+  }
+});
+
+test("any button flashes when the finger comes down, before anything else happens", async () => {
+  const { showPresses, touchedAt } = await import("../src/utils/press-feedback.js");
+  let press;
+  const off = showPresses({ addEventListener: (_, fn) => { press = fn; }, removeEventListener: (_, fn) => { assert.equal(fn, press); press = null; } });
+  const flashes = [];
+  const button = (disabled) => ({ localName: "button", disabled, animate: (frames) => flashes.push(frames) });
+  const at = performance.now() - 40;
+  press({ timeStamp: at, composedPath: () => [{ localName: "litgui-icon" }, button(false), { localName: "volumio-player-bar" }] });
+  press({ timeStamp: at, composedPath: () => [button(true)] });
+  press({ timeStamp: at, composedPath: () => [{ localName: "div" }] });
+  assert.equal(flashes.length, 1);
+  assert.equal(touchedAt(), at);
+  off();
+  assert.equal(press, null);
+});
+
+test("a player that can't be reached: a tap says so in the app and on the web", async () => {
+  for (const [mode, said] of [["cloud", ["Couldn't reach your player."]], ["ha", []]]) {
+    const toasts = [];
+    const p = panel({ _mode: mode });
+    p._showToast = (t) => toasts.push(t);
+    p._adapter.getState = () => ({ state: "unavailable" });
+    await p._onCommand({ detail: { command: "next" } });
+    assert.deepEqual(toasts, said, mode);
+  }
+});

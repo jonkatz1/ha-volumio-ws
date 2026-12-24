@@ -176,6 +176,15 @@ export class AppAdapter extends VolumioAdapter {
     return socket;
   }
 
+  /** For timing on a phone, next to the native layer's own line (adb logcat, "LitTap"): ms since the finger came down. */
+  async _runTap(tap) {
+    const ms = () => Math.round(performance.now() - tap.touchedAt);
+    const sent = ms();
+    await super._runTap(tap);
+    const answered = ms();
+    requestAnimationFrame(() => console.info(`LitTap ${tap.body.id} ${tap.body.cmd}: sent ${sent}, answered ${answered}, on screen ${ms()}`));
+  }
+
   async _tapSend(body, signal) {
     this._wrongPlayer = false;
     const socket = this._ws;

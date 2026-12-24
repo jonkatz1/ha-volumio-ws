@@ -15,6 +15,7 @@ const { parseTap } = createRequire(import.meta.url)("../../plugin/tap-command.js
 
 globalThis.window = { addEventListener() {}, removeEventListener() {}, location: { hostname: "localhost" } };
 globalThis.document = { visibilityState: "visible", addEventListener() {}, removeEventListener() {}, createTreeWalker: () => ({}) };
+globalThis.requestAnimationFrame = (fn) => fn();
 for (const level of ["info", "warn", "error"]) mock.method(console, level, () => {});
 
 const { AppAdapter, createAdapter } = await import("../../frontend/src/adapters/index.js");
@@ -277,7 +278,7 @@ test("wrong_player after the page's try timed out: that connection is left once,
   const { a, net } = await connected();
   const answers = tapsByHand(net, 1);
   const tap = a._tap("pause");
-  const waiting = a._tap("volume", 20);
+  const waiting = a._tap("play");
   await flush();
   mock.timers.tick(2500);
   await flush();
@@ -431,7 +432,7 @@ async function tapOutcome(mode, tries) {
     if (t === "timeout") throw new Error("aborted");
     return t === "not_sent" ? null : { status: t, answer: null };
   };
-  const sent = a._sendTap({ id: "x", cmd: "next" });
+  const sent = a._sendTap({ body: { id: "x", cmd: "next" } });
   for (const _ of tries) { await flush(); mock.timers.tick(250); }
   const { outcome } = await sent;
   assert.deepEqual(left, [], "every try was made");
@@ -548,6 +549,144 @@ test("switching players while a tap is out: it ends with the player it was made 
   b._tap("pause");
   await flush();
   assert.deepEqual(log.at(-1), ["b", "b", "pause"]);
+});
+
+// ── What a tap shows before the player does ─────────────────
+
+const PLAYING = { ...taps.actions[0].state, status: "play", uri: "qobuz://song/1", position: 0 };
+const pass = async (ms) => { for (let t = 0; t < ms; t += 50) { mock.timers.tick(50); await flush(); } };
+
+test("play goes out while the player still works on next; only one of its own kind waits for an answer", async () => {
+  const { a, net } = await connected({}, PLAYING);
+  const answers = tapsByHand(net, 99);
+  const cmds = () => net.taps.map((t) => t.cmd);
+  a.next();
+  a._tap("play");
+  a._tap("pause"); // takes play's place in the queue
+  await flush();
+  assert.deepEqual(cmds(), ["next"], "in the order they were made: the first gets a head start");
+  await pass(300);
+  assert.deepEqual(cmds(), ["next", "pause"]);
+  a._tap("play");
+  a.next();
+  await pass(1000);
+  assert.deepEqual(cmds(), ["next", "pause"], "the older pause may still be on its way");
+  answers[1](200, { id: net.taps[1].id, outcome: "ok", state: null });
+  await pass(400);
+  assert.deepEqual(cmds(), ["next", "pause", "play", "next"]);
+  assert.equal(new Set(net.taps.map((t) => t.id)).size, 4);
+});
+
+test("a tap whose try failed goes again before the ones made after it", async () => {
+  const { a, net } = await connected({}, PLAYING);
+  net.onTap = async (body) => {
+    if (net.taps.length === 1) throw Object.assign(new Error("not sent"), { code: "not_sent" });
+    return { status: 200, body: { id: body.id, outcome: "ok", state: null } };
+  };
+  a.next();
+  a._tap("volume", 20);
+  await pass(1000);
+  assert.deepEqual(net.taps.map((t) => t.cmd), ["next", "next", "volume"]);
+});
+
+test("play and pause show at once, and fall back with a word when the player didn't do it", async () => {
+  const { a, net } = await connected({}, PLAYING);
+  const answers = tapsByHand(net, 99);
+  const failed = [];
+  let shown = 0;
+  a.onTapFailed = (f) => failed.push(f);
+  a.onStateChange(() => { shown++; });
+  a.playPause();
+  assert.deepEqual([a.wantedState, a.getState().state, shown], ["paused", "playing", 1], "before anything is sent");
+  await flush();
+  answers[0](200, { id: net.taps[0].id, outcome: "ok", state: { ...PLAYING } }); // the player's state follows a moment later
+  await pass(100);
+  assert.equal(a.wantedState, "paused");
+  net.pipe.event("pushState", { ...PLAYING, status: "pause" });
+  await pass(200);
+  assert.deepEqual([a.wantedState, a.getState().state, failed], ["", "paused", []]);
+
+  a.playPause();
+  assert.equal(a.wantedState, "playing");
+  await flush();
+  answers[1](200, { id: net.taps[1].id, outcome: "timeout", state: null });
+  await pass(3000);
+  assert.deepEqual([a.wantedState, a.getState().state], ["", "paused"]);
+  assert.deepEqual(failed, [{ cmd: "play", outcome: "no_effect" }]);
+
+  // Tapped again before the player got to it: aims at what the button shows.
+  a.playPause();
+  a.playPause();
+  assert.equal(a.wantedState, "paused");
+  await pass(300);
+  assert.deepEqual(net.taps.slice(2).map((t) => t.cmd), ["play"]);
+  answers[2](502, { error: "x" });
+  await flush();
+});
+
+test("next is at work until the song changes, and says so when it doesn't", async () => {
+  const { a, net } = await connected({}, PLAYING);
+  const answers = tapsByHand(net, 99);
+  const failed = [];
+  a.onTapFailed = (f) => failed.push(f);
+  a.next();
+  assert.equal(a.skipping, "next");
+  await flush();
+  net.pipe.event("pushState", { ...PLAYING, seek: 1000 });
+  assert.equal(a.skipping, "next", "the same song");
+  net.pipe.event("pushState", { ...PLAYING, uri: "qobuz://song/2", position: 1 });
+  assert.equal(a.skipping, "", "before the player's answer");
+  answers[0](200, { id: net.taps[0].id, outcome: "timeout", state: null });
+  await pass(3000);
+  assert.deepEqual(failed, []);
+
+  // Jon's phone, 24 Dec: paused, and the player ignores next.
+  a.next();
+  await flush();
+  await pass(2500); // the page's first try gives up; the next one joins it
+  answers[1](200, { id: net.taps[1].id, outcome: "timeout", state: null });
+  await pass(250);
+  answers[2](200, { id: net.taps[2].id, outcome: "timeout", state: null });
+  await pass(1000);
+  assert.equal(a.skipping, "next");
+  await pass(2000);
+  assert.deepEqual([a.skipping, failed], ["", [{ cmd: "next", outcome: "no_effect" }]]);
+
+  a.prev();
+  await flush();
+  answers[3](200, { id: net.taps[3].id, outcome: "ok", state: null }); // the song starts again
+  await flush();
+  assert.deepEqual([a.skipping, failed.length], ["", 1]);
+});
+
+test("back in the app after the phone cut it off: the first tap goes out", async () => {
+  const { a, net } = await connected({}, PLAYING);
+  const seen = (state) => { document.visibilityState = state; a._onVisibilityChange(); };
+  seen("hidden");
+  for (let i = 0; i < 4; i++) { net.pipe.drop(); await pass(41_000); }
+  assert.equal(a.offline, false, "that says nothing about the player");
+  seen("visible");
+  await flush();
+  assert.deepEqual([a.offline, a.getState().state], [false, "playing"]);
+  a.next();
+  await flush();
+  assert.equal(net.taps.length, 1);
+  assert.equal(net.tapPipes[0], net.pipes.length - 1, "on the connection that is just opening");
+
+  // Offline before: looked at again.
+  a._setUnavailable(true);
+  seen("hidden");
+  seen("visible");
+  assert.equal(a.offline, false);
+});
+
+test("the line for timing a tap on a phone", async () => {
+  const { a, net } = await connected({}, PLAYING);
+  console.info.mock.resetCalls();
+  await a._tap("pause");
+  await flush();
+  const line = console.info.mock.calls.map((c) => c.arguments[0]).find((l) => l.startsWith("LitTap"));
+  assert.match(line, new RegExp(`^LitTap ${net.taps[0].id} pause: sent \\d+, answered \\d+, on screen \\d+$`));
 });
 
 // ── Cache and offline ───────────────────────────────────────

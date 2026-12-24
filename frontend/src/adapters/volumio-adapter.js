@@ -40,6 +40,8 @@
 
 // ── Constants ─────────────────────────────────────────────
 
+import { touchedAt } from "../utils/press-feedback.js";
+
 const PING_INTERVAL_DEFAULT_MS = 25000;
 const PING_TIMEOUT_DEFAULT_MS = 5000;
 const PING_MARGIN_MS = 2000;
@@ -55,8 +57,9 @@ const RESUME_PROBE_MS = 2500;     // no pushState / pong by then -> the socket i
 const FRESH_STATE_MS = 2500;      // alive but no pushState by then -> ask again; second miss -> reconnect
 const WS_CLOSING = 2;             // WebSocket.CLOSING (CLOSED = 3)
 
-// T70-T: player taps as one HTTPS request each. One tap in flight per page; taps that arrive
-// meanwhile wait in order. A waiting tap is replaced by a newer one of the same absolute kind
+// T70-T: player taps as one HTTPS request each. The device runs them in the order they arrive, so a
+// tap waits only until the one before it had time to get there (TAP_LEAD_MS), not for its answer; and
+// for the answer to one of its own absolute kind, or a late retry could put the older value back. A waiting tap is replaced by a newer one of the same absolute kind
 // (TAP_KIND); next / prev are never merged. Round 5 (Jon ruling T12+): the LitGUI plugin on the
 // device runs each tap (by its id) exactly once, one at a time, checks a seek against the track it
 // was tapped on and answers with the device's state; a failed or timed-out request is retried
@@ -65,9 +68,13 @@ const TAP_TRY_MS = 2500;          // one request; the device keeps running a tap
 const TAP_TRIES = 3;
 const TAP_BUDGET_MS = 8000;       // all tries of one tap
 const TAP_RETRY_GAP_MS = 250;
+const TAP_LEAD_MS = 300;          // from sending a tap to sending the next one
+const TAP_SHOW_MS = 2500;         // after the answer: the player's state has to show what was asked by then
 const TAP_WAIT_MAX_MS = 5000;     // a tap that waited longer than this (wall clock) is dropped
 const TAP_QUEUE_MAX = 8;          // waiting taps; a tap beyond this is dropped
 const DEVICE_OUTCOMES = new Set(["ok", "unchanged", "timeout", "stale", "refused", "expired"]);
+// Nothing was said about these yet: whether the tap had its effect shows in the state.
+const LEFT_OPEN = new Set(["ok", "unchanged", "timeout", "stale", "expired"]);
 // T70-T round 2: the values a tap may carry (anything else is dropped before any request).
 const TAP_VALUE = {
   seek: (v) => Number.isInteger(v) && v >= 0 && v <= 86400,
@@ -297,7 +304,11 @@ export class VolumioAdapter {
     // on screen (stale) while the adapter reconnects. Lifted by the next pushState.
     this._unavailable = false;
     this._tapQueue = [];              // T70-T: waiting taps { cmd, value, at, uri, pos, resolve }
-    this._tapInFlight = false;
+    this._tapsOut = new Set();        // sent, not answered; onWire: Date.now() of its current try, 0 between tries
+    this._tapTimer = null;
+    this._wanted = null;              // { state }: what the last play / pause asked for, until it shows
+    this._skips = new Set();          // { cmd } of each next / prev, until the track changed
+    this._skipKey = "";               // the track shown when that was last looked at
     // Round 6: pushStates accepted as fresh so far (round 7: not buffered pre-pong frames); a tap
     // answer's state is shown only if none arrived after the tap was sent.
     this._pushSeq = 0;
@@ -666,21 +677,88 @@ export class VolumioAdapter {
 
   // ── Playback (T70-T: one HTTPS request per tap, see _tap) ─
 
-  async play() {
-    await this._tap("play");
+  play() {
+    return this._playTap("play", "playing");
   }
 
-  async pause() {
-    await this._tap("pause");
+  pause() {
+    return this._playTap("pause", "paused");
   }
 
-  async playPause() {
-    const s = this.getState();
-    if (s.state === "playing") {
-      await this.pause();
-    } else {
-      await this.play();
-    }
+  /** Aims at the opposite of what the button shows. */
+  playPause() {
+    return (this.wantedState || this.getState().state) === "playing" ? this.pause() : this.play();
+  }
+
+  /** What the last play / pause asked for ("playing" / "paused") while the player doesn't show it yet, or "". */
+  get wantedState() {
+    return this._wanted?.state || "";
+  }
+
+  /** The last next / prev while the track hasn't changed yet, or "". */
+  get skipping() {
+    return [...this._skips].at(-1)?.cmd || "";
+  }
+
+  /** Resolves to the tap's outcome; what it wants shows until the state does. */
+  _playTap(cmd, state) {
+    const wanted = { state };
+    this._wanted = wanted;
+    this._fireState(this.getState());
+    const tap = this._tap(cmd);
+    tap.then((outcome) => this._endPlay(cmd, wanted, outcome));
+    return tap;
+  }
+
+  async _endPlay(cmd, wanted, outcome) {
+    const { state } = wanted;
+    await this._shows(outcome, () => this._wanted !== wanted || this.getState().state === state);
+    if (this._wanted !== wanted) return; // tapped again meanwhile
+    this._wanted = null;
+    if (LEFT_OPEN.has(outcome) && this.getState().state !== state) this._reportNoEffect(cmd);
+    this._fireState(this.getState());
+  }
+
+  /** Resolves to the tap's outcome; it shows as `skipping` until the track changed. */
+  _skipTap(cmd) {
+    const skip = { cmd };
+    if (!this._skips.size) this._skipKey = this._trackKey();
+    this._skips.add(skip);
+    this._fireState(this.getState());
+    const tap = this._tap(cmd);
+    tap.then((outcome) => this._endSkip(skip, outcome));
+    return tap;
+  }
+
+  async _endSkip(skip, outcome) {
+    if (outcome !== "ok") await this._shows(outcome, () => !this._skips.has(skip));
+    if (!this._skips.delete(skip)) return; // the track changed
+    if (outcome !== "ok" && LEFT_OPEN.has(outcome)) this._reportNoEffect(skip.cmd);
+    this._fireState(this.getState());
+  }
+
+  /** The player answered: give its state a moment to show it. */
+  async _shows(outcome, isShown) {
+    if (outcome === "unchanged" || !LEFT_OPEN.has(outcome)) return;
+    const until = Date.now() + TAP_SHOW_MS;
+    while (!isShown() && Date.now() < until) await new Promise((res) => setTimeout(res, 100));
+  }
+
+  _trackKey() {
+    return JSON.stringify([this._state?.uri ?? null, this._state?.position ?? null]);
+  }
+
+  /** A new state is here: a changed track ends the oldest skip. */
+  _checkSkips() {
+    const key = this._trackKey();
+    if (!this._skips.size || key === this._skipKey) return;
+    this._skipKey = key;
+    this._skips.delete(this._skips.values().next().value);
+    this._fireState(this.getState());
+  }
+
+  _reportNoEffect(cmd) {
+    this.onTapFailed?.({ cmd, outcome: "no_effect" });
   }
 
   /** Not a tap (T70-T T3: outside the tap allowlist; the panel does not use it): socket event. */
@@ -688,12 +766,12 @@ export class VolumioAdapter {
     await this._emit("stop");
   }
 
-  async next() {
-    await this._tap("next");
+  next() {
+    return this._skipTap("next");
   }
 
-  async prev() {
-    await this._tap("prev");
+  prev() {
+    return this._skipTap("prev");
   }
 
   /**
@@ -798,7 +876,7 @@ export class VolumioAdapter {
       if (value !== undefined) body.args = { value };
       if (at) body.at = at;
       if (cmd === "next" || cmd === "prev") this._trackTapsOut += 1;
-      this._tapQueue.push({ body, queuedAt: Date.now(), resolve });
+      this._tapQueue.push({ body, queuedAt: Date.now(), touchedAt: touchedAt(), onWire: 0, resolve });
       this._pumpTaps();
     });
   }
@@ -819,55 +897,84 @@ export class VolumioAdapter {
     tap.resolve(outcome);
   }
 
-  async _pumpTaps() {
-    if (this._tapInFlight) return;
-    this._tapInFlight = true;
-    try {
-      while (this._tapQueue.length) {
-        const tap = this._tapQueue.shift();
-        const cmd = tap.body.cmd;
-        if (Date.now() - tap.queuedAt > TAP_WAIT_MAX_MS) {
-          // The user has moved on: no toast; the screen catches up with the real state.
-          this._wt(`tap ${cmd} dropped (waited more than ${TAP_WAIT_MAX_MS}ms)`);
-          this._tapSettled(tap, "expired");
-          this._tapDropped(cmd);
-          this._requestState();
-          continue;
-        }
-        const sentSeq = this._pushSeq;
-        const { outcome, state, reason } = await this._sendTap(tap.body);
-        // Round 9: the device's queue was released by its 30 s cap before this tap ran
-        // (after_uncertain): kept in the debug trace.
-        this._wt(`tap ${cmd}: ${outcome}${reason ? ` (${reason})` : ""}`);
-        // The device's own state after the command: shown at once (round 5), unless a pushState
-        // came in since the tap was sent (round 6: never over newer socket state).
-        if (state && this._pushSeq === sentSeq) this._onDeviceState(state);
-        else if (!state && this._pushSeq === sentSeq && DEVICE_OUTCOMES.has(outcome)) this._requestState(); // neither source fresh
-        this._tapSettled(tap, outcome);
-        // ok / unchanged / timeout / stale are silent: the state shows the truth.
-        if (outcome === "ok" || outcome === "unchanged" || outcome === "timeout" || outcome === "stale") continue;
-        // Round 6: the device never started it (it waited too long in the device's queue).
-        if (outcome === "expired") {
-          this._tapDropped(cmd);
-          continue;
-        }
-        // What waits was aimed at a state that may be gone (unknown), or can't go (auth, limited).
-        if (outcome === "auth" || outcome === "limited" || outcome === "unknown" || outcome === "plugin_outdated") this._dropWaitingTaps();
-        if (outcome === "auth") {
-          if (this.onUnauthorized) this.onUnauthorized();
-          continue;
-        }
-        if (this.onTapFailed) {
-          try {
-            this.onTapFailed({ cmd, outcome });
-          } catch (err) {
-            console.error("[volumio-adapter] onTapFailed hook error:", err);
-          }
-        }
-        if (!state) this._requestState();
+  /** Send what can go now; the rest when a tap is answered or its lead is over. */
+  _pumpTaps() {
+    clearTimeout(this._tapTimer);
+    while (this._tapQueue.length) {
+      const tap = this._tapQueue[0];
+      const cmd = tap.body.cmd;
+      if (Date.now() - tap.queuedAt > TAP_WAIT_MAX_MS) {
+        this._tapQueue.shift();
+        // The user has moved on: no toast; the screen catches up with the real state.
+        this._wt(`tap ${cmd} dropped (waited more than ${TAP_WAIT_MAX_MS}ms)`);
+        this._tapSettled(tap, "expired");
+        this._tapDropped(cmd);
+        this._requestState();
+        continue;
       }
+      const wait = this._tapWait(tap);
+      if (wait > 0) {
+        this._tapTimer = setTimeout(() => this._pumpTaps(), wait);
+        return;
+      }
+      this._tapQueue.shift();
+      this._runTap(tap);
+    }
+  }
+
+  /** ms until `tap` may go (it is asked again then, and with every answer). */
+  _tapWait(tap) {
+    let wait = 0;
+    const kind = TAP_KIND[tap.body.cmd];
+    for (const out of this._tapsOut) {
+      // One that failed goes again first.
+      if (!out.onWire || (kind && TAP_KIND[out.body.cmd] === kind)) return TAP_LEAD_MS;
+      wait = Math.max(wait, out.onWire + TAP_LEAD_MS - Date.now());
+    }
+    return wait;
+  }
+
+  async _runTap(tap) {
+    const cmd = tap.body.cmd;
+    this._tapsOut.add(tap);
+    try {
+      const sentSeq = this._pushSeq;
+      const { outcome, state, reason } = await this._sendTap(tap);
+      this._tapsOut.delete(tap);
+      // Round 9: the device's queue was released by its 30 s cap before this tap ran
+      // (after_uncertain): kept in the debug trace.
+      this._wt(`tap ${cmd}: ${outcome}${reason ? ` (${reason})` : ""}`);
+      // The device's own state after the command: shown at once (round 5), unless a pushState
+      // came in since the tap was sent (round 6: never over newer socket state).
+      if (state && this._pushSeq === sentSeq) this._onDeviceState(state);
+      else if (!state && this._pushSeq === sentSeq && DEVICE_OUTCOMES.has(outcome)) this._requestState(); // neither source fresh
+      this._tapSettled(tap, outcome);
+      // ok / unchanged / stale are silent, and what comes of a play, pause, next or prev shows
+      // (_playTap, _skipTap).
+      if (outcome === "timeout" && (cmd in TAP_VALUE || cmd.endsWith("mute")) && cmd !== "seek") this._reportNoEffect(cmd);
+      if (outcome === "ok" || outcome === "unchanged" || outcome === "timeout" || outcome === "stale") return;
+      // Round 6: the device never started it (it waited too long in the device's queue).
+      if (outcome === "expired") {
+        this._tapDropped(cmd);
+        return;
+      }
+      // What waits was aimed at a state that may be gone (unknown), or can't go (auth, limited).
+      if (outcome === "auth" || outcome === "limited" || outcome === "unknown" || outcome === "plugin_outdated") this._dropWaitingTaps();
+      if (outcome === "auth") {
+        if (this.onUnauthorized) this.onUnauthorized();
+        return;
+      }
+      if (this.onTapFailed) {
+        try {
+          this.onTapFailed({ cmd, outcome });
+        } catch (err) {
+          console.error("[volumio-adapter] onTapFailed hook error:", err);
+        }
+      }
+      if (!state) this._requestState();
     } finally {
-      this._tapInFlight = false;
+      this._tapsOut.delete(tap);
+      this._pumpTaps();
     }
   }
 
@@ -886,13 +993,15 @@ export class VolumioAdapter {
    * it. Resolves { outcome, state }; "unknown" when no try got an answer, or when the last one was
    * turned away but an earlier one may have run.
    */
-  async _sendTap(body) {
+  async _sendTap(tap) {
+    const { body } = tap;
     const start = Date.now();
     let last = "unknown";
     for (let n = 0; n < TAP_TRIES; n++) {
       const left = TAP_BUDGET_MS - (Date.now() - start);
       if (left <= 0) break;
       if (n > 0) this._wt(`tap ${body.cmd}: retry ${n} (same id)`);
+      tap.onWire = Date.now();
       const r = await this._tapTry(body, Math.min(TAP_TRY_MS, left));
       if (r.outcome !== "retry" && r.outcome !== "retry_not_delivered" && r.outcome !== "retry_busy") {
         const turnedAway = r.outcome === "not_delivered" || r.outcome === "limited" || r.outcome === "plugin_outdated";
@@ -903,6 +1012,7 @@ export class VolumioAdapter {
       // but a budget that ends on it reports unknown (an earlier try may have reached the device).
       last = r.outcome === "retry_not_delivered" && last !== "unknown_sent" ? "not_delivered" : "unknown_sent";
       if (n + 1 < TAP_TRIES && TAP_BUDGET_MS - (Date.now() - start) > TAP_RETRY_GAP_MS) {
+        tap.onWire = 0;
         await new Promise((res) => setTimeout(res, TAP_RETRY_GAP_MS));
       }
     }
@@ -1499,6 +1609,7 @@ export class VolumioAdapter {
       this._lastState = next;
       this._fireState(next);
     }
+    this._checkSkips();
     // T70-W: the first verified pushState while the page is visible is fresh. Taps don't use the
     // socket (T70-T). The socket's frames carry no ack; a send after the probe's pong reaches the
     // server typically within one round trip, but no bound is enforced.
@@ -1809,7 +1920,8 @@ export class VolumioAdapter {
     if (!threshold && !force) return;
     // Round 2: the forced early report (one failed connect after a wake) only starts the shell's
     // session check; "unavailable" needs the real trouble threshold.
-    if (threshold) this._setUnavailable(true);
+    // A hidden page is often cut off by the phone itself: that says nothing about the player.
+    if (threshold && !this._pageHidden()) this._setUnavailable(true);
     if (!this.onConnectionTrouble) return;
     try {
       this.onConnectionTrouble({ attempt: this._reconnectAttempts, closeCode });
@@ -1852,6 +1964,7 @@ export class VolumioAdapter {
     this._trace = wakeTraceEnabled();
     this._traceT0 = Date.now();
     this._wt("page visible");
+    this._setUnavailable(false); // looked at again: until it fails now, taps go out
     this._onResumeEvent({ type: "visibilitychange" });
   };
 
