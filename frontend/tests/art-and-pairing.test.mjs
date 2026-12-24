@@ -133,6 +133,14 @@ test("pairing: while linking is off the page says how to switch it on, and takes
   assert.match(settings({ ...waiting, linkOpen: true }), /pair-input/);
 });
 
+test("where the page sends people to Volumio, it says what to do while LitGUI is the active interface", () => {
+  for (const status of [{ ...waiting, linkOpen: false }, { ...waiting, state: "running", deviceId: "x" }]) {
+    const out = settings(status);
+    const hint = out.indexOf('first choose another interface under "Switch active interface" above');
+    assert.ok(hint > 0 && out.indexOf("Switch active interface") < hint, "the switch is above the hint");
+  }
+});
+
 test("a linked player shows the dashboard's name and ID for it and what to do when it isn't there", () => {
   const ID = "0b6f6a0e-3c1a-4c8e-9a43-0d6a1f0c2b11";
   for (const state of ["running", "waiting-tunnel", "lapsed"]) {
