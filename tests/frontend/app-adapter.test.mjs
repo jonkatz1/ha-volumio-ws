@@ -188,6 +188,24 @@ test("a tap that never left the phone is not_delivered after its retries; the id
   assert.equal(new Set(net.taps.map((t) => t.id)).size, 1);
 });
 
+test("a tap that reached another player: said so, sent once, and the player has to prove itself again", async () => {
+  const { a, net } = await connected();
+  const failed = [];
+  a.onTapFailed = ({ outcome }) => failed.push([outcome, a.wrongPlayer]);
+  net.onTap = async () => ({ status: 403, body: { error: "wrong_player" } });
+  const both = [a._tap("pause"), a._tap("volume", 20)];
+  assert.deepEqual(await Promise.all(both), ["not_delivered", "dropped"], "what waits was meant for the same player");
+  assert.equal(net.taps.length, 1);
+  assert.equal(net.pipes.length, 2);
+  assert.equal(net.pipes[0].readyState, 3);
+
+  net.pipe.accept();
+  net.onTap = async () => ({ status: 403, body: { error: "forbidden host" } });
+  await a._tap("pause");
+  assert.equal(net.pipes.length, 2);
+  assert.deepEqual(failed, [["not_delivered", true], ["not_delivered", false]]);
+});
+
 test("a native layer that never answers a tap does not hang the queue", async () => {
   const { a, net } = await connected();
   net.onTap = () => new Promise(() => {});

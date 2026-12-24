@@ -888,13 +888,7 @@ class VolumioPanel extends LitElement {
     // T70-T: volumio/cloud adapters send each player tap as one HTTPS request and report the ones
     // that did not succeed. The screen only ever shows pushed state; the toast is the tap's feedback.
     this._adapter.onTapFailed = ({ outcome }) => {
-      this._showToast(
-        outcome === "unknown"
-          ? "Your player didn't answer. Check what's playing."
-          : outcome === "plugin_outdated"
-            ? "Update the LitGUI plugin on your player"
-            : "Couldn't reach your player."
-      );
+      this._showToast(this._tapFailedText(outcome));
       this._tapFailures += 1;
     };
     // Round 2: a tap dropped before any request (replaced, queue full, waited too long): the
@@ -959,6 +953,14 @@ class VolumioPanel extends LitElement {
   _onResize = () => {
     this._applyBreakpoint();
   };
+
+  _tapFailedText(outcome) {
+    if (outcome === "unknown") return "Your player didn't answer. Check what's playing.";
+    if (outcome === "plugin_outdated") return "Update the LitGUI plugin on your player";
+    // Phone app only.
+    if (this._adapter.wrongPlayer) return "This isn't the player you opened. Reconnecting.";
+    return "Couldn't reach your player.";
+  }
 
   // ── Phone app (P9-A) ──────────────────────────────────────
 

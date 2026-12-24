@@ -110,6 +110,13 @@ test("an artist page keeps to albums, as its own loader does", () => {
   assert.deepEqual(p._browseItems.map((i) => i.title), ["Album"]);
 });
 
+test("a tap refused by another player says so", () => {
+  const p = panel();
+  assert.equal(p._tapFailedText("not_delivered"), "Couldn't reach your player.");
+  p._adapter.wrongPlayer = true;
+  assert.equal(p._tapFailedText("not_delivered"), "This isn't the player you opened. Reconnecting.");
+});
+
 test("offline: a control says so and is not sent; its seek bar is told", async () => {
   const sent = [];
   const p = panel();

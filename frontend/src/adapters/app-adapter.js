@@ -13,7 +13,8 @@
  *                                It opens only once the device at the other end proved to be this
  *                                player; taps, rest and art need that socket open
  *   tap(id, body)             -> { status, body }; rejects with code "not_sent" when nothing left
- *                                the phone, with anything else when no answer came
+ *                                the phone, with anything else when no answer came. The tap names
+ *                                the player: another one's plugin answers 403 wrong_player
  *   rest(id, endpoint, data)  -> { status, body } of Volumio's pluginEndpoint
  *   artBase(id)               -> URL prefix the native layer serves this player's /albumart under
  *   art(id, ref, { signal })  -> Response for a player-relative art ref ("/albumart?…")
@@ -84,6 +85,7 @@ export class AppAdapter extends VolumioAdapter {
     this._players = [];
     this._offPlayers = null;
     this._offline = false;
+    this._wrongPlayer = false;      // the last tap reached another player, which refused it
     this._lastSeen = 0;             // Date.now() of the player's last frame in this session
     this._shownLast = false;        // a cached state is available (ready before the first push)
     this._lanes = new Map();        // lane -> promise of its last request
@@ -139,6 +141,7 @@ export class AppAdapter extends VolumioAdapter {
   }
 
   async _tapSend(body, signal) {
+    this._wrongPlayer = false;
     try {
       const { status, body: answer } = await abortable(this._litnet.tap(this._playerId, body), signal);
       return { status, answer };
@@ -146,6 +149,21 @@ export class AppAdapter extends VolumioAdapter {
       if (err?.code === "not_sent") return null;
       throw err;
     }
+  }
+
+  /** Another player has this one's address: a new socket has to prove again who is there. */
+  _tapStatusOutcome(status, answer) {
+    if (status === 403 && answer?.error === "wrong_player") {
+      this._wrongPlayer = true;
+      this._dropWaitingTaps();
+      if (this._handshakeComplete) this._reconnectFresh();
+    }
+    return super._tapStatusOutcome(status, answer);
+  }
+
+  /** In onTapFailed: the tap was refused because it reached another player. */
+  get wrongPlayer() {
+    return this._wrongPlayer;
   }
 
   async _rest(endpoint, data) {
