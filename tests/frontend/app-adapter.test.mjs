@@ -206,6 +206,61 @@ test("a tap that reached another player: said so, sent once, and the player has 
   assert.deepEqual(failed, [["not_delivered", true], ["not_delivered", false]]);
 });
 
+/** LitNet's taps answered by hand: `answers[i](status, body)`; from `ok` on they succeed. */
+function tapsByHand(net, ok) {
+  const answers = [];
+  net.onTap = (body) => new Promise((resolve) => {
+    if (net.taps.length > ok) resolve({ status: 200, body: { id: body.id, outcome: "ok", state: null } });
+    else answers.push((status, answer) => resolve({ status, body: answer }));
+  });
+  return answers;
+}
+
+test("wrong_player after the page's try timed out: that connection is left once, the retry goes out on a new one", async () => {
+  const { a, net } = await connected();
+  const answers = tapsByHand(net, 1);
+  const tap = a._tap("pause");
+  const waiting = a._tap("volume", 20);
+  await flush();
+  mock.timers.tick(2500);
+  await flush();
+  answers[0](403, { error: "wrong_player" });
+  await flush();
+  assert.equal(await waiting, "dropped");
+  assert.equal(net.pipes.length, 2);
+  net.pipe.accept();
+  mock.timers.tick(250);
+  assert.equal(await tap, "ok");
+  assert.equal(net.taps.length, 2);
+  assert.equal(net.taps[0].id, net.taps[1].id);
+  assert.equal(net.pipes.length, 2);
+  assert.equal(net.pipe.readyState, 1);
+});
+
+test("wrong_player from an earlier connection leaves a newer one and its taps alone", async () => {
+  const { a, net } = await connected();
+  const answers = tapsByHand(net, 2);
+  const tap = a._tap("pause");
+  await flush();
+  net.pipe.drop();
+  await flush();
+  a.reconnectNow();
+  net.pipe.accept();
+  assert.equal(net.pipes.length, 2);
+  mock.timers.tick(2500);
+  await flush();
+  mock.timers.tick(250);
+  await flush();
+  assert.equal(net.taps.length, 2, "the retry is out on the new connection");
+  const waiting = a._tap("volume", 20);
+  answers[0](403, { error: "wrong_player" });
+  await flush();
+  assert.equal(net.pipe.readyState, 1);
+  answers[1](200, { id: net.taps[1].id, outcome: "ok", state: null });
+  assert.deepEqual(await Promise.all([tap, waiting]), ["ok", "ok"]);
+  assert.equal(net.pipes.length, 2);
+});
+
 /** One tap whose tries end like `tries`: an HTTP status, "not_sent" or "timeout" (no answer). */
 async function tapOutcome(mode, tries) {
   const a = createAdapter(mode);
@@ -228,6 +283,11 @@ test("a tap an earlier try may have run is never reported as not run", async () 
     assert.equal(await tapOutcome(mode, ["not_sent", "timeout", 403]), "unknown", mode);
     assert.equal(await tapOutcome(mode, ["not_sent", 403]), "not_delivered", mode);
     assert.equal(await tapOutcome(mode, [403]), "not_delivered", mode);
+  }
+  for (const mode of ["volumio", "app"]) {
+    assert.equal(await tapOutcome(mode, ["timeout", 404]), "unknown", mode);
+    assert.equal(await tapOutcome(mode, ["not_sent", 404]), "plugin_outdated", mode);
+    assert.equal(await tapOutcome(mode, [404]), "plugin_outdated", mode);
   }
   assert.equal(await tapOutcome("cloud", ["timeout", 429]), "unknown");
   assert.equal(await tapOutcome("cloud", ["not_sent", 429]), "limited");
@@ -395,6 +455,23 @@ test("sources that come after their request gave up are reported and kept, on th
   assert.equal(net.pipes.length, 1);
   assert.deepEqual(shown, [["get_browse_sources", ["Albums"]], ["get_browse_sources", ["Albums", "Qobuz"]]]);
   assert.equal((await cache.page(ME.id, "sources")).value.response.sources.length, 2);
+});
+
+test("sources: an empty list is an answer; no answer, or none to be had offline, is marked missed", async () => {
+  const { a, net } = await connected();
+  const shown = [];
+  a.onPageRefreshed = (p) => shown.push(p.response.sources);
+  net.pipe.event("pushBrowseSources", null);
+  net.pipe.event("pushBrowseSources", []);
+  assert.deepEqual(shown, [[]]);
+  await a.clearCache();
+  const asked = a.call("get_browse_sources");
+  await flush();
+  net.pipe.event("pushBrowseSources", []);
+  assert.equal((await asked).missed, undefined);
+  await a.clearCache();
+  net.pipe.drop();
+  assert.equal((await a.call("get_browse_sources")).missed, true);
 });
 
 test("a queue over the app's limit: said so, not asked for again until the player sends it anew", async () => {

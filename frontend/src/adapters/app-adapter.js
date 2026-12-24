@@ -142,8 +142,12 @@ export class AppAdapter extends VolumioAdapter {
 
   async _tapSend(body, signal) {
     this._wrongPlayer = false;
+    const socket = this._ws;
+    const sent = this._litnet.tap(this._playerId, body);
+    // Also when this try has timed out by then: the retry must not go out on the same connection.
+    sent.then((r) => { if (isWrongPlayer(r.status, r.body)) this._leaveWrongPlayer(socket); }, () => {});
     try {
-      const { status, body: answer } = await abortable(this._litnet.tap(this._playerId, body), signal);
+      const { status, body: answer } = await abortable(sent, signal);
       return { status, answer };
     } catch (err) {
       if (err?.code === "not_sent") return null;
@@ -151,13 +155,18 @@ export class AppAdapter extends VolumioAdapter {
     }
   }
 
-  /** Another player has this one's address: a new socket has to prove again who is there. */
+  /**
+   * Another player has the address `socket` was opened to: a new one has to prove again who is there.
+   * Nothing to do when it was replaced meanwhile; the taps waiting now are meant for its successor.
+   */
+  _leaveWrongPlayer(socket) {
+    if (this._ws !== socket || !this._handshakeComplete) return;
+    this._dropWaitingTaps();
+    this._reconnectFresh();
+  }
+
   _tapStatusOutcome(status, answer) {
-    if (status === 403 && answer?.error === "wrong_player") {
-      this._wrongPlayer = true;
-      this._dropWaitingTaps();
-      if (this._handshakeComplete) this._reconnectFresh();
-    }
+    this._wrongPlayer = isWrongPlayer(status, answer);
     return super._tapStatusOutcome(status, answer);
   }
 
@@ -306,6 +315,7 @@ export class AppAdapter extends VolumioAdapter {
    * the next one corrects it: one that nobody waits for any more (a slow player) counts as well.
    */
   _onPushBrowseSources(data) {
+    if (!Array.isArray(data)) return; // no answer
     const waited = this._pendingResponses.has(LANES.get_browse_sources);
     super._onPushBrowseSources(data);
     if (waited) return;
@@ -389,7 +399,7 @@ export class AppAdapter extends VolumioAdapter {
 
   async _page(name, data) {
     const cached = await this._cache.page(this._playerId, PAGES[name](data));
-    if (!this._handshakeComplete) return cached ? cached.value : super.call(name, data);
+    if (!this._handshakeComplete) return cached ? cached.value : { ...(await super.call(name, data)), missed: true };
     if (!cached) return this._fetchPage(name, data);
     this._fetchPage(name, data).then((fresh) => {
       if (fresh.stored && fresh.stored !== JSON.stringify(cached.value)) {
@@ -453,6 +463,11 @@ export class AppAdapter extends VolumioAdapter {
     if (answer === null) this._missing.add(responseKey);
     return answer;
   }
+}
+
+/** The plugin's answer to a tap that names another player. */
+function isWrongPlayer(status, answer) {
+  return status === 403 && answer?.error === "wrong_player";
 }
 
 /** `promise`, rejected as soon as `signal` aborts. */

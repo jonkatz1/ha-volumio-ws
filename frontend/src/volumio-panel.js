@@ -1028,7 +1028,8 @@ class VolumioPanel extends LitElement {
   /** Show a page that arrived outside its view's own loader, if that page is still on screen. */
   _applyPage({ service, data, response }) {
     if (service === "get_browse_sources") {
-      if (response.sources?.length) this._browseSources = response.sources;
+      // The player's answer, also when it has none left (a missing answer never gets here).
+      if (response.sources.length || this._browseSources.length) this._browseSources = response.sources;
       return;
     }
     if (service === "favorites_list") {

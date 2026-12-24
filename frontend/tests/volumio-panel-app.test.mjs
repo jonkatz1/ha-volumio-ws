@@ -72,6 +72,18 @@ test("a refresh without an answer leaves the page as it is", async () => {
   assert.deepEqual(p._favoritesItems, [{ uri: "f" }]);
 });
 
+test("sources: the player's empty list clears the old ones, a missing answer doesn't", async () => {
+  const old = [{ name: "Albums" }];
+  const p = panel({ _browseSources: old });
+  const page = { service: "get_browse_sources", data: {} };
+  p._adapter.call = async () => ({ response: { sources: [] }, missed: true });
+  await p._reloadPage(page);
+  assert.equal(p._browseSources, old);
+  p._adapter.call = async () => ({ response: { sources: [] } });
+  await p._reloadPage(page);
+  assert.deepEqual(p._browseSources, []);
+});
+
 test("offline: saving the queue as a playlist keeps saying why", async () => {
   const p = panel({ _queueSaveName: "Mix", _queueSaveOpen: true });
   p._adapter.call = async () => {

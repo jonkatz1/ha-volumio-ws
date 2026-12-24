@@ -895,7 +895,7 @@ export class VolumioAdapter {
       if (n > 0) this._wt(`tap ${body.cmd}: retry ${n} (same id)`);
       const r = await this._tapTry(body, Math.min(TAP_TRY_MS, left));
       if (r.outcome !== "retry" && r.outcome !== "retry_not_delivered" && r.outcome !== "retry_busy") {
-        const turnedAway = r.outcome === "not_delivered" || r.outcome === "limited";
+        const turnedAway = r.outcome === "not_delivered" || r.outcome === "limited" || r.outcome === "plugin_outdated";
         return turnedAway && last === "unknown_sent" ? { outcome: "unknown", state: null } : r;
       }
       // Round 9: "busy" (the device's answer store is full of answers still inside their retry
