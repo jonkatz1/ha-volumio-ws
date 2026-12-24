@@ -318,36 +318,38 @@ test("playlists that come too late are never shown or stored as a later answer",
   assert.ok(await cache.page(ME.id, "playlists"));
 });
 
-test("sources that never come replace the socket once, not again and again; late ones are never shown", async () => {
+test("sources: a player too slow twice is listened to again as soon as it answers", async () => {
   const { a, net, cache } = await connected();
-  const unanswered = async () => {
+  for (let i = 0; i < 2; i++) {
     const asked = a.call("get_browse_sources");
     await flush();
     mock.timers.tick(10_000);
     await flush();
     assert.deepEqual((await asked).response.sources, []);
-  };
-  await unanswered();
-  assert.equal(net.pipes.length, 2);
-  net.pipe.accept();
-  await unanswered();
-  assert.equal(net.pipes.length, 2, "the live session stays");
+    if (net.pipe.readyState === 0) net.pipe.accept();
+  }
   const next = a.call("get_browse_sources");
   await flush();
-  net.pipe.event("pushBrowseSources", [{ name: "the late ones" }]);
-  assert.deepEqual((await next).response.sources, []);
+  net.pipe.event("pushBrowseSources", [{ name: "Albums" }]);
+  assert.deepEqual((await next).response.sources, [{ name: "Albums" }]);
   await flush();
-  assert.equal(await cache.page(ME.id, "sources"), null);
+  assert.ok(await cache.page(ME.id, "sources"));
+});
 
-  net.pipe.drop();
+test("sources that come after their request gave up are reported and kept, on the same socket", async () => {
+  const { a, net, cache } = await connected();
+  const shown = [];
+  a.onPageRefreshed = (p) => shown.push([p.service, p.response.sources.map((s) => s.name)]);
+  const asked = a.call("get_browse_sources");
   await flush();
-  mock.timers.tick(5_000);
+  mock.timers.tick(10_000);
+  assert.equal((await asked).missed, true);
+  net.pipe.event("pushBrowseSources", [{ name: "Albums" }]);
+  net.pipe.event("pushBrowseSources", [{ name: "Albums" }, { name: "Qobuz" }]);
   await flush();
-  net.pipe.accept();
-  const again = a.call("get_browse_sources");
-  await flush();
-  net.pipe.event("pushBrowseSources", [{ name: "now" }]);
-  assert.equal((await again).response.sources.length, 1);
+  assert.equal(net.pipes.length, 1);
+  assert.deepEqual(shown, [["get_browse_sources", ["Albums"]], ["get_browse_sources", ["Albums", "Qobuz"]]]);
+  assert.equal((await cache.page(ME.id, "sources")).value.response.sources.length, 2);
 });
 
 test("a queue over the app's limit: said so, not asked for again until the player sends it anew", async () => {

@@ -92,8 +92,6 @@ export class AppAdapter extends VolumioAdapter {
     this._missing = new Set();      // lanes whose latest request got no answer
     this._queueTooLarge = false;    // the player's queue is over the app's limit, as last heard
     this._largeAsked = 0;           // connection on which such a queue was last asked for or sent
-    this._sourcesOwed = 0;          // 0: the last request for the sources was answered; -1: it wasn't
-                                    // and the socket was replaced; else the connection that still owes it
     this._unanswered = "";          // key of the page the socket was last replaced for
     this._changes = 0;              // OUTDATES commands and cache clears so far
     this._stateReceived = false;    // the player's own state / queue arrived: the cached one is late
@@ -285,6 +283,19 @@ export class AppAdapter extends VolumioAdapter {
     this._keepState(data);
   }
 
+  /**
+   * Every request for the sources is the same one, so any answer is the list as it was just now, and
+   * the next one corrects it: one that nobody waits for any more (a slow player) counts as well.
+   */
+  _onPushBrowseSources(data) {
+    const waited = this._pendingResponses.has(LANES.get_browse_sources);
+    super._onPushBrowseSources(data);
+    if (waited) return;
+    const result = { response: { sources: this._browseSources } };
+    this._cache.putPage(this._playerId, PAGES.get_browse_sources(), result);
+    this.onPageRefreshed?.({ service: "get_browse_sources", data: {}, ...result });
+  }
+
   _onDeviceState(data) {
     const state = JSON.parse(JSON.stringify(data).replace(HOSTED_ART, '"$1'));
     super._onDeviceState(state);
@@ -399,19 +410,13 @@ export class AppAdapter extends VolumioAdapter {
     const result = await super.call(name, data);
     if (this._missing.has(lane)) {
       // Its answer may still come, and would be taken for the next request's: drop this socket.
-      if (this._connection === connection && this._handshakeComplete) {
-        if (name === "get_browse_sources" && this._sourcesOwed) {
-          // The panel asks for the sources until it has some: a new socket each time would never end.
-          this._sourcesOwed = connection;
-        } else {
-          if (name === "get_browse_sources") this._sourcesOwed = -1;
-          this._unanswered = PAGES[name](data);
-          this._reconnectFresh();
-        }
+      // (Not for the sources: see _onPushBrowseSources.)
+      if (name !== "get_browse_sources" && this._connection === connection && this._handshakeComplete) {
+        this._unanswered = PAGES[name](data);
+        this._reconnectFresh();
       }
       return { ...result, missed: true };
     }
-    if (name === "get_browse_sources") this._sourcesOwed = 0;
     if (this._changes !== changes) return result;
     this._cache.putPage(this._playerId, PAGES[name](data), result);
     return { ...result, stored: JSON.stringify(result) };
@@ -426,9 +431,7 @@ export class AppAdapter extends VolumioAdapter {
   }
 
   async _emitAndWait(event, data, responseKey, timeoutMs) {
-    const owed = responseKey === LANES.get_browse_sources && this._sourcesOwed === this._connection;
-    let answer = await super._emitAndWait(event, data, responseKey, timeoutMs);
-    if (owed) answer = null; // it may be the late one
+    const answer = await super._emitAndWait(event, data, responseKey, timeoutMs);
     if (answer === null) this._missing.add(responseKey);
     return answer;
   }
