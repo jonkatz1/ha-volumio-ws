@@ -29,9 +29,11 @@ var libQ = require('kew');
 var express = require('express');
 var path = require('path');
 var fs = require('fs');
+var crypto = require('crypto');
 var net = require('net');
 var os = require('os');
 var TapHandler = require('./tap-command.js').TapHandler;
+var LinkWindow = require('./link-window.js').LinkWindow;
 
 var DEFAULT_PORT = 7777;
 // T70-T round 5: Volumio's POST /api/v1/pluginEndpoint {endpoint: TAP_ENDPOINT, data} reaches
@@ -44,6 +46,32 @@ var STATUS_FILE = '/run/litgui-tunnel/status.json';
 // A queued code is tagged with it so the service never sends a code to
 // a different API origin than the one it was entered for.
 var API_BASE_FILE = '/etc/litgui-tunnel/api-base';
+
+// The page encrypts a pairing code to this player (RSA-OAEP, SHA-256): the
+// page is plain http, and a code belongs to whoever claims it first. The
+// key pair is made at every plugin start and never leaves this process.
+// The page gets the modulus (the exponent is always 65537): the 256 bytes
+// after the 9-byte header of a 2048-bit PKCS#1 public key.
+function makePairKey(done) {
+  crypto.generateKeyPair('rsa', { modulusLength: 2048 }, function (err, publicKey, privateKey) {
+    if (err) return done(err);
+    var modulus = publicKey.export({ type: 'pkcs1', format: 'der' }).slice(9, 265);
+    done(null, { modulus: modulus.toString('base64'), privateKey: privateKey });
+  });
+}
+
+// The code in a page's "sealed" field; null for anything not encrypted to this key.
+function openSealed(pairKey, sealed) {
+  if (typeof sealed !== 'string') return null;
+  try {
+    return crypto.privateDecrypt(
+      { key: pairKey.privateKey, padding: crypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha256' },
+      Buffer.from(sealed, 'base64')
+    ).toString('utf8');
+  } catch (e) {
+    return null;
+  }
+}
 
 module.exports = ControllerLitGUI;
 
@@ -122,6 +150,8 @@ function ControllerLitGUI(context) {
   this.statusFile = STATUS_FILE;
   this.pairDir = PAIR_DIR;
   this.apiBaseFile = API_BASE_FILE;
+  this.linkWindow = new LinkWindow();
+  this.pairKey = null;
   // T70-T round 5: device-checked player taps (tap-command.js), one handler for both paths.
   var logger = this.logger;
   this.taps = new TapHandler({
@@ -265,6 +295,40 @@ ControllerLitGUI.prototype.onStart = function () {
   return libQ.resolve();
 };
 
+// The tunnel service's status, or null when absent or not a JSON object.
+// writtenAt: the file's own time, for LinkWindow.
+ControllerLitGUI.prototype._readStatus = function () {
+  try {
+    var status = JSON.parse(fs.readFileSync(this.statusFile, 'utf8'));
+    if (!status || typeof status !== 'object' || Array.isArray(status)) return null;
+    Object.defineProperty(status, 'writtenAt', { value: fs.statSync(this.statusFile).mtimeMs });
+    return status;
+  } catch (e) {
+    return null;
+  }
+};
+
+/** The switch on LitGUI's settings page in Volumio: linking on for 10 minutes, or off again. */
+ControllerLitGUI.prototype.toggleLinking = function () {
+  var self = this;
+  var open = self.linkWindow.secondsLeft(self._readStatus()) > 0;
+  if (open) self.linkWindow.close();
+  else self.linkWindow.open();
+  self.commandRouter.pushToastMessage('success', 'LitGUI',
+    self._text(open ? 'LINKING_NOW_OFF' : 'LINKING_NOW_ON'));
+  return self.commandRouter.getUIConfigOnPlugin('user_interface', 'litgui', {}).then(function (config) {
+    self.commandRouter.broadcastMessage('pushUiConfig', config);
+  });
+};
+
+ControllerLitGUI.prototype._text = function (key) {
+  try {
+    return JSON.parse(fs.readFileSync(__dirname + '/i18n/strings_en.json', 'utf8'))[key] || key;
+  } catch (e) {
+    return key;
+  }
+};
+
 ControllerLitGUI.prototype._startExpress = function () {
   var self = this;
 
@@ -286,6 +350,11 @@ ControllerLitGUI.prototype._startExpress = function () {
       '[LitGUI] Could not write cloud-config.json: ' + (e && e.message ? e.message : e)
     );
   }
+
+  makePairKey(function (err, pairKey) {
+    if (err) self.logger.warn('[LitGUI] No key for pairing codes: ' + err.message);
+    else self.pairKey = pairKey;
+  });
 
   var app = express();
 
@@ -370,11 +439,11 @@ ControllerLitGUI.prototype._startExpress = function () {
     if (mediaType !== 'application/json') {
       return res.status(415).json({ error: 'content-type must be application/json' });
     }
-    var raw = req.body && req.body.code;
-    if (typeof raw !== 'string') {
-      return res.status(400).json({ error: 'invalid code' });
+    if (!self.pairKey) {
+      return res.status(409).json({ error: 'pairing unavailable', state: 'starting' });
     }
-    var code = String(raw).replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+    var raw = openSealed(self.pairKey, req.body && req.body.sealed);
+    var code = String(raw || '').replace(/[^A-Za-z0-9]/g, '').toUpperCase();
     if (!code || code.length > 32) {
       return res.status(400).json({ error: 'invalid code' });
     }
@@ -387,13 +456,13 @@ ControllerLitGUI.prototype._startExpress = function () {
     // origin it displayed ("origin"); a different one is stale -> 409.
     // The drop is tagged from the validated snapshot.
     var state = 'unavailable';
-    var status = null;
-    try {
-      status = JSON.parse(fs.readFileSync(self.statusFile, 'utf8'));
-      if (status && status.state) state = status.state;
-    } catch (e) {}
+    var status = self._readStatus();
+    if (status && status.state) state = status.state;
     if (state !== 'idle' && state !== 'error') {
       return res.status(409).json({ error: 'pairing unavailable', state: state });
+    }
+    if (self.linkWindow.secondsLeft(status) <= 0) {
+      return res.status(409).json({ error: 'pairing unavailable', state: 'closed' });
     }
     var origin = readApiBase(self.apiBaseFile);
     if (!origin) {
@@ -440,11 +509,8 @@ ControllerLitGUI.prototype._startExpress = function () {
   // ("unavailable"), not an error — this route never 404s or 500s, so
   // the UI can always render something.
   app.get('/api/cloud', function (req, res) {
-    var status = null;
-    try {
-      status = JSON.parse(fs.readFileSync(self.statusFile, 'utf8'));
-    } catch (e) {}
-    if (!status || typeof status !== 'object' || Array.isArray(status)) {
+    var status = self._readStatus();
+    if (!status) {
       status = {
         state: 'unavailable',
         detail: 'cloud service not running',
@@ -459,6 +525,9 @@ ControllerLitGUI.prototype._startExpress = function () {
       // `apiBase` never passes through; null when root's file is missing
       // or not an https origin.
       status.apiBase = readApiBase(self.apiBaseFile);
+      // Whether the page may take a pairing code now, and the key to encrypt it to.
+      status.linkOpen = self.linkWindow.secondsLeft(status) > 0;
+      status.pairKey = self.pairKey ? self.pairKey.modulus : null;
     }
     res.status(200).json(status);
   });
@@ -580,6 +649,7 @@ ControllerLitGUI.prototype.getUIConfig = function () {
       }
 
       uiconf.sections[0].content = content;
+      self._fillLinkingSection(uiconf.sections[1]);
       defer.resolve(uiconf);
     })
     .fail(function (e) {
@@ -588,6 +658,25 @@ ControllerLitGUI.prototype.getUIConfig = function () {
     });
 
   return defer.promise;
+};
+
+// The switch, with what it is now; no switch while the service isn't waiting for a code.
+ControllerLitGUI.prototype._fillLinkingSection = function (section) {
+  var status = this._readStatus();
+  var state = status && status.state;
+  if (state !== 'idle' && state !== 'error') {
+    var linked = state === 'running' || state === 'waiting-tunnel' || state === 'lapsed';
+    section.description = this._text(linked ? 'LINKING_LINKED' : 'LINKING_NOT_NOW');
+    return;
+  }
+  var minutes = Math.ceil(this.linkWindow.secondsLeft(status) / 60);
+  section.content = [{
+    id: 'linking',
+    element: 'button',
+    label: this._text(minutes > 0 ? 'LINKING_TURN_OFF' : 'LINKING_TURN_ON'),
+    description: minutes > 0 ? this._text('LINKING_IS_ON').replace('%d', minutes) : this._text('LINKING_IS_OFF'),
+    onClick: { type: 'plugin', endpoint: 'user_interface/litgui', method: 'toggleLinking', data: [] }
+  }];
 };
 
 // Return usable non-internal IPv4 interfaces as {iface, address}.

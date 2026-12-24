@@ -20,6 +20,7 @@ import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { sealCode } from "../../frontend/src/utils/seal-code.js"; // npm ci --prefix frontend
 
 const DEPS = process.env.LITGUI_PLUGIN_DEPS;
 if (!DEPS || !fs.existsSync(path.join(DEPS, "node_modules", "express"))) {
@@ -37,6 +38,7 @@ let statusFile;
 let pairDir;
 let apiBaseFile;
 let Controller_;
+let LinkWindow;
 // T70-T round 5: the Volumio calls a tap may make, logged.
 const volumioCalls = [];
 // Round 7: a model of stock statemachine.js previous() (lines ~1316-1333 on .26): while playing it
@@ -118,8 +120,14 @@ function request({ method = "GET", urlPath, host, contentType, body }) {
   });
 }
 
-const pair = (host, contentType = "application/json", body = '{"code":"ABCD1234"}') =>
+// As the page sends it: the code encrypted to the player's key.
+const sealed = (body, key = controller.pairKey.modulus) => {
+  const { code, ...rest } = JSON.parse(body);
+  return JSON.stringify({ sealed: sealCode(code, key), ...rest });
+};
+const pair = (host, contentType = "application/json", body = sealed('{"code":"ABCD1234"}')) =>
   request({ method: "POST", urlPath: "/api/pair", host, contentType, body });
+const pairCode = (body) => pair("localhost", "application/json", sealed(body));
 
 before(async () => {
   scratch = fs.mkdtempSync(path.join(DEPS, "plugin-"));
@@ -129,6 +137,7 @@ before(async () => {
   });
   const require = createRequire(path.join(scratch, "index.js"));
   const Controller = require(path.join(scratch, "index.js"));
+  ({ LinkWindow } = require(path.join(scratch, "link-window.js")));
   const noop = () => {};
   Controller_ = Controller;
   controller = new Controller({
@@ -141,6 +150,8 @@ before(async () => {
   fs.mkdirSync(pairDir);
   controller.statusFile = statusFile;
   controller.pairDir = pairDir;
+  controller.linkWindow = new LinkWindow({ openFile: path.join(scratch, "no-hour") });
+  controller.linkWindow.open();
   apiBaseFile = path.join(scratch, "fixture-api-base");
   fs.writeFileSync(apiBaseFile, "https://preview.example \nignored\n");
   controller.apiBaseFile = apiBaseFile;
@@ -151,6 +162,7 @@ before(async () => {
     if (controller.expressServer.listening) return resolve();
     controller.expressServer.once("listening", resolve);
   });
+  while (!controller.pairKey) await new Promise((r) => setTimeout(r, 20));
 });
 
 after(async () => {
@@ -327,7 +339,7 @@ test("pair: empty JSON POST (no body framing at all) reaches the route's 400, no
 test("pair: idle service -> 200, code dropped ONLY in the fixture dir, as text no file read returns", async () => {
   setStatus("idle");
   try {
-    const r = await pair("localhost", "application/json", '{"code":"ab-cd 1234"}');
+    const r = await pairCode('{"code":"ab-cd 1234"}');
     assert.equal(r.status, 200, r.body);
     assert.deepEqual(pairDirEntries(), ["code"]);
     assert.equal(droppedText(), "origin https://preview.example\nABCD1234");
@@ -391,11 +403,11 @@ for (const [label, origin] of [["without an origin (pre-round-8 service)", null]
 test("pair: client-sent origin must match the snapshot (stale -> 409; same -> 200)", async () => {
   setStatus("idle");
   try {
-    const stale = await pair("localhost", "application/json", '{"code":"ABCD1234","origin":"https://litgui.com"}');
+    const stale = await pairCode('{"code":"ABCD1234","origin":"https://litgui.com"}');
     assert.equal(stale.status, 409, stale.body);
     assert.equal(JSON.parse(stale.body).state, "stale");
     assert.deepEqual(pairDirEntries(), []);
-    const ok = await pair("localhost", "application/json", '{"code":"ABCD1234","origin":"https://preview.example"}');
+    const ok = await pairCode('{"code":"ABCD1234","origin":"https://preview.example"}');
     assert.equal(ok.status, 200, ok.body);
     assert.equal(droppedText(), "origin https://preview.example\nABCD1234");
   } finally {
@@ -408,13 +420,13 @@ test("pair: a code still waiting for the service is not replaced -> 409 queued; 
   setStatus("idle");
   const code = path.join(pairDir, "code");
   try {
-    assert.equal((await pair("localhost", "application/json", '{"code":"FIRST111"}')).status, 200);
-    const second = await pair("localhost", "application/json", '{"code":"SECOND22"}');
+    assert.equal((await pairCode('{"code":"FIRST111"}')).status, 200);
+    const second = await pairCode('{"code":"SECOND22"}');
     assert.equal(second.status, 409, second.body);
     assert.equal(JSON.parse(second.body).state, "queued");
     assert.equal(droppedText(), "origin https://preview.example\nFIRST111");
     fs.rmSync(code); // the service took it
-    assert.equal((await pair("localhost", "application/json", '{"code":"SECOND22"}')).status, 200);
+    assert.equal((await pairCode('{"code":"SECOND22"}')).status, 200);
     assert.equal(droppedText(), "origin https://preview.example\nSECOND22");
   } finally {
     fs.rmSync(code, { force: true });
@@ -429,13 +441,173 @@ test("pair: a drop that can't be created -> 500; the log names the error code, n
   controller.pairDir = path.join(scratch, "no-such-dir");
   controller.logger = { ...logger, warn: (m) => lines.push(m) };
   try {
-    const r = await pair("localhost", "application/json", '{"code":"SECRET99"}');
+    const r = await pairCode('{"code":"SECRET99"}');
     assert.equal(r.status, 500, r.body);
     assert.deepEqual(lines, ["[LitGUI] Could not write pairing code (ENOENT)"]);
   } finally {
     Object.assign(controller, { pairDir: dir, logger });
     setStatus(null);
   }
+});
+
+test("pair: a code that is not encrypted is refused, whatever else is right", async () => {
+  setStatus("idle");
+  try {
+    for (const body of ['{"code":"ABCD1234"}', '{"sealed":"ABCD1234"}', '{"sealed":{}}', "{}"]) {
+      const r = await pair("localhost", "application/json", body);
+      assert.equal(r.status, 400, r.body);
+    }
+    assert.deepEqual(pairDirEntries(), []);
+  } finally {
+    setStatus(null);
+  }
+});
+
+test("pair: what travels over the network doesn't show the code and is no use to another player", async () => {
+  setStatus("idle");
+  const noop = () => {};
+  const other = new Controller_({ coreCommand: {}, logger: { info: noop, warn: noop, error: noop }, configManager: {} });
+  const otherDir = path.join(scratch, "other-pair");
+  fs.mkdirSync(otherDir);
+  Object.assign(other, { statusFile, apiBaseFile, pairDir: otherDir, port: await freePort(), linkWindow: controller.linkWindow });
+  other._startExpress();
+  while (!other.pairKey || !other.expressServer.listening) await new Promise((r) => setTimeout(r, 20));
+  const captured = sealed('{"code":"SECRET99"}');
+  assert.ok(!captured.includes("SECRET99") && !Buffer.from(JSON.parse(captured).sealed, "base64").toString("latin1").includes("SECRET99"));
+  assert.notEqual(captured, sealed('{"code":"SECRET99"}'), "the same code never looks the same twice");
+  const mine = port;
+  try {
+    port = other.port;
+    const r = await pair("localhost", "application/json", captured);
+    assert.equal(r.status, 400, r.body);
+    assert.deepEqual(fs.readdirSync(otherDir), []);
+    port = mine;
+    assert.equal((await pair("localhost", "application/json", captured)).status, 200);
+    assert.equal(droppedText(), "origin https://preview.example\nSECRET99");
+  } finally {
+    port = mine;
+    await new Promise((resolve) => other.expressServer.close(resolve));
+    fs.rmSync(path.join(pairDir, "code"), { force: true });
+    setStatus(null);
+  }
+});
+
+test("pair: only while linking is open -> 409 closed otherwise; the page is told", async () => {
+  setStatus("idle");
+  try {
+    controller.linkWindow.close();
+    const r = await pair("localhost");
+    assert.equal(r.status, 409, r.body);
+    assert.equal(JSON.parse(r.body).state, "closed");
+    assert.deepEqual(pairDirEntries(), []);
+    let s = JSON.parse((await request({ urlPath: "/api/cloud", host: "localhost" })).body);
+    assert.equal(s.linkOpen, false);
+    controller.linkWindow.open();
+    s = JSON.parse((await request({ urlPath: "/api/cloud", host: "localhost" })).body);
+    assert.equal(s.linkOpen, true);
+    assert.equal(s.pairKey, controller.pairKey.modulus);
+  } finally {
+    controller.linkWindow.open();
+    setStatus(null);
+  }
+});
+
+test("the switch on Volumio's settings page: on for 10 minutes, off again, none on a linked player", async () => {
+  const toasts = [];
+  const pushed = [];
+  const saved = controller.commandRouter;
+  controller.commandRouter = {
+    ...saved,
+    pushToastMessage: (...a) => toasts.push(a[2]),
+    broadcastMessage: (m, c) => pushed.push([m, c]),
+    getUIConfigOnPlugin: () => controller.getUIConfig(),
+    i18nJson: () => createRequire(path.join(scratch, "index.js"))("kew").resolve(JSON.parse(fs.readFileSync(path.join(scratch, "UIConfig.json"), "utf8"))),
+  };
+  const section = async () => (await controller.getUIConfig()).sections[1];
+  setStatus("idle");
+  try {
+    controller.linkWindow.close();
+    let [button] = (await section()).content;
+    assert.equal(button.label, "Allow linking for 10 minutes");
+    assert.deepEqual(button.onClick, { type: "plugin", endpoint: "user_interface/litgui", method: "toggleLinking", data: [] });
+    await controller.toggleLinking();
+    assert.ok(controller.linkWindow.secondsLeft({ state: "idle" }) > 590);
+    assert.equal(pushed[0][0], "pushUiConfig");
+    [button] = pushed[0][1].sections[1].content;
+    assert.equal(button.label, "Stop allowing linking");
+    assert.equal(button.description, "Linking is allowed for 10 more minutes.");
+    await controller.toggleLinking();
+    assert.equal(controller.linkWindow.secondsLeft({ state: "idle" }), 0);
+    assert.equal(toasts.length, 2);
+    setStatus("running");
+    const linked = await section();
+    assert.deepEqual(linked.content, []);
+    assert.match(linked.description, /This player is linked/);
+  } finally {
+    controller.commandRouter = saved;
+    controller.linkWindow.open();
+    setStatus(null);
+  }
+});
+
+// ---- link-window.js ----
+const HOUR = 3600;
+function windowAt(file = null) {
+  const clock = { up: 1000, wall: 1_800_000_000_000 };
+  clock.pass = (s) => { clock.up += s; clock.wall += s * 1000; };
+  const openFile = path.join(scratch, "link-open");
+  const bootIdFile = path.join(scratch, "boot-id");
+  fs.writeFileSync(bootIdFile, "11111111-2222-3333-4444-555555555555\n");
+  if (file === null) fs.rmSync(openFile, { force: true });
+  else fs.writeFileSync(openFile, file);
+  return [new LinkWindow({ openFile, bootIdFile, uptime: () => clock.up, now: () => clock.wall }), clock, bootIdFile, openFile];
+}
+const idle = { state: "idle", detail: "waiting for pairing code" };
+const BOOT = "11111111-2222-3333-4444-555555555555";
+
+test("linking: closed by default; the installer's hour ends by itself and never outlives the boot", () => {
+  assert.equal(windowAt()[0].secondsLeft(idle), 0);
+  const [w, clock, bootIdFile] = windowAt(`${BOOT} ${1000 + HOUR}\n`);
+  assert.equal(w.secondsLeft(idle), HOUR);
+  clock.pass(HOUR - 1);
+  assert.equal(w.secondsLeft({ state: "error", detail: "claim failed HTTP 400" }), 1);
+  clock.pass(1);
+  assert.equal(w.secondsLeft(idle), 0);
+  clock.up = 10; // rebooted: uptime starts again, the boot id differs
+  fs.writeFileSync(bootIdFile, "99999999-2222-3333-4444-555555555555\n");
+  assert.equal(w.secondsLeft(idle), 0);
+  for (const bad of ["", "x", `${BOOT} 99999999999999\n`, `${BOOT} -5\n`, `${BOOT} 5000`]) assert.equal(windowAt(bad)[0].secondsLeft(idle), 0, bad);
+});
+
+test("linking: the switch is 10 minutes, ends with a link, and off means off for hours already running", () => {
+  const [w, clock, , openFile] = windowAt(`${BOOT} ${1000 + HOUR}\n`);
+  w.close();
+  assert.equal(w.secondsLeft(idle), 0);
+  w.open();
+  assert.equal(w.secondsLeft(idle), 600);
+  clock.pass(600);
+  assert.equal(w.secondsLeft(idle), 0);
+  w.open();
+  w.secondsLeft({ state: "waiting-tunnel" });
+  assert.equal(w.secondsLeft(idle), 0);
+  fs.writeFileSync(openFile, `${BOOT} ${clock.up + HOUR}\n`); // the installer ran again
+  assert.equal(w.secondsLeft(idle), HOUR);
+});
+
+test("linking: an hour after a confirmed removal, kept through a refused code", () => {
+  const [w, clock] = windowAt();
+  const unlinked = { state: "idle", detail: "access revoked -- enter a new pairing code", writtenAt: clock.wall };
+  clock.pass(60);
+  assert.equal(w.secondsLeft(unlinked), HOUR - 60);
+  assert.equal(w.secondsLeft({ state: "error", detail: "claim failed HTTP 400", writtenAt: clock.wall }), HOUR - 60);
+  clock.pass(HOUR);
+  assert.equal(w.secondsLeft(unlinked), 0);
+  const [w2, clock2] = windowAt();
+  const again = { ...unlinked, writtenAt: clock2.wall - 1000 };
+  assert.ok(w2.secondsLeft(again) > 0);
+  w2.close();
+  assert.equal(w2.secondsLeft(again), 0, "switched off");
+  assert.equal(w2.secondsLeft({ state: "revoked", detail: "verifying with server", writtenAt: clock2.wall + 1 }), 0, "not before it is confirmed");
 });
 
 test("every reply refuses to be framed: page, bundle, deep link, API, refusals", async () => {

@@ -4,7 +4,8 @@ import { test, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { resolveArt, resolvePlayerArt } from "../src/utils/format-utils.js";
 import { loadArt, releaseArt } from "../src/utils/art-loader.js";
-import { NOT_YOURS_HINT } from "../src/utils/cloud-labels.js";
+import { VolumioAdapter } from "../src/adapters/volumio-adapter.js";
+import { constants, generateKeyPairSync, privateDecrypt } from "node:crypto";
 import "../src/components/settings-panel.js";
 
 const PLAYER = "http://192.168.1.20:3000";
@@ -107,7 +108,7 @@ function settings(cloudStatus, { framed = false, standalone = true } = {}) {
   self.top = framed ? {} : self;
   globalThis.window = self;
   const panel = new (customElements.get("volumio-settings-panel"))();
-  Object.assign(panel, { standalone, cloudStatus });
+  Object.assign(panel, { standalone, cloudStatus, aboutInfo: { volumioUrl: PLAYER } });
   return flatten(panel.render());
 }
 
@@ -124,14 +125,52 @@ test("pairing: the code field shows on LitGUI's own page and never inside anothe
   assert.doesNotMatch(settings({ ...waiting, state: "running" }, { framed: true }), /Pairing is off/);
 });
 
-test("a linked player says how to tell whose it is and how to take it back; an unlinked one doesn't", () => {
+test("pairing: while linking is off the page says how to switch it on, and takes no code", () => {
+  const out = settings({ ...waiting, linkOpen: false });
+  assert.doesNotMatch(out, /pair-input/);
+  assert.match(out, /Allow linking for 10 minutes/);
+  assert.match(out, /href="http:\/\/192\.168\.1\.20:3000\/plugin\/user_interface-litgui"/);
+  assert.match(settings({ ...waiting, linkOpen: true }), /pair-input/);
+});
+
+test("a linked player shows the dashboard's name and ID for it and what to do when it isn't there", () => {
+  const ID = "0b6f6a0e-3c1a-4c8e-9a43-0d6a1f0c2b11";
   for (const state of ["running", "waiting-tunnel", "lapsed"]) {
-    const out = settings({ ...waiting, state, name: "Den" });
-    assert.ok(out.includes(NOT_YOURS_HINT), state);
+    const out = settings({ ...waiting, state, name: "Den", deviceId: ID });
+    assert.ok(out.includes(`On the dashboard: "Den", ID ${ID}`), state);
+    assert.match(out, /linked to someone else's account: uninstall LitGUI/);
     assert.match(out, /Open your LitGUI dashboard on litgui\.com/);
   }
+  assert.ok(settings({ ...waiting, state: "running", name: "", deviceId: ID }).includes(`On the dashboard: ID ${ID}`));
   for (const state of ["idle", "error", "claiming", "unavailable", "unsupported", "starting", "revoked"]) {
-    assert.ok(!settings({ ...waiting, state }).includes(NOT_YOURS_HINT), state);
+    assert.doesNotMatch(settings({ ...waiting, state }), /On the dashboard/, state);
   }
-  assert.ok(!settings({ ...waiting, state: "running" }, { standalone: false }).includes(NOT_YOURS_HINT));
+  assert.doesNotMatch(settings({ ...waiting, state: "running", deviceId: ID }, { standalone: false }), /On the dashboard/);
+});
+
+test("the code leaves the page encrypted to the key the player shows at that moment", async () => {
+  const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const pairKey = publicKey.export({ type: "pkcs1", format: "der" }).subarray(9, 265).toString("base64");
+  const sent = [];
+  let cloud = { ...waiting, linkOpen: true, pairKey };
+  globalThis.fetch = async (url, init) => {
+    if (init) sent.push([url, init.body]);
+    return Response.json(url.endsWith("/api/cloud") ? cloud : { accepted: true });
+  };
+  const adapter = new VolumioAdapter();
+  adapter._cloudApiBaseUrl = "http://player:7777";
+  for (const code of ["abcd-2345", "A", "X".repeat(33)]) {
+    assert.equal((await adapter.submitPairCode(code, "https://litgui.com")).ok, true);
+    const [url, body] = sent.pop();
+    assert.equal(url, "http://player:7777/api/pair");
+    const { sealed, ...rest } = JSON.parse(body);
+    assert.deepEqual(rest, { origin: "https://litgui.com" });
+    const plain = privateDecrypt({ key: privateKey, padding: constants.RSA_PKCS1_OAEP_PADDING, oaepHash: "sha256" }, Buffer.from(sealed, "base64"));
+    assert.equal(plain.toString(), code.replace("-", ""));
+  }
+  for (const key of [null, undefined, "", "AAAA"]) {
+    cloud = { ...cloud, pairKey: key };
+    assert.equal((await adapter.submitPairCode("ABCD2345")).ok, false);
+  }
+  assert.equal(sent.length, 0, "no key, no code on the network");
 });

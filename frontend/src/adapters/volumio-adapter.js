@@ -37,6 +37,7 @@
  *     to the LitGUI plugin on the device (LAN: its POST /api/tap; cloud: the Worker's
  *     POST /__litgui/cmd -> Volumio's pluginEndpoint), which runs each tap id exactly once
  */
+import { sealCode } from "../utils/seal-code.js";
 
 // ── Constants ─────────────────────────────────────────────
 
@@ -1181,15 +1182,19 @@ export class VolumioAdapter {
    * { ok: false, status: 0, body: null }.
    * T70: `origin` is the API origin the last /api/cloud snapshot showed; when it is a string it is
    * sent along, so the plugin refuses (409 "stale") a code typed against another server.
+   * The code leaves the page encrypted to the player's current key (sealCode).
    */
   async submitPairCode(code, origin) {
     const base = await this._cloudApiBase();
     if (!base) return { ok: false, status: 0, body: null };
     try {
+      const { pairKey } = await this.fetchCloudStatus();
+      if (!pairKey) return { ok: false, status: 409, body: null };
+      const sealed = sealCode(code, pairKey);
       const resp = await fetch(`${base}/api/pair`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(typeof origin === "string" ? { code, origin } : { code }),
+        body: JSON.stringify(typeof origin === "string" ? { sealed, origin } : { sealed }),
       });
       let body = null;
       const contentType = resp.headers.get("content-type") || "";

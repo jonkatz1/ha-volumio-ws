@@ -41,6 +41,7 @@ setup() {
   printf 'root:$6$SECRETHASH:19000:0:99999:7:::\n' > "$R/victims/shadow"
   printf 'https://evil.example\n' > "$R/victims/evil-url"
   : > "$R/ops.log"
+  echo 11111111-2222-3333-4444-555555555555 > "$R/boot_id"
 }
 teardown() { if [ "${KEEP:-0}" = 1 ]; then echo "  (kept $R)"; else rm -rf "$R"; fi; }
 
@@ -87,6 +88,7 @@ run_main() {  # run_main <script> <cwd> [hook]
         PAIR_DIR="$R/var/lib/litgui-pair"
         WRAPPER_DST="$R/usr/local/sbin/litgui-tunnel-wrapper"
         UNIT_FILE="$R/etc/systemd/system/litgui-tunnel.service"
+        LINK_OPEN_FILE="$CONF_DIR/link-open"; BOOT_ID_FILE="$R/boot_id"
         PLUGIN_DIR="$R/plugin"
         chown() { echo "chown $*" >> "$R/ops.log"; }
         chmod() { echo "chmod $*" >> "$R/ops.log"; command chmod "$@"; }
@@ -324,6 +326,18 @@ case_manual_plugin_dir_run_keeps_override() {
   check "relative: wrapper placed" cmp -s "$WRAPPER_SRC" "$(wrapper_dst)"
 }
 
+case_t59_install_opens_linking_for_an_hour() {
+  local up rest boot until
+  make_stage
+  run_main "$R/stage/install.sh" "$R/stage"
+  read -r up rest < /proc/uptime
+  read -r boot until < "$R/etc/litgui-tunnel/link-open"
+  check "completed" completed
+  check "bound to this boot" test "$boot" = 11111111-2222-3333-4444-555555555555
+  check "an hour from now" eval '[ "$until" -le "$(( ${up%.*} + 3600 ))" ] && [ "$until" -gt "$(( ${up%.*} + 3300 ))" ]'
+  check "root's file, replaced as a whole" eval '! ls -A "$R/etc/litgui-tunnel" | grep -q "^\.link-open" && no_op_through "$R/etc/litgui-tunnel/link-open"'
+}
+
 # Uninstall ends remote access: run uninstall.sh's remove_all on what a
 # real install (plus a pairing) left in the scratch root.
 UNINSTALL="$(dirname "$INSTALL")/uninstall.sh"
@@ -394,6 +408,7 @@ ALL_CASES=(
   run_without_own_file_refused
   staged_wrapper_symlink_refused
   manual_plugin_dir_run_keeps_override
+  t59_install_opens_linking_for_an_hour
   t59_uninstall_ends_remote_access
   t59_uninstall_fails_if_service_keeps_running
   posix_sh_syntax

@@ -13,6 +13,7 @@
 #   3. writes the root-owned API base file (override or prod default)
 #   4. places the root-owned tunnel wrapper (pinned cloudflared)
 #   5. creates the pairing drop dir + hardened systemd unit
+#   6. lets the player's page take a pairing code for an hour
 #
 # T72 privilege rule: the state dir (/var/lib/litgui-tunnel) and the
 # pairing dir are writable by unprivileged users once created. On every
@@ -54,6 +55,8 @@ DEFAULT_API_BASE="https://litgui.com"
 PAIR_DIR="/var/lib/litgui-pair"
 WRAPPER_DST="/usr/local/sbin/litgui-tunnel-wrapper"
 UNIT_FILE="/etc/systemd/system/litgui-tunnel.service"
+LINK_OPEN_FILE="$CONF_DIR/link-open"
+BOOT_ID_FILE="/proc/sys/kernel/random/boot_id"
 PLUGIN_DIR=""
 
 die() {
@@ -247,6 +250,17 @@ UNIT
   echo "litgui-tunnel service enabled + started"
 }
 
+# -- 6. Linking hour ------------------------------------------------
+# The player's page takes a pairing code only for a while (link-window.js):
+# here for an hour from now, in this boot's uptime, so a reboot ends it.
+open_linking() {
+  read -r up rest < /proc/uptime
+  tmp="$(mktemp "$CONF_DIR/.link-open.XXXXXX")"
+  printf '%s %s\n' "$(cat "$BOOT_ID_FILE")" "$((${up%.*} + 3600))" > "$tmp"
+  chmod 0644 "$tmp"
+  mv -f "$tmp" "$LINK_OPEN_FILE"
+}
+
 main() {
   echo "Installing LitGUI"
   PLUGIN_DIR="$(script_dir "$0")" ||
@@ -258,7 +272,8 @@ main() {
   setup_wrapper
   setup_pair_dir
   setup_unit
-  # -- 6. Completion marker -----------------------------------------
+  open_linking
+  # -- 7. Completion marker -----------------------------------------
   echo "plugininstallend"
 }
 
