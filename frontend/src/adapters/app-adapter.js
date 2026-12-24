@@ -258,6 +258,7 @@ export class AppAdapter extends VolumioAdapter {
       const twin = this._players.some((o) => o !== p && o.name === p.name);
       return {
         config_entry_id: p.id,
+        key: p.was || p.id,
         name: p.name,
         host: p.address,
         available: p.id === this._playerId ? !this._offline : p.online,

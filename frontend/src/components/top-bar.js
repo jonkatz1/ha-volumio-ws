@@ -6,8 +6,9 @@
  *   breadcrumb: array - breadcrumb segments [{label, path}]
  *   showBackButton: boolean
  *   narrow: boolean - narrow viewport
- *   devices: array - HA's or the phone app's players [{ config_entry_id, name, available, disabled?, note? }];
- *     empty on the LAN page and in the cloud. `disabled`: it can't be picked now, `note` says why
+ *   devices: array - HA's or the phone app's players [{ config_entry_id, name, available, disabled?, note?, key? }];
+ *     empty on the LAN page and in the cloud. `disabled`: it can't be picked now, `note` says why;
+ *     `key`: what it keeps when its id changes (default: the id)
  *   activeDeviceId: string
  *   allPlayers: boolean - phone app: the menu is always there, and ends with "All players…"
  *
@@ -22,6 +23,7 @@
  *   volumio-all-players: {}   (allPlayers) "All players…" was picked
  */
 import { LitElement, html, css } from "lit";
+import { repeat } from "lit/directives/repeat.js";
 import { safeGet, safeSet } from "../utils/storage-utils.js";
 
 const TABS = [
@@ -575,6 +577,7 @@ class VolumioTopBar extends LitElement {
     this._searchValue = "";
     this._searchFocused = false;
     this._deviceMenuOpen = false;
+    this._shownRows = [];
     this._mobileSearchOpen = false;
     this._debounceTimer = null;
     // Resilient against corrupt/quota-exceeded localStorage (issue #40)
@@ -833,18 +836,18 @@ class VolumioTopBar extends LitElement {
               ? `max-height: max(96px, calc(100vh - ${this._menuTop}px)); max-height: max(96px, calc(100dvh - ${this._menuTop}px))`
               : ""}
           >
-            ${devices.map((d) => {
+            ${repeat(this._menuRows(), (row) => row.key, ({ key, d }) => {
               const isActive = d.config_entry_id === this.activeDeviceId;
               return html`
                 <button
                   class="device-menu-item ${isActive ? "active" : ""}"
                   role="option"
                   tabindex="-1"
-                  data-id=${d.config_entry_id}
+                  data-id=${key}
                   aria-selected=${isActive ? "true" : "false"}
                   aria-disabled=${d.disabled ? "true" : "false"}
                   aria-label="${nameOf(d)}, ${availability(d)}${d.note ? `, ${d.note}` : ""}"
-                  @click=${() => this._selectDevice(d.config_entry_id)}
+                  @click=${() => this._selectDevice(key)}
                 >
                   ${isActive
                     ? html`<litgui-icon icon="mdi:check"></litgui-icon>`
@@ -868,6 +871,22 @@ class VolumioTopBar extends LitElement {
     `;
   }
 
+  /**
+   * The menu's rows, each tied to its player by `key`, so that a press never ends on another one. In the app
+   * the list changes while the menu is open: the rows stay where they are, new players go at the end and one
+   * that is gone says so.
+   */
+  _menuRows() {
+    const rows = (this.devices || []).map((d) => ({ key: d.key || d.config_entry_id, d }));
+    if (!this.allPlayers) return rows;
+    const now = new Map(rows.map((row) => [row.key, row]));
+    const kept = this._shownRows.map((was) => now.get(was.key)
+      || { key: was.key, d: { ...was.d, available: false, disabled: true, note: "No longer on the list" } });
+    const shown = new Set(kept.map((row) => row.key));
+    this._shownRows = [...kept, ...rows.filter((row) => !shown.has(row.key))];
+    return this._shownRows;
+  }
+
   _toggleDeviceMenu(e) {
     e.stopPropagation();
     this._setDeviceMenu(!this._deviceMenuOpen);
@@ -884,7 +903,10 @@ class VolumioTopBar extends LitElement {
       const toggle = this.shadowRoot?.querySelector(".device-toggle");
       this._menuTop = Math.ceil((toggle ? toggle.getBoundingClientRect().bottom : 48) + 12);
     }
-    if (open && !this._deviceMenuOpen && this.allPlayers) this._emitPlain("volumio-device-menu");
+    if (open && !this._deviceMenuOpen) {
+      this._shownRows = [];
+      if (this.allPlayers) this._emitPlain("volumio-device-menu");
+    }
     this._deviceMenuOpen = open;
     if (focus) this.updateComplete.then(() => this._focusPicker(focus));
   }
@@ -979,9 +1001,13 @@ class VolumioTopBar extends LitElement {
     this._emitPlain("volumio-all-players");
   }
 
-  _selectDevice(configEntryId, refocus = false) {
-    // The menu stays: its line says why.
-    if (this.devices.find((d) => d.config_entry_id === configEntryId)?.disabled) return;
+  _selectDevice(key, refocus = false) {
+    let configEntryId = key;
+    if (this.allPlayers) {
+      const { d } = this._menuRows().find((row) => row.key === key);
+      if (d.disabled) return; // the menu stays: its line says why
+      configEntryId = d.config_entry_id;
+    }
     this._setDeviceMenu(false, refocus ? "toggle" : null);
     // Sent for the active device too: picking it is an explicit choice.
     this.dispatchEvent(new CustomEvent("volumio-device-change", {

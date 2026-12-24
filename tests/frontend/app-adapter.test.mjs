@@ -504,6 +504,13 @@ test("picker: two players with one name say where each is", async () => {
   assert.deepEqual(a.getDevices().map((d) => d.note), ["192.168.1.20", "192.168.1.21", "Away from home", "192.168.1.22 · Offline", ""]);
 });
 
+test("picker: a player keeps its key when its own id becomes known", async () => {
+  const net = fakeLitNet();
+  net.players = [ME, { ...ME, id: "uuid-2", was: "cloud-2" }];
+  const { a } = await start({ net });
+  assert.deepEqual(a.getDevices().map((d) => [d.config_entry_id, d.key]), [[ME.id, ME.id], ["uuid-2", "cloud-2"]]);
+});
+
 test("switching players while a tap is out: it ends with the player it was made on, and never reaches the other", async () => {
   const log = [];
   const net = fakeLitNet();

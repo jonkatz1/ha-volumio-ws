@@ -17,6 +17,7 @@
  * Events: litgui-app-player { id }, litgui-app-add { address }, litgui-app-remove { id }
  */
 import { LitElement, html, css } from "lit";
+import { repeat } from "lit/directives/repeat.js";
 import { playerStatus } from "../utils/player-status.js";
 import { iconLight } from "../assets/branding/index.js";
 import { unsafeHTML } from "lit/directives/unsafe-html.js";
@@ -234,7 +235,7 @@ class LitguiAppPlayers extends LitElement {
         <h1>Players</h1>
       </header>
       ${this.players.length
-        ? html`<ul>${this.players.map((p) => this._renderPlayer(p))}</ul>`
+        ? html`<ul>${repeat(this.players, (p) => p.was || p.id, (p) => this._renderPlayer(p))}</ul>`
         : html`<div class="empty" role="status">Looking for players on this network…${this.vpn ? html`<br />A VPN is on and may block them: allow the local network in the VPN app, or turn the VPN off.` : ""}</div>`}
       ${this.note ? html`<div class="error" role="alert">${this.note}</div>` : ""}
       <form @submit=${this._onAdd}>
