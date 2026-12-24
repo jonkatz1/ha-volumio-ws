@@ -62,9 +62,9 @@ const MUSIC_EVENTS = new Set([
   "addToFavourites",
   "addToPlaylist",
 ]);
+const PLAY_EVENTS = new Set(["replaceAndPlay", "playPlaylist"]); // of those held, only the newest is sent
 const START_ASK_MS = 1000;        // "not yet" -> asked again after this
-const START_SILENT_MS = 3000;     // no answer -> asked again after this
-const START_SILENT_MAX = 7;       // never an answer, this often: this Volumio can't say; don't hold requests
+const START_SILENT_MS = 21000;    // no answer: this Volumio can't say; requests aren't held any longer
 const START_WAIT_MS = 30000;      // a request waits this long at most; it is then not sent
 
 // T70-W (stale state after idle): page resume. A phone that sleeps drops the socket while the page
@@ -345,9 +345,8 @@ export class VolumioAdapter {
     // Has Volumio's MPD plugin started? Asked once per connection (_askStarted).
     this._started = false;
     this._startTimer = null;
-    this._startNotYet = false;        // it said "not yet" on this connection
-    this._startSilent = 0;            // questions without an answer on this connection
     this._startWaiters = new Set();   // (started) => void, requests held meanwhile
+    this._playSeq = 0;                // PLAY_EVENTS so far
 
     // Connect promise — resolved when "40" handshake ack arrives
     this._connectResolve = null;
@@ -546,10 +545,9 @@ export class VolumioAdapter {
         return { response: { sources: sources || [] } };
       }
       case "browse": {
-        const payload = data.uri ? { uri: data.uri } : null;
         const result = await this._emitAndWait(
           "browseLibrary",
-          payload,
+          { uri: data.uri || "" }, // always an object: without one Volumio's process ends
           "browseLibrary:browse"
         );
         return { response: result || {} };
@@ -1536,11 +1534,7 @@ export class VolumioAdapter {
    * a running player the answer is there before a list is asked for.
    */
   _askStarted() {
-    this._startTimer = setTimeout(() => {
-      this._startSilent += 1;
-      if (!this._startNotYet && this._startSilent >= START_SILENT_MAX) this._endStart(true);
-      else this._askStarted();
-    }, START_SILENT_MS);
+    this._startTimer = setTimeout(() => this._endStart(true), START_SILENT_MS);
     this._send("getMyCollectionStats");
   }
 
@@ -1550,7 +1544,6 @@ export class VolumioAdapter {
       this._endStart(true);
       return;
     }
-    this._startNotYet = true;
     clearTimeout(this._startTimer);
     this._startTimer = setTimeout(() => this._askStarted(), START_ASK_MS);
   }
@@ -1560,8 +1553,6 @@ export class VolumioAdapter {
     clearTimeout(this._startTimer);
     this._startTimer = null;
     this._started = started;
-    this._startNotYet = false;
-    this._startSilent = 0;
     const waiters = [...this._startWaiters];
     this._startWaiters.clear();
     for (const settle of waiters) settle(started);
@@ -1589,7 +1580,10 @@ export class VolumioAdapter {
    * callers use this to surface failures via _fireAndAck.
    */
   async _emit(event, data) {
-    if (MUSIC_EVENTS.has(event) && !(await this._awaitStarted())) return false;
+    if (MUSIC_EVENTS.has(event) && !this._started) {
+      const play = PLAY_EVENTS.has(event) ? (this._playSeq += 1) : 0;
+      if (!(await this._awaitStarted()) || (play && play !== this._playSeq)) return false;
+    }
     return this._send(event, data);
   }
 

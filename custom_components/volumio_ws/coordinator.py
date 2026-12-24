@@ -35,6 +35,7 @@ from .const import (
     WS_REMOVE_FROM_FAVOURITES,
     WS_GET_COLLECTION_STATS,
     WS_MUSIC_EVENTS,
+    WS_PLAY_EVENTS,
     WS_PUSH_COLLECTION_STATS,
     WS_PUSH_STATE,
     WS_PUSH_QUEUE,
@@ -49,8 +50,7 @@ _LOGGER = logging.getLogger(__name__)
 
 # Is Volumio's MPD plugin up (see _watch_start)? Seconds.
 START_ASK = 1.0  # "not yet": asked again after this
-START_SILENT = 3.0  # no answer: asked again after this
-START_SILENT_MAX = 7  # never an answer, this often: this Volumio can't say; don't hold requests
+START_SILENT = 21.0  # no answer: this Volumio can't say; requests aren't held any longer
 START_WAIT = 30.0  # a request waits this long at most; it is then not sent
 
 
@@ -98,6 +98,7 @@ class VolumioWebSocketCoordinator:
         self._started: asyncio.Future[bool] | None = None
         self._start_answer: asyncio.Future[Any] | None = None
         self._start_task: asyncio.Task | None = None
+        self._play_seq = 0  # WS_PLAY_EVENTS so far
 
         # Register event handlers on transport
         self._register_handlers()
@@ -137,20 +138,16 @@ class VolumioWebSocketCoordinator:
         getMyCollectionStats is the one question about MPD that is safe at any
         time: Volumio answers "" until its MPD connection is up, then counts.
         """
-        not_yet = False
-        silent = 0
-        while not_yet or silent < START_SILENT_MAX:
+        while True:
             self._start_answer = self.hass.loop.create_future()
             if not await self._transport.emit(WS_GET_COLLECTION_STATS):
                 return
             try:
                 answer = await asyncio.wait_for(self._start_answer, START_SILENT)
             except asyncio.TimeoutError:
-                silent += 1
-                continue
+                break
             if answer != "":
                 break
-            not_yet = True
             await asyncio.sleep(START_ASK)
         if not started.done():
             started.set_result(True)
@@ -390,9 +387,14 @@ class VolumioWebSocketCoordinator:
             send failed. Mutation methods use this to surface failures to
             callers rather than silently dropping commands.
         """
-        if event in WS_MUSIC_EVENTS and not await self._await_started():
-            _LOGGER.warning("Not sent, Volumio isn't ready: %s", event)
-            return False
+        if event in WS_MUSIC_EVENTS and not (self._started and self._started.done()):
+            self._play_seq += event in WS_PLAY_EVENTS
+            play = self._play_seq
+            if not await self._await_started():
+                _LOGGER.warning("Not sent, Volumio isn't ready: %s", event)
+                return False
+            if event in WS_PLAY_EVENTS and play != self._play_seq:
+                return False
         return await self._transport.emit(event, data)
 
     async def async_emit_and_wait(
@@ -457,7 +459,7 @@ class VolumioWebSocketCoordinator:
         """Browse library at the given URI."""
         return await self.async_emit_and_wait(
             "browseLibrary",
-            {"uri": uri} if uri else None,
+            {"uri": uri},  # always an object: without one Volumio's process ends
             response_key="browseLibrary:browse",
         )
 

@@ -87,6 +87,7 @@ class Waiting(Base):
         await super().asyncSetUp()
         self.stats: object = ""
         self.events: list[str] = []
+        self.data: list[tuple[str, object]] = []
         self.names = ("START_ASK", "START_SILENT", "START_WAIT")
         self.saved = [getattr(co, n) for n in self.names]
         co.START_ASK, co.START_SILENT, co.START_WAIT = 0.05, 0.05, 2.0
@@ -99,8 +100,9 @@ class Waiting(Base):
             async for msg in ws:
                 if not msg.data.startswith("42"):
                     continue
-                event = json.loads(msg.data[2:])[0]
+                event, data = (json.loads(msg.data[2:]) + [None])[:2]
                 self.events.append(event)
+                self.data.append((event, data))
                 if event == "getMyCollectionStats" and self.stats is not None:
                     await ws.send_str("42" + json.dumps(["pushMyCollectionStats", self.stats]))
                 elif event == "browseLibrary":
@@ -144,9 +146,10 @@ class Waiting(Base):
         self.events.clear()
         self.stats = {"songs": 1}
         await asyncio.gather(*calls[:-1])
+        # of the two that play at once, only the newer
         self.assertEqual(
             self.events[1:],
-            ["browseLibrary", "addToQueue", "replaceAndPlay", "playPlaylist", "enqueue", "addToFavourites", "addToPlaylist", "search"],
+            ["browseLibrary", "addToQueue", "playPlaylist", "enqueue", "addToFavourites", "addToPlaylist", "search"],
         )
         calls[-1].cancel()
 
@@ -161,8 +164,14 @@ class Waiting(Base):
         await self.coordinator.async_connect()
         self.assertTrue((await self.coordinator.async_add_to_queue(SONG))["success"])
         await asyncio.sleep(0.05)
-        self.assertEqual(self.events.count("getMyCollectionStats"), co.START_SILENT_MAX)
+        self.assertEqual(self.events.count("getMyCollectionStats"), 1)
         self.assertEqual(self.events[-1], "addToQueue")
+
+    async def test_browse_without_uri(self):
+        self.stats = {"songs": 1}
+        await self.coordinator.async_connect()
+        await self.coordinator.async_browse()
+        self.assertEqual(self.data[-1][1]["uri"], "")
 
     async def test_connection_lost_while_waiting(self):
         await self.coordinator.async_connect()

@@ -60,6 +60,9 @@ WS_MUSIC_EVENTS = frozenset(
     }
 )
 
+# Of these, held while Volumio starts, only the newest is sent.
+WS_PLAY_EVENTS = frozenset({WS_REPLACE_AND_PLAY, WS_PLAY_PLAYLIST})
+
 # ── Future / not yet wired ───────────────────────────────────────────
 # Captured Volumio WS event names with no current caller. Move into the
 # block above when a feature is implemented; do not introduce callers

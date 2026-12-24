@@ -976,9 +976,11 @@ class VolumioPanel extends LitElement {
 
   // ── Adapter Delegates ──────────────────────────────────────
 
-  /** Call a volumio_ws service via adapter. */
+  /** Call a volumio_ws service via adapter. Throws when a change wasn't sent to the player. */
   async _callService(service, data = {}) {
-    return await this._adapter.call(service, data);
+    const result = await this._adapter.call(service, data);
+    if (result?.response?.success === false) throw new Error(`${service} not sent`);
+    return result;
   }
 
   _getQualityInfo() {
@@ -2769,6 +2771,7 @@ class VolumioPanel extends LitElement {
       }
     } catch (err) {
       console.error("[volumio-panel] Track play failed:", err);
+      if (action === "add_to_queue") this._showToast("Failed to add to queue");
     }
   }
 
