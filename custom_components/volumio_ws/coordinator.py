@@ -35,6 +35,8 @@ from .const import (
     WS_REMOVE_FROM_FAVOURITES,
     WS_GET_COLLECTION_STATS,
     WS_MUSIC_EVENTS,
+    WS_BROWSE_LIBRARY,
+    WS_SEARCH,
     WS_PUSH_COLLECTION_STATS,
     WS_PUSH_STATE,
     WS_PUSH_QUEUE,
@@ -52,6 +54,8 @@ START_ASK = 1.0  # "not yet": asked again after this
 START_SILENT = 3.0  # no answer: asked again after this
 START_SILENT_MAX = 7  # never an answer, this often: this Volumio can't say; don't hold requests
 START_WAIT = 30.0  # a request waits this long at most; it is then not sent
+
+LIST_ANSWER = 60.0  # browse / search: Volumio waits for its slowest source
 
 
 class VolumioWebSocketCoordinator:
@@ -92,6 +96,11 @@ class VolumioWebSocketCoordinator:
         # "browseLibrary:browse" buckets, routed by content (see
         # _on_push_browse_library).
         self._pending_responses: dict[str, "deque[asyncio.Future]"] = {}
+
+        # See async_browse and async_search.
+        self._browse_ref = 0
+        self._browse_waiting: dict[str, asyncio.Future] = {}
+        self._search_lock = asyncio.Lock()
 
         # This connection: True once WS_MUSIC_EVENTS may be sent, False when
         # it ended before that.
@@ -181,6 +190,13 @@ class VolumioWebSocketCoordinator:
     def _on_disconnect(self) -> None:
         """Handle transport connection lost."""
         self._end_start()
+        # What was asked on this connection is never answered now
+        for key in list(self._pending_responses):
+            while key in self._pending_responses:
+                self._resolve_pending(key, None)
+        for future in self._browse_waiting.values():
+            if not future.done():
+                future.set_result(None)
         _LOGGER.warning("Disconnected from Volumio at %s", self.base_url)
         self._notify_state_listeners()
 
@@ -229,17 +245,23 @@ class VolumioWebSocketCoordinator:
         """Handle browse library response for request/reply pattern.
 
         Volumio sends pushBrowseLibrary in response to BOTH browseLibrary
-        and search emits, with no correlation id. Search responses carry
-        navigation.isSearchResult=true; browse responses do not. Route to
-        the matching internal bucket so concurrent browse + search calls
-        do not collide.
+        and search emits. Search responses carry
+        navigation.isSearchResult=true, browse responses the request's ref
+        (see async_browse).
         """
         nav = data.get("navigation") if isinstance(data, dict) else None
         is_search = (
             bool(nav.get("isSearchResult")) if isinstance(nav, dict) else False
         )
-        key = "browseLibrary:search" if is_search else "browseLibrary:browse"
-        self._resolve_pending(key, data)
+        if is_search:
+            self._resolve_pending("browseLibrary:search", data)
+            return
+        ref = data.pop("ref", None) if isinstance(data, dict) else None
+        if ref is None:  # a Volumio that doesn't return it: the oldest
+            ref = next(iter(self._browse_waiting), None)
+        future = self._browse_waiting.get(ref)
+        if future and not future.done():
+            future.set_result(data)
 
     def _on_push_method(self, data: Any) -> None:
         """Handle callMethod response."""
@@ -422,19 +444,24 @@ class VolumioWebSocketCoordinator:
         queue = self._pending_responses.setdefault(key, deque())
         queue.append(future)
 
-        sent = await self.async_emit(event, data)
-        if not sent:
-            # Transport refused to send — roll back the pending future.
-            self._discard_pending(key, future)
-            return None
-
         try:
+            if not await self.async_emit(event, data):
+                # Transport refused to send — roll back the pending future.
+                self._discard_pending(key, future)
+                return None
             return await asyncio.wait_for(future, timeout=timeout)
         except asyncio.TimeoutError:
             # Remove THIS future (FIFO order may have other live waiters).
             self._discard_pending(key, future)
             _LOGGER.warning("Timeout waiting for response to %s", event)
+            if event == WS_SEARCH:
+                self._transport.reconnect()
             return None
+        except asyncio.CancelledError:
+            self._discard_pending(key, future)
+            if event == WS_SEARCH:
+                self._transport.reconnect()
+            raise
 
     def _discard_pending(
         self, key: str, future: asyncio.Future
@@ -454,12 +481,23 @@ class VolumioWebSocketCoordinator:
     # ── High-level methods (unchanged signatures) ─────────────────────
 
     async def async_browse(self, uri: str = "") -> dict[str, Any] | None:
-        """Browse library at the given URI."""
-        return await self.async_emit_and_wait(
-            "browseLibrary",
-            {"uri": uri} if uri else None,
-            response_key="browseLibrary:browse",
-        )
+        """Browse library at the given URI. None when no answer came.
+
+        Volumio returns `ref`, so answers can come late and in any order.
+        """
+        self._browse_ref += 1
+        ref = str(self._browse_ref)
+        future = self._browse_waiting[ref] = self.hass.loop.create_future()
+        try:
+            data = {"uri": uri, "ref": ref} if uri else {"ref": ref}
+            if not await self.async_emit(WS_BROWSE_LIBRARY, data):
+                return None
+            return await asyncio.wait_for(future, LIST_ANSWER)
+        except asyncio.TimeoutError:
+            _LOGGER.warning("Timeout waiting for the list at %s", uri)
+            return None
+        finally:
+            del self._browse_waiting[ref]
 
     async def async_get_browse_sources(self) -> list[dict[str, Any]]:
         """Get top-level browse sources from Volumio.
@@ -478,15 +516,18 @@ class VolumioWebSocketCoordinator:
         return result
 
     async def async_search(self, query: str) -> dict[str, Any] | None:
-        """Search the library."""
-        # Search response comes back via pushBrowseLibrary, but is routed
-        # to the :search bucket by content (navigation.isSearchResult=true)
-        # so concurrent browse + search calls do not collide.
-        return await self.async_emit_and_wait(
-            "search",
-            {"value": query},
-            response_key="browseLibrary:search",
-        )
+        """Search the library. None when no answer came.
+
+        The answers don't say which search they belong to: one is out at a
+        time, and one that is given up takes its connection with it.
+        """
+        async with self._search_lock:
+            return await self.async_emit_and_wait(
+                WS_SEARCH,
+                {"value": query},
+                response_key="browseLibrary:search",
+                timeout=LIST_ANSWER,
+            )
 
     # ── Queue methods ─────────────────────────────────────────────────
 
@@ -782,15 +823,16 @@ class VolumioWebSocketCoordinator:
 
     # ── Favorites methods ─────────────────────────────────────────────
 
-    async def async_list_favourites(self) -> list[dict[str, Any]]:
+    async def async_list_favourites(self) -> list[dict[str, Any]] | None:
         """List favourite tracks.
 
         Returns:
-            List of favourite items (each typically has uri, title, service).
+            List of favourite items (each typically has uri, title, service),
+            None when no answer came.
         """
         result = await self.async_browse("favourites")
         if not isinstance(result, dict):
-            return []
+            return None
         nav = result.get("navigation") or {}
         lists = nav.get("lists") or []
         items: list[dict[str, Any]] = []

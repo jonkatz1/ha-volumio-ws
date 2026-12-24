@@ -87,6 +87,8 @@ class Waiting(Base):
         await super().asyncSetUp()
         self.stats: object = ""
         self.events: list[str] = []
+        self.data: list[tuple[str, object]] = []
+        self.answer_lists = True
         self.names = ("START_ASK", "START_SILENT", "START_WAIT")
         self.saved = [getattr(co, n) for n in self.names]
         co.START_ASK, co.START_SILENT, co.START_WAIT = 0.05, 0.05, 2.0
@@ -99,11 +101,12 @@ class Waiting(Base):
             async for msg in ws:
                 if not msg.data.startswith("42"):
                     continue
-                event = json.loads(msg.data[2:])[0]
+                event, data = (json.loads(msg.data[2:]) + [None])[:2]
                 self.events.append(event)
+                self.data.append((event, data))
                 if event == "getMyCollectionStats" and self.stats is not None:
                     await ws.send_str("42" + json.dumps(["pushMyCollectionStats", self.stats]))
-                elif event == "browseLibrary":
+                elif event == "browseLibrary" and self.answer_lists:
                     await ws.send_str('42["pushBrowseLibrary",{"navigation":{"lists":[{"items":[{"uri":"a"}]}]}}]')
             return ws
 
@@ -171,6 +174,63 @@ class Waiting(Base):
         await self.ws.close()
         self.assertFalse((await asyncio.wait_for(call, 1))["success"])
         self.assertNotIn("addToQueue", self.events)
+
+
+class Late(Waiting):
+    """Slow answers: they reach the request they belong to, or nobody."""
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self.answer_lists = False
+        self.stats = {"songs": 1}
+        self.saved_answer, co.LIST_ANSWER = co.LIST_ANSWER, 0.3
+        await self.coordinator.async_connect()
+
+    async def asyncTearDown(self) -> None:
+        co.LIST_ANSWER = self.saved_answer
+        await super().asyncTearDown()
+
+    async def push(self, uri: str, **extra) -> None:
+        nav = {"lists": [{"items": [{"uri": uri}]}], **({"isSearchResult": True} if extra.pop("search", False) else {})}
+        await self.ws.send_str("42" + json.dumps(["pushBrowseLibrary", {"navigation": nav, **extra}]))
+
+    async def test_browse_answers_in_any_order(self):
+        a, b = (asyncio.create_task(self.coordinator.async_browse(u)) for u in "ab")
+        await asyncio.sleep(0.1)
+        refs = [d["ref"] for e, d in self.data if e == "browseLibrary"]
+        await self.push("b", ref=refs[1])
+        self.assertEqual((await b)["navigation"]["lists"][0]["items"], [{"uri": "b"}])
+        await self.push("a", ref=refs[0])
+        self.assertEqual(await a, {"navigation": {"lists": [{"items": [{"uri": "a"}]}]}})
+
+    async def test_browse_given_up(self):
+        self.assertIsNone(await self.coordinator.async_browse("a"))
+        self.assertIsNone(await self.coordinator.async_list_favourites())
+        b = asyncio.create_task(self.coordinator.async_browse("b"))
+        await asyncio.sleep(0.1)
+        await self.push("a", ref=self.data[-3][1]["ref"])
+        await asyncio.sleep(0.05)
+        self.assertFalse(b.done())
+        await self.push("b", ref=self.data[-1][1]["ref"])
+        self.assertEqual((await b)["navigation"]["lists"][0]["items"], [{"uri": "b"}])
+
+    async def test_one_search_at_a_time(self):
+        a, b = (asyncio.create_task(self.coordinator.async_search(q)) for q in "ab")
+        await asyncio.sleep(0.1)
+        self.assertEqual([d for e, d in self.data if e == "search"], [{"value": "a"}])
+        await self.push("a", search=True)
+        await a
+        await asyncio.sleep(0.05)
+        await self.push("b", search=True)
+        self.assertEqual((await b)["navigation"]["lists"][0]["items"], [{"uri": "b"}])
+
+    async def test_search_given_up_replaces_the_connection(self):
+        self.assertIsNone(await self.coordinator.async_search("a"))
+        self.assertFalse(self.coordinator.connected)
+
+    # (the tests of Waiting ran already)
+    test_running_player = test_starting_player = test_mpd_never_starts = None
+    test_question_never_answered = test_connection_lost_while_waiting = None
 
 
 DIRS = [d for d in os.environ.get("LITGUI_VOLUMIO_DIRS", "").split(";") if d]

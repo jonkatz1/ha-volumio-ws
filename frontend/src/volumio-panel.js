@@ -50,6 +50,12 @@ const SERVICE_DISPLAY = {
   ytmusic: "YouTube Music",
 };
 
+// A list the player hasn't answered after this gets a note (_askList).
+const LIST_SLOW_MS = 10000;
+
+/** Adapters and the HA services: no answer came, the content says nothing. */
+const isMissed = (result) => !result || !!(result.missed || result.response?.missed);
+
 function serviceLabel(service) {
   if (!service) return "";
   return SERVICE_DISPLAY[service] || service.charAt(0).toUpperCase() + service.slice(1);
@@ -74,6 +80,7 @@ class VolumioPanel extends LitElement {
       _browseStack: { type: Array, state: true },
       _browseItems: { type: Array, state: true },
       _browseLoading: { type: Boolean, state: true },
+      _listNotes: { type: Object, state: true },
       _browseContext: { type: Object, state: true },
       _artistBio: { type: String, state: true },
       _similarArtists: { type: Array, state: true },
@@ -697,6 +704,8 @@ class VolumioPanel extends LitElement {
     // Search state
     this._searchResults = null;
     this._searchLoading = false;
+    this._listAsks = {};   // list -> number of its newest request (_askList)
+    this._listNotes = {};  // list -> "working" / "missed"
     this._searchQuery = "";
     this._searchTrail = []; // [{title, uri}] — navigation chain from search
     this._browseSources = [];
@@ -979,6 +988,40 @@ class VolumioPanel extends LitElement {
   /** Call a volumio_ws service via adapter. */
   async _callService(service, data = {}) {
     return await this._adapter.call(service, data);
+  }
+
+  /**
+   * Ask for what `list` shows ("browse", "search", "playlists", "playlist", "favorites"). Null when it
+   * was asked for something else meanwhile: a late answer then belongs nowhere. While the player takes
+   * long, and when it never answers, _renderCenterContent says so instead of showing an empty list.
+   */
+  async _askList(list, service, data = {}) {
+    const asks = this._listAsks;
+    const ask = (asks[list] = (asks[list] || 0) + 1);
+    const current = () => this._listAsks === asks && asks[list] === ask;
+    const note = (text) => { if (current()) this._listNotes = { ...this._listNotes, [list]: text }; };
+    note("");
+    const slow = setTimeout(() => note("working"), LIST_SLOW_MS);
+    try {
+      const result = await this._callService(service, data);
+      note(isMissed(result) ? "missed" : "");
+      return current() ? result : null;
+    } catch (err) {
+      note("missed");
+      if (!current()) return null;
+      throw err;
+    } finally {
+      clearTimeout(slow);
+    }
+  }
+
+  /** The note for the list on screen, or "". */
+  _shownListNote() {
+    const view = this._activeView;
+    const detail = view === "album-detail" || view === "artist-detail";
+    if (this._searchQuery && !detail) return this._listNotes.search || "";
+    if (detail || (view === "browse" && this._browseStack.length > 0)) return this._listNotes.browse || "";
+    return this._listNotes[{ playlists: "playlists", "playlist-detail": "playlist", favorites: "favorites" }[view]] || "";
   }
 
   _getQualityInfo() {
@@ -1407,6 +1450,13 @@ class VolumioPanel extends LitElement {
 
   _renderCenterContent(s, qualityInfo, artUrl) {
     const volumioUrl = this._adapter.getVolumioUrl();
+    const note = this._shownListNote();
+    if (note === "working") {
+      return this._renderPlaceholder("Still working…", "mdi:magnify", "Your player is taking its time. The answer appears here as soon as it arrives.");
+    }
+    if (note === "missed") {
+      return this._renderPlaceholder("No answer", "mdi:help-circle", "Your player didn't answer. Please try again.");
+    }
     if (this._activeView !== "album-detail" && this._activeView !== "artist-detail" && this._searchQuery) {
       return this._renderSearchView(s, volumioUrl);
     }
@@ -1872,6 +1922,8 @@ class VolumioPanel extends LitElement {
    * panel doesn't show stale data from the previous device.
    */
   _onActiveDeviceSwitched() {
+    this._listAsks = {};
+    this._listNotes = {};
     // Browse / search
     this._browseStack = [];
     this._browseItems = [];
@@ -1970,7 +2022,9 @@ class VolumioPanel extends LitElement {
       // If using fallback globalUriArtist and we know the service,
       // resolve to a source-specific artist URI via search.
       if (service && uri.startsWith("globalUriArtist/")) {
+        const context = this._browseContext;
         const resolved = await this._resolveArtistUri(name, service);
+        if (this._browseContext !== context) return; // the user went on
         if (resolved) {
           uri = resolved;
           // Update context and trail so breadcrumbs use the resolved URI
@@ -1988,7 +2042,8 @@ class VolumioPanel extends LitElement {
         }
       }
 
-      const result = await this._callService("browse", { uri });
+      const result = await this._askList("browse", "browse", { uri });
+      if (!result) return;
       const nav = result?.response?.navigation || result?.navigation || {};
       const lists = nav.lists || [];
       const items = [];
@@ -2251,12 +2306,14 @@ class VolumioPanel extends LitElement {
    * For local library (mpd), constructs URI directly.
    */
   async _resolveAndBrowseAlbum(albumName, artistName, service) {
+    const context = this._browseContext;
     try {
       let albumUri = "";
 
       // Always try search-based resolution first
       if (albumName) {
         const resolved = await this._resolveAlbumUri(albumName, artistName, service);
+        if (this._browseContext !== context) return; // the user went on
         if (resolved) {
           albumUri = resolved.uri || "";
           if (resolved.albumart) {
@@ -2293,9 +2350,11 @@ class VolumioPanel extends LitElement {
     if (!this._adapter.ready) return;
     this._browseLoading = true;
     this._browseItems = [];
+    const view = this._activeView;
 
     try {
-      const result = await this._callService("browse", { uri });
+      const result = await this._askList("browse", "browse", { uri });
+      if (!result) return;
       const nav = result?.response?.navigation || result?.navigation || {};
       const info = nav.info || null;
       const lists = nav.lists || [];
@@ -2316,7 +2375,8 @@ class VolumioPanel extends LitElement {
             !!info.artist &&
             items.length > 0 &&
             items.every((it) => it && it.type === "song")));
-      if (looksLikeAlbum) {
+      // (not when the user left for another view meanwhile)
+      if (looksLikeAlbum && this._activeView === view && view !== "now-playing") {
         // Resolve info.albumart against volumio_url. The album-detail
         // component renders <img src="${albumArt}"> directly — for raw
         // /albumart?... paths we must produce an absolute URL.
@@ -2348,7 +2408,8 @@ class VolumioPanel extends LitElement {
     if (!this._adapter.ready) return;
     this._playlistLoading = true;
     try {
-      const result = await this._callService("browse", { uri: "playlists" });
+      const result = await this._askList("playlists", "browse", { uri: "playlists" });
+      if (!result) return;
       const nav = result?.response?.navigation || result?.navigation || {};
       const lists = nav.lists || [];
       const items = [];
@@ -2368,7 +2429,8 @@ class VolumioPanel extends LitElement {
     this._playlistLoading = true;
     this._playlistDetailItems = [];
     try {
-      const result = await this._callService("browse", { uri });
+      const result = await this._askList("playlist", "browse", { uri });
+      if (!result) return;
       const nav = result?.response?.navigation || result?.navigation || {};
       const lists = nav.lists || [];
       const items = [];
@@ -2467,7 +2529,8 @@ class VolumioPanel extends LitElement {
     if (!this._adapter.ready) return;
     this._favoritesLoading = true;
     try {
-      const result = await this._adapter.call("favorites_list");
+      const result = await this._askList("favorites", "favorites_list");
+      if (!result) return;
       const items = result?.response?.items || [];
       this._favoritesItems = items;
       this._favoritesCache = items;
@@ -3409,13 +3472,13 @@ class VolumioPanel extends LitElement {
     }
 
     try {
-      const result = await this._callService("search", { query });
+      const result = await this._askList("search", "search", { query });
       // Stale-response guard: between firing the search and the response
       // landing, the user may have cleared search, navigated to a detail/
       // browse view, or started a different search. Only commit results if
       // this is still the active query. Prevents a late response (or a
       // response for a superseded query) from clobbering the current view.
-      if (this._searchQuery !== query) {
+      if (!result || this._searchQuery !== query) {
         return;
       }
       this._searchResults = result?.response || result || null;
@@ -3526,6 +3589,7 @@ class VolumioPanel extends LitElement {
     if (!this._adapter.ready) return;
     try {
       const result = await this._adapter.call("favorites_list");
+      if (isMissed(result)) return;
       const items = result?.response?.items || [];
       this._favoritesCache = items;
       const s = this._adapter.getState();

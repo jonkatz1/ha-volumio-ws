@@ -294,7 +294,7 @@ async def _async_handle_search(
     result = await coordinator.async_search(query.strip())
 
     if call.return_response:
-        return result if isinstance(result, dict) else {"results": []}
+        return result if isinstance(result, dict) else {"results": [], "missed": True}
     return None
 
 
@@ -310,7 +310,7 @@ async def _async_handle_browse(
     result = await coordinator.async_browse(uri)
 
     if call.return_response:
-        return result if isinstance(result, dict) else {"navigation": {"lists": []}}
+        return result if isinstance(result, dict) else {"navigation": {"lists": []}, "missed": True}
     return None
 
 
@@ -578,7 +578,7 @@ async def _async_handle_favorites_list(
     items = await coordinator.async_list_favourites()
 
     if call.return_response:
-        return {"items": items}
+        return {"items": [], "missed": True} if items is None else {"items": items}
     return None
 
 
