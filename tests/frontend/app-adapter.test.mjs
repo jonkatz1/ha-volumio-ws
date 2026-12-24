@@ -206,6 +206,33 @@ test("a tap that reached another player: said so, sent once, and the player has 
   assert.deepEqual(failed, [["not_delivered", true], ["not_delivered", false]]);
 });
 
+/** One tap whose tries end like `tries`: an HTTP status, "not_sent" or "timeout" (no answer). */
+async function tapOutcome(mode, tries) {
+  const a = createAdapter(mode);
+  const left = [...tries];
+  a._tapSend = async () => {
+    const t = left.shift();
+    if (t === "timeout") throw new Error("aborted");
+    return t === "not_sent" ? null : { status: t, answer: null };
+  };
+  const sent = a._sendTap({ id: "x", cmd: "next" });
+  for (const _ of tries) { await flush(); mock.timers.tick(250); }
+  const { outcome } = await sent;
+  assert.deepEqual(left, [], "every try was made");
+  return outcome;
+}
+
+test("a tap an earlier try may have run is never reported as not run", async () => {
+  for (const mode of ["volumio", "cloud", "app"]) {
+    assert.equal(await tapOutcome(mode, ["timeout", 403]), "unknown", mode);
+    assert.equal(await tapOutcome(mode, ["not_sent", "timeout", 403]), "unknown", mode);
+    assert.equal(await tapOutcome(mode, ["not_sent", 403]), "not_delivered", mode);
+    assert.equal(await tapOutcome(mode, [403]), "not_delivered", mode);
+  }
+  assert.equal(await tapOutcome("cloud", ["timeout", 429]), "unknown");
+  assert.equal(await tapOutcome("cloud", ["not_sent", 429]), "limited");
+});
+
 test("a native layer that never answers a tap does not hang the queue", async () => {
   const { a, net } = await connected();
   net.onTap = () => new Promise(() => {});

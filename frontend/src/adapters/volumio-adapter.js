@@ -883,7 +883,8 @@ export class VolumioAdapter {
    * Round 5: a tap's requests, all with the same body (same id): up to TAP_TRIES within
    * TAP_BUDGET_MS, each bounded by TAP_TRY_MS. A try that may not have reached the device (network
    * error, timeout, gateway trouble) is retried; the device runs the id once whichever try reaches
-   * it. Resolves { outcome, state }; "unknown" when no try got an answer.
+   * it. Resolves { outcome, state }; "unknown" when no try got an answer, or when the last one was
+   * turned away but an earlier one may have run.
    */
   async _sendTap(body) {
     const start = Date.now();
@@ -893,7 +894,10 @@ export class VolumioAdapter {
       if (left <= 0) break;
       if (n > 0) this._wt(`tap ${body.cmd}: retry ${n} (same id)`);
       const r = await this._tapTry(body, Math.min(TAP_TRY_MS, left));
-      if (r.outcome !== "retry" && r.outcome !== "retry_not_delivered" && r.outcome !== "retry_busy") return r;
+      if (r.outcome !== "retry" && r.outcome !== "retry_not_delivered" && r.outcome !== "retry_busy") {
+        const turnedAway = r.outcome === "not_delivered" || r.outcome === "limited";
+        return turnedAway && last === "unknown_sent" ? { outcome: "unknown", state: null } : r;
+      }
       // Round 9: "busy" (the device's answer store is full of answers still inside their retry
       // window) ran nothing and is not remembered: retried with the same id like not_delivered,
       // but a budget that ends on it reports unknown (an earlier try may have reached the device).
