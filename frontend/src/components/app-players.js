@@ -23,15 +23,19 @@ const ADD_ERRORS = {
   not_found: "No device with that name was found.",
   not_home_network: "That address isn't on your home network.",
   unreachable: "Nothing answered at that address.",
+  vpn: "Nothing answered at that address. A VPN is on and may block it: allow the local network in the VPN app, or turn the VPN off, then try again.",
   too_many: "The list is full. Remove a player first.",
   not_volumio: "The device at that address isn't a Volumio player.",
 };
+
+/** `vpn`: the phone has one on, which may keep it from the home network. */
+const offline = (p) => (p.lastSeen ? `Offline since ${formatClock(p.lastSeen)}` : "Offline") + (p.vpn ? ". A VPN is on and may block it." : "");
 
 /** The line under a player's name. */
 export function playerStatus(p) {
   if (p.plugin === "none") return "Install LitGUI on this player";
   if (p.plugin === "outdated") return "Update LitGUI on this player";
-  if (!p.online) return p.lastSeen ? `Offline since ${formatClock(p.lastSeen)}` : "Offline";
+  if (!p.online) return offline(p);
   return p.plugin === "current" ? "Ready" : "Checking…";
 }
 
