@@ -174,8 +174,8 @@ test("player list: what each plugin state says", () => {
     assert.equal(playerStatus({ ...ME, plugin }), text);
   }
   assert.match(playerStatus({ ...ME, online: false }), /^Offline since [^.]*$/);
-  assert.match(playerStatus({ ...ME, online: false, vpn: true }), /^Offline since .*\. A VPN is on and may block it\.$/);
-  assert.equal(playerStatus({ ...ME, vpn: true }), "Ready");
+  assert.match(playerStatus({ ...ME, online: false }, true), /^Offline since .*\. A VPN is on and may block it\.$/);
+  assert.equal(playerStatus(ME, true), "Ready");
 });
 
 // ── Transport ───────────────────────────────────────────────

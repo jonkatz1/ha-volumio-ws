@@ -28,6 +28,7 @@ export class LitguiApp extends LitElement {
       litnet: { attribute: false },
       version: { type: String },
       _players: { state: true },
+      _vpn: { state: true },
       _player: { state: true },
       _last: { state: true },
       _adding: { state: true },
@@ -50,6 +51,7 @@ export class LitguiApp extends LitElement {
     this.version = "";
     this.cache = new AppCache();
     this._players = [];
+    this._vpn = false;
     this._player = null; // { litnet, playerId, cache } of the open player; null = the player list
     this._last = new Map();
     this._adding = false;
@@ -62,8 +64,9 @@ export class LitguiApp extends LitElement {
 
   _start() {
     let first = true;
-    this.litnet.onPlayers((players) => {
+    this.litnet.onPlayers((players, vpn) => {
       this._players = players;
+      this._vpn = vpn;
       if (!first) return;
       first = false;
       const last = safeGet(LAST_PLAYER_KEY);
@@ -86,6 +89,7 @@ export class LitguiApp extends LitElement {
     return html`
       <litgui-app-players
         .players=${this._players}
+        .vpn=${this._vpn}
         .last=${this._last}
         .adding=${this._adding}
         .addError=${this._addError}

@@ -210,3 +210,17 @@ test("a queue the app can't take says so instead of looking empty", () => {
   assert.match(shown, /Queue too large to show/);
   assert.doesNotMatch(shown, /0 tracks|Queue is empty/);
 });
+
+test("a VPN that may keep the phone from the players is said, also while none is known", () => {
+  const said = (v) => (v?.strings ? v.strings.reduce((s, x, i) => s + x + said(v.values[i]), "") : Array.isArray(v) ? v.map(said).join("") : ["string", "number"].includes(typeof v) ? String(v) : "");
+  const list = (fields) => said(bare(customElements.get("litgui-app-players"), { players: [], last: new Map(), _confirm: "", ...fields }).render());
+  assert.match(list({ vpn: true }), /Looking for players on this network….*A VPN is on and may block them/s);
+  assert.doesNotMatch(list({ vpn: false }), /VPN/);
+  assert.match(list({ vpn: true, players: [{ id: "a", name: "Office", address: "192.168.1.20", online: false, plugin: "current" }] }), /Offline\. A VPN is on/);
+  assert.match(list({ addError: "no_player" }), /Something answered/);
+  let tell;
+  const el = bare(customElements.get("litgui-app"), { litnet: { onPlayers: (cb) => { tell = cb; }, startDiscovery() {} }, cache: {}, _players: [], _player: null, _vpn: false, _last: new Map(), _adding: false, _addError: "", _note: "" });
+  el._start();
+  tell([], true);
+  assert.equal(said(el.render()).length > 0 && el._vpn, true);
+});

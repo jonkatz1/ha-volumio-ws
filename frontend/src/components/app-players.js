@@ -4,6 +4,7 @@
  *
  * Properties:
  *   players: array - LitNet's players [{ id, name, address, online, plugin, manual, lastSeen }];
+ *   vpn: boolean - the phone has a VPN on;
  *     plugin is "current", "outdated", "none" or "unknown" (P9-DESIGN §3.2 step 2)
  *   last: Map id -> cached last state (Volumio pushState)
  *   adding: boolean - an address is being checked
@@ -25,17 +26,17 @@ const ADD_ERRORS = {
   unreachable: "Nothing answered at that address.",
   vpn: "Nothing answered at that address. A VPN is on and may block it: allow the local network in the VPN app, or turn the VPN off, then try again.",
   too_many: "The list is full. Remove a player first.",
+  no_player: "Something answered at that address, but not as a player that is ready. If your player is starting, wait a minute, then try again.",
   not_volumio: "The device at that address isn't a Volumio player.",
 };
 
-/** `vpn`: the phone has one on, which may keep it from the home network. */
-const offline = (p) => (p.lastSeen ? `Offline since ${formatClock(p.lastSeen)}` : "Offline") + (p.vpn ? ". A VPN is on and may block it." : "");
+const offline = (p, vpn) => (p.lastSeen ? `Offline since ${formatClock(p.lastSeen)}` : "Offline") + (vpn && p.address ? ". A VPN is on and may block it." : "");
 
-/** The line under a player's name. */
-export function playerStatus(p) {
+/** The line under a player's name. `vpn`: the phone has one on, which may keep it from the home network. */
+export function playerStatus(p, vpn = false) {
   if (p.plugin === "none") return "Install LitGUI on this player";
   if (p.plugin === "outdated") return "Update LitGUI on this player";
-  if (!p.online) return offline(p);
+  if (!p.online) return offline(p, vpn);
   return p.plugin === "current" ? "Ready" : "Checking…";
 }
 
@@ -43,6 +44,7 @@ class LitguiAppPlayers extends LitElement {
   static get properties() {
     return {
       players: { attribute: false },
+      vpn: { attribute: false },
       last: { attribute: false },
       adding: { type: Boolean },
       addError: { type: String },
@@ -213,6 +215,7 @@ class LitguiAppPlayers extends LitElement {
   constructor() {
     super();
     this.players = [];
+    this.vpn = false;
     this.last = new Map();
     this.adding = false;
     this.addError = "";
@@ -228,7 +231,7 @@ class LitguiAppPlayers extends LitElement {
       </header>
       ${this.players.length
         ? html`<ul>${this.players.map((p) => this._renderPlayer(p))}</ul>`
-        : html`<div class="empty" role="status">Looking for players on this network…</div>`}
+        : html`<div class="empty" role="status">Looking for players on this network…${this.vpn ? html`<br />A VPN is on and may block them: allow the local network in the VPN app, or turn the VPN off.` : ""}</div>`}
       <form @submit=${this._onAdd}>
         <label for="address">Add a player by address</label>
         <div class="row">
@@ -251,7 +254,7 @@ class LitguiAppPlayers extends LitElement {
           <span class="dot ${p.online ? "online" : ""}"></span>
           <span class="text">
             <div class="name">${p.name}</div>
-            <div class="sub">${playerStatus(p)}</div>
+            <div class="sub">${playerStatus(p, this.vpn)}</div>
             ${track ? html`<div class="sub">${p.online ? "Last seen playing" : "Last played"}: ${track}</div>` : ""}
             <div class="sub">${p.address}</div>
           </span>
