@@ -117,6 +117,13 @@ test("a tap refused by another player says so", () => {
   assert.equal(p._tapFailedText("not_delivered"), "This isn't the player you opened. Reconnecting.");
 });
 
+test("a plugin too old for taps: the app's own words, the other panels keep theirs", () => {
+  assert.equal(panel()._tapFailedText("plugin_outdated"), "Update LitGUI on this player");
+  for (const _mode of ["volumio", "cloud"]) {
+    assert.equal(panel({ _mode })._tapFailedText("plugin_outdated"), "Update the LitGUI plugin on your player");
+  }
+});
+
 test("offline: a control says so and is not sent; its seek bar is told", async () => {
   const sent = [];
   const p = panel();

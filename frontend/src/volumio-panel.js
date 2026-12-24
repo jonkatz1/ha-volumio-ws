@@ -956,7 +956,9 @@ class VolumioPanel extends LitElement {
 
   _tapFailedText(outcome) {
     if (outcome === "unknown") return "Your player didn't answer. Check what's playing.";
-    if (outcome === "plugin_outdated") return "Update the LitGUI plugin on your player";
+    if (outcome === "plugin_outdated") {
+      return this._mode === "app" ? "Update LitGUI on this player" : "Update the LitGUI plugin on your player";
+    }
     // Phone app only.
     if (this._adapter.wrongPlayer) return "This isn't the player you opened. Reconnecting.";
     return "Couldn't reach your player.";
