@@ -432,7 +432,7 @@ async function tapOutcome(mode, tries) {
     if (t === "timeout") throw new Error("aborted");
     return t === "not_sent" ? null : { status: t, answer: null };
   };
-  const sent = a._sendTap({ body: { id: "x", cmd: "next" } });
+  const sent = a._sendTap({ id: "x", cmd: "next" });
   for (const _ of tries) { await flush(); mock.timers.tick(250); }
   const { outcome } = await sent;
   assert.deepEqual(left, [], "every try was made");
@@ -556,37 +556,56 @@ test("switching players while a tap is out: it ends with the player it was made 
 const PLAYING = { ...taps.actions[0].state, status: "play", uri: "qobuz://song/1", position: 0 };
 const pass = async (ms) => { for (let t = 0; t < ms; t += 50) { mock.timers.tick(50); await flush(); } };
 
-test("play goes out while the player still works on next; only one of its own kind waits for an answer", async () => {
+/** LitNet's taps as the player gets them: `at(n)` ms after the nth request; it runs an id once, in the order they came. */
+function playerRuns(net, at) {
+  const ran = [];
+  const state = { ...PLAYING };
+  net.onTap = (body) => {
+    const n = net.taps.length;
+    return new Promise((resolve) => setTimeout(() => {
+      if (!ran.some((t) => t.id === body.id)) {
+        ran.push({ ...body });
+        if (body.cmd === "play" || body.cmd === "pause") state.status = body.cmd;
+        if (body.cmd === "next") Object.assign(state, { uri: "qobuz://song/2", position: 1 });
+      }
+      resolve({ status: 200, body: { id: body.id, outcome: "ok", state: { ...state } } });
+    }, at(n)));
+  };
+  return { ran, state };
+}
+
+test("a seek that is slow to arrive keeps its place before the next that was tapped after it", async () => {
   const { a, net } = await connected({}, PLAYING);
-  const answers = tapsByHand(net, 99);
-  const cmds = () => net.taps.map((t) => t.cmd);
+  const { ran } = playerRuns(net, (n) => (n === 1 ? 6000 : 20)); // its first request stalls, the retry gets through
+  a.seek(42);
   a.next();
-  a._tap("play");
-  a._tap("pause"); // takes play's place in the queue
-  await flush();
-  assert.deepEqual(cmds(), ["next"], "in the order they were made: the first gets a head start");
-  await pass(300);
-  assert.deepEqual(cmds(), ["next", "pause"]);
-  a._tap("play");
-  a.next();
+  assert.equal(a.skipping, "next", "shown at once all the same");
+  await pass(2500);
+  assert.deepEqual(net.taps.map((t) => t.cmd), ["seek"]);
   await pass(1000);
-  assert.deepEqual(cmds(), ["next", "pause"], "the older pause may still be on its way");
-  answers[1](200, { id: net.taps[1].id, outcome: "ok", state: null });
-  await pass(400);
-  assert.deepEqual(cmds(), ["next", "pause", "play", "next"]);
-  assert.equal(new Set(net.taps.map((t) => t.id)).size, 4);
+  assert.deepEqual(ran.map((t) => t.cmd), ["seek", "next"]);
+  assert.equal(ran[0].at.uri, PLAYING.uri);
+  assert.equal(new Set(net.taps.map((t) => t.id)).size, 2);
+  await pass(4000);
+  assert.equal(ran.length, 2, "the stalled request, when it does arrive, runs nothing");
 });
 
-test("a tap whose try failed goes again before the ones made after it", async () => {
-  const { a, net } = await connected({}, PLAYING);
-  net.onTap = async (body) => {
-    if (net.taps.length === 1) throw Object.assign(new Error("not sent"), { code: "not_sent" });
-    return { status: 200, body: { id: body.id, outcome: "ok", state: null } };
-  };
-  a.next();
-  a._tap("volume", 20);
-  await pass(1000);
-  assert.deepEqual(net.taps.map((t) => t.cmd), ["next", "next", "volume"]);
+test("pause, play, pause in a hurry: paused, on the screen all along and on the player", async () => {
+  for (const at of [() => 20, (n) => (n === 1 ? 1500 : 20), (n) => (n === 2 ? 1500 : 20)]) {
+    const { a, net } = await connected({}, PLAYING);
+    const { ran, state } = playerRuns(net, at);
+    const shown = [];
+    const look = () => shown.push(a.wantedState || a.getState().state);
+    a.pause(); look();
+    a.play(); look();
+    a.pause(); look();
+    for (let t = 0; t < 4000; t += 50) { await pass(50); look(); }
+    assert.deepEqual([...new Set(shown.slice(2))], ["paused"], "no older answer shows through");
+    assert.deepEqual(shown.slice(0, 2), ["paused", "playing"]);
+    assert.deepEqual([state.status, a.getState().state, a.wantedState], ["pause", "paused", ""]);
+    assert.deepEqual(ran.map((t) => t.cmd), ["pause", "pause"], "the play was still waiting: the last pause took its place");
+    assert.equal(net.taps.length, 2);
+  }
 });
 
 test("play and pause show at once, and fall back with a word when the player didn't do it", async () => {
