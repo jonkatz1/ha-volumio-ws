@@ -7,27 +7,36 @@ the same HTTPS origin as the panel.
 """
 from __future__ import annotations
 
-import asyncio
 import base64
 import binascii
 import logging
 from typing import TYPE_CHECKING
 
-import aiohttp
 from aiohttp import web
 
 from homeassistant.components.http import HomeAssistantView
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .const import DOMAIN
+from .upstream import UpstreamError, fetch_picture
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
 
 _LOGGER = logging.getLogger(__name__)
 
-_FETCH_TIMEOUT = aiohttp.ClientTimeout(total=10)
 _CACHE_MAX_AGE = 86400  # 24 hours
+
+# This view answers on Home Assistant's own origin, and source icons can be
+# SVG: opened on its own, a picture gets no origin and runs no script. <img>
+# is not affected.
+_HEADERS = {
+    "Cache-Control": f"public, max-age={_CACHE_MAX_AGE}",
+    "Content-Security-Policy": (
+        "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox"
+    ),
+    "X-Content-Type-Options": "nosniff",
+}
 
 
 class VolumioArtProxyView(HomeAssistantView):
@@ -78,32 +87,14 @@ class VolumioArtProxyView(HomeAssistantView):
             return web.Response(status=403, text="forbidden path")
 
         url = f"{coordinator.base_url}{path}"
-        session = async_get_clientsession(self.hass)
-
         try:
-            async with session.get(url, timeout=_FETCH_TIMEOUT) as resp:
-                if resp.status != 200:
-                    _LOGGER.debug(
-                        "Art proxy upstream %s returned %s", url, resp.status
-                    )
-                    return web.Response(status=resp.status)
-
-                body = await resp.read()
-                content_type = resp.headers.get("Content-Type", "image/jpeg")
-
-                return web.Response(
-                    body=body,
-                    content_type=content_type,
-                    headers={
-                        "Cache-Control": f"public, max-age={_CACHE_MAX_AGE}",
-                    },
-                )
-        except asyncio.TimeoutError:
-            _LOGGER.debug("Art proxy timeout fetching %s", url)
-            return web.Response(status=504)
-        except aiohttp.ClientError as err:
-            _LOGGER.debug("Art proxy client error fetching %s: %s", url, err)
-            return web.Response(status=502)
+            body, content_type = await fetch_picture(
+                async_get_clientsession(self.hass), url, allow_svg=True
+            )
+        except UpstreamError as err:
+            _LOGGER.debug("Art proxy: no picture from %s: %s", url, err)
+            return web.Response(status=err.status)
+        return web.Response(body=body, content_type=content_type, headers=_HEADERS)
 
 
 def async_register_art_proxy(hass: "HomeAssistant") -> None:

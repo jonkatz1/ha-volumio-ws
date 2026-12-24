@@ -153,9 +153,12 @@ class VolumioMediaPlayer(MediaPlayerEntity):
     @property
     def media_image_url(self) -> str | None:
         """Return the current media image URL."""
-        return self.coordinator.resolve_albumart(
-            self.coordinator.state.get("albumart")
-        )
+        return self.coordinator.media_image_url()
+
+    async def async_get_media_image(self) -> tuple[bytes | None, str | None]:
+        """Fetch the current art for HA's image proxy, which answers on HA's
+        own origin: only from the player or a public host, only a picture."""
+        return await self.coordinator.async_media_image()
 
     @property
     def media_content_type(self) -> MediaType | None:

@@ -5,8 +5,6 @@ from __future__ import annotations
 import logging
 import os
 
-import aiohttp
-
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.components import panel_custom
 from homeassistant.components.frontend import async_remove_panel
@@ -21,6 +19,7 @@ from .const import DOMAIN, CONF_NAME, DEFAULT_PORT, DEFAULT_NAME
 from .art_proxy import async_register_art_proxy
 from .coordinator import VolumioWebSocketCoordinator
 from .services import register_services
+from .upstream import UpstreamError, fetch_json
 from .ws_api import async_register_ws_api
 
 _LOGGER = logging.getLogger(__name__)
@@ -46,22 +45,17 @@ async def _fetch_system_version(hass: HomeAssistant, host: str, port: int) -> st
     Returns version string (e.g. '3.912') or None on failure.
     """
     url = f"http://{host}:{port}/api/v1/getSystemVersion"
-    session = async_get_clientsession(hass)
     try:
-        async with session.get(url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
-            if resp.status == 200:
-                data = await resp.json()
-                # Expected fields: systemversion (and possibly others)
-                version = data.get("systemversion")
-                if version:
-                    _LOGGER.debug("Volumio system version: %s", version)
-                    return str(version)
-                _LOGGER.debug("getSystemVersion response missing 'systemversion': %s", data)
-            else:
-                _LOGGER.warning("getSystemVersion returned status %s", resp.status)
-    except Exception as err:
+        data = await fetch_json(async_get_clientsession(hass), url)
+    except UpstreamError as err:
         _LOGGER.warning("Failed to fetch Volumio system version: %s", err)
-    return None
+        return None
+    version = data.get("systemversion") if isinstance(data, dict) else None
+    if not isinstance(version, str) or not 0 < len(version) <= 64:
+        _LOGGER.debug("getSystemVersion response without a usable 'systemversion'")
+        return None
+    _LOGGER.debug("Volumio system version: %s", version)
+    return version
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
