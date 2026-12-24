@@ -38,6 +38,11 @@
  * allowlisted URIs only) -> pick (AI Worker, ids only) -> Ready {count, stateToken, rev}. place is
  * single-use and token-bound; Add to queue is the default; Play now ships only when B-2 and B-16
  * establish the mutation boundary (opts.playNow, default off).
+ *
+ * Clear and add (choice "replace") leaves the song that is playing and the new list. Order: the new
+ * songs are added first; only when they are in the queue do the old ones go, in one synchronous step
+ * (index.js removeOld). A failed add therefore clears nothing, and an add whose clear could not run
+ * ends as placed with error "not_cleared".
  */
 
 var fs = require('fs');
@@ -63,6 +68,13 @@ var JOURNAL_MAX = 16384;
 var READY_TTL_MS = 10 * 60 * 1000;
 var CONFIRM_MS = 5000;
 var CONFIRM_POLL_MS = 250;
+// Clear and add: the whole placement answers within this (the Worker gives up on the device at 8 s).
+var CLEAR_MS = 6500;
+// Clear and add: nothing playing counts only after this long. Volumio is "stop" for a moment in every
+// skip (previous() waits 500 ms), with the position it goes to next still pending.
+var IDLE_MS = 1000;
+// What a Ready card can be placed as, told to the sheet: an older plugin names nothing (append only).
+var CHOICES = ['append', 'replace'];
 // P17: a "current track" salt lives as long as a Ready (a seed confirmed minutes before Build must
 // not read as "the starting track changed"); while the same item plays, the same salt is reused, so
 // status polling doesn't churn the table.
@@ -438,7 +450,7 @@ function parseOp(data) {
       if (!k(['jobId', 'jobToken', 'choice', 'stateToken'], ['expect'])) return null;
       if (typeof data.jobId !== 'string' || !JOB_ID_RE.test(data.jobId)) return null;
       if (typeof data.jobToken !== 'string' || !HEX32.test(data.jobToken)) return null;
-      if (['append', 'playnow', 'discard'].indexOf(data.choice) === -1) return null;
+      if (['append', 'replace', 'playnow', 'discard'].indexOf(data.choice) === -1) return null;
       if (typeof data.stateToken !== 'string' || !HEX16.test(data.stateToken)) return null;
       if (own(data, 'expect') && !expectOk(data.expect, ['epoch', 'rev'])) return null;
       if (data.choice === 'playnow' && !own(data, 'expect')) return null; // §22.14: Play now needs expect.rev
@@ -475,8 +487,10 @@ function parseOp(data) {
 
 /**
  * @param {object} opts
- *   volumio   {readState(), addQueueItems(items), replaceAndPlay(arg), search(q), browse(uri),
- *              transitionPending?()}  (index.js wires Volumio; tests inject a fake)
+ *   volumio   {readState(), addQueueItems(items), queueItems(), removeOld(items), replaceAndPlay(arg),
+ *              search(q), browse(uri), transitionPending?()}  (index.js wires Volumio; tests inject a
+ *              fake). readState() also says which item is `current` (-1: none) and whether Volumio has
+ *              already handed the song after it to the player (`prefetched`)
  *   postStep  (body, bearer, origin) -> Promise<{status, body}>  the AI Worker call to the token's
  *             issuer, already checked equal to apiBase() (default: HTTPS to {origin}/api/ai/step)
  *   apiBase   () -> https origin or null (root's /etc/litgui-tunnel/api-base)
@@ -1110,7 +1124,7 @@ AiRadio.prototype._publicJob = function (job) {
   if (LIVE[job.phase] || job.phase === 'ready' || job.phase === 'placing') out.token = job.token;
   if (job.phase === 'placed') out.added = job.added;
   if (job.error) out.error = job.error;
-  if (job.phase === 'ready' && job.ready) out.ready = { count: job.ready.count, stateToken: job.ready.stateToken, rev: job.ready.rev };
+  if (job.phase === 'ready' && job.ready) out.ready = { count: job.ready.count, stateToken: job.ready.stateToken, rev: job.ready.rev, choices: CHOICES };
   return out;
 };
 
@@ -1562,6 +1576,12 @@ function isQueued(c, keys) {
   return keys.has(c.key) || keys.has(itemKey(c));
 }
 
+/** The candidates that `s`'s queue doesn't hold. */
+function notQueued(items, s, versions) {
+  var keys = queueKeys(s, versions);
+  return items.filter(function (c) { return !isQueued(c, keys); });
+}
+
 /**
  * What putting `key` next leads to, with `left` rows after it and `counts` (rows per key, this one
  * included): how many neighbours must share a key from here on, and how long one key's run gets.
@@ -1706,8 +1726,7 @@ AiRadio.prototype._runJob = function (job) {
       });
       self._gate(job);
       var s = self._readState();
-      var qk = queueKeys(s, job.versions);
-      items = items.filter(function (c) { return !isQueued(c, qk); });
+      items = notQueued(items, s, job.versions);
       if (items.length < MIN_PICKS) throw new JobStop('not_enough_matches');
       job.items = items; // in the model's order; _place spreads what is left of them
       // P1: the Ready's stateToken is a fresh random confirmation id; the state it was issued for
@@ -1796,14 +1815,16 @@ AiRadio.prototype._place = function (op) {
     if (changed) {
       // the decision is not consumed: the card refreshes with a NEW confirmation id (§9.5, P1);
       // the old id is dead for good, and the expiry still counts from the first Ready
-      job.ready = { count: job.items.length, stateToken: hex(8), rev: self.rev };
+      job.ready = { count: notQueued(job.items, s, job.versions).length, stateToken: hex(8), rev: self.rev };
       job.readyHash = hashNow;
       job.phase = 'ready';
       fail('state_changed');
     }
-    // D4 (queue part): drop picks whose key is queued now
-    var qk = queueKeys(s, job.versions);
-    var items = spread(job.items.filter(function (c) { return !isQueued(c, qk); }));
+    // D4 (queue part): drop picks whose key is queued now; of a queue that is cleared only the song
+    // that stays counts
+    var replace = op.choice === 'replace';
+    var stays = replace ? { queue: s.current === -1 ? [] : [s.queue[s.current]] } : s;
+    var items = spread(notQueued(job.items, stays, job.versions));
     // P13: the queue gets the bounded full metadata (only the model saw clipped text), so later
     // queue comparisons key the same way the candidates did
     var list = items.map(function (c) {
@@ -1814,6 +1835,8 @@ AiRadio.prototype._place = function (op) {
     });
     // P11: additions are counted against the queue as it was before the call (Play now replaces it)
     var before = op.choice === 'playnow' ? [] : s.queue;
+    var old = replace ? self.volumio.queueItems() : null; // what the user chose to clear: nothing added later
+    var clearBy = self.mono() + CLEAR_MS;
     self.rev++;
     var call;
     try {
@@ -1831,10 +1854,15 @@ AiRadio.prototype._place = function (op) {
         fail('queue_failed');
       }
       if (r.confirmed < list.length) self.log('[LitGUI] ai-build unresolved job=' + job.id + ' n=' + (list.length - r.confirmed));
-      job.added = r.confirmed; // only what the authoritative queue shows (§5.4)
-      self._endJob(job, 'placed');
-      self.log('[LitGUI] ai-build placed job=' + job.id + ' n=' + r.confirmed + ' choice=' + op.choice);
-      return { job: self._publicJob(job) };
+      // a queue is given up only for a playlist, not for the few songs of it Volumio could load
+      var enough = r.confirmed >= Math.min(MIN_PICKS, list.length);
+      return Promise.resolve(!replace || (enough && self._clearOld(old, clearBy))).then(function (cleared) {
+        self.lastSnapshot = null;
+        job.added = r.confirmed; // only what the authoritative queue shows (§5.4)
+        self._endJob(job, 'placed', cleared ? undefined : 'not_cleared');
+        self.log('[LitGUI] ai-build placed job=' + job.id + ' n=' + r.confirmed + ' choice=' + op.choice + (cleared ? '' : ' (not cleared)'));
+        return { job: self._publicJob(job) };
+      });
     });
   };
   // §9.5: one promise chain per device for every AI commit.
@@ -1901,6 +1929,40 @@ AiRadio.prototype._confirmPlacement = function (list, before, call) {
     };
     Promise.resolve(call).then(function () { settled = true; check(); }, function () { settled = true; rejected = true; check(); });
     self.setTimer(finish, CONFIRM_MS); // terminal: one final sample whatever the clocks say
+  });
+};
+
+/**
+ * Clear and add, once the new songs are in the queue: removes the `old` items around the current one,
+ * in the same synchronous block as the read that allows it. Waits while that would leave Volumio
+ * pointing at a song that is gone:
+ *  - the song after the current one is already with the player: it plays whatever the queue says, so
+ *    the clear follows once it is the current one;
+ *  - nothing is current, but not for IDLE_MS yet: a skip may be on its way.
+ * The first look comes one poll after the add, so that Volumio's two writes of its queue file don't
+ * overlap. Resolves whether it cleared before `until` (monotonic); never rejects.
+ */
+AiRadio.prototype._clearOld = function (old, until) {
+  var self = this;
+  var idleSince = null;
+  return new Promise(function (resolve) {
+    var check = function () {
+      try {
+        var s = self.volumio.readState();
+        if (s.current !== -1) idleSince = null;
+        else if (idleSince === null) idleSince = self.mono();
+        if (s.current !== -1 ? !s.prefetched : self.mono() - idleSince >= IDLE_MS) {
+          self.volumio.removeOld(old);
+          return resolve(true);
+        }
+      } catch (e) {
+        self.log('[LitGUI] ai-build clear failed: ' + (e && e.message ? e.message : e));
+        return resolve(false);
+      }
+      if (self.mono() >= until) return resolve(false);
+      self.setTimer(check, CONFIRM_POLL_MS);
+    };
+    self.setTimer(check, CONFIRM_POLL_MS);
   });
 };
 

@@ -777,6 +777,7 @@ class VolumioPanel extends LitElement {
     // Queue panel state
     this._queueConfirmClear = false;
     this._aiOpen = false;
+    this._queueScroll = null; // {added, queue: the last _queue scrolled} after an AI add
     this._queueSaveOpen = false;
     this._queueSaveName = "";
     this._dragIndex = -1;
@@ -1008,6 +1009,7 @@ class VolumioPanel extends LitElement {
     // gate: the poll is a plain same-origin fetch and must not depend on
     // the WebSocket adapter being connected.
     this._syncCloudPolling();
+    this._scrollToAdded();
 
     // Side effects gate on adapter readiness rather than hass/panel
     // changes. Works for both modes:
@@ -1396,12 +1398,41 @@ class VolumioPanel extends LitElement {
         .track=${{ title: s.title, artist: s.artist, uri: s.uri, position: s.queuePosition }}
         api-base=${(this._cloudStatus && this._cloudStatus.apiBase) || ""}
         @litgui-ai-close=${() => { this._aiOpen = false; }}
+        @litgui-ai-placed=${this._onAiPlaced}
       ></litgui-ai-sheet>
     `;
   }
 
+  /**
+   * An Add pressed in this page's AI sheet put its songs in the queue: show them. A sheet the user
+   * closed while the add ran doesn't open the queue over what they went on to; the toast says it.
+   */
+  _onAiPlaced(e) {
+    const { added } = e.detail;
+    this._showToast(`Added ${added} song${added === 1 ? "" : "s"} to the queue`);
+    if (!this._aiOpen) return;
+    this._aiOpen = false;
+    this._showQueue = true;
+    // The new songs are the last ones. The pushed queue can arrive after the answer, and Clear and
+    // add pushes twice: until this expires every queue that comes in is scrolled once.
+    const scroll = { added, queue: null };
+    this._queueScroll = scroll;
+    setTimeout(() => { if (this._queueScroll === scroll) this._queueScroll = null; }, 3000);
+  }
+
+  _scrollToAdded() {
+    const scroll = this._queueScroll;
+    if (!scroll || scroll.queue === this._queue || !this._showQueue) return;
+    const list = this.renderRoot.querySelector(".queue-list");
+    const row = list?.querySelectorAll(".queue-item")[Math.max(0, this._queue.length - scroll.added)];
+    if (!row) return;
+    scroll.queue = this._queue;
+    list.scrollTop += row.getBoundingClientRect().top - list.getBoundingClientRect().top;
+  }
+
   _onAiOpen() {
-    this._showQueue = false;
+    // a phone shows one of them at a time; beside the player the queue stays
+    if (this._isMobile) this._showQueue = false;
     this._aiOpen = true;
     if (this._mode === "volumio" && !this._cloudStatus) this._fetchCloudStatus();
   }

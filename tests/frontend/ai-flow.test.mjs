@@ -8,6 +8,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { withEnv, flush, fakeWorker } from "../plugin/ai-harness.mjs";
+import { volumioQueue, settled } from "../plugin/volumio-queue.mjs";
 import { AiSession, COPY, PHASE_COPY, PLAY_NOW_ENABLED, LENGTHS, DEFAULT_LENGTH, errorCopy, uncertainApplied } from "../../frontend/src/utils/ai-flow.js";
 
 /** A session on a manual timer list: pump() fires the due polls and lets everything settle. */
@@ -69,9 +70,124 @@ test("68 (UI): build -> progress phases -> Ready; Add to queue appends once; Pla
   assert.equal(s.view, "ready", "Play now is not sent");
   await s.place("append");
   assert.equal(s.view, "form");
-  assert.equal(s.message, "Added 10 tracks to the queue.");
   assert.equal(env.v.added.length, 1);
   assert.equal(s.timers.length, 0, "no polling left");
+}));
+
+// ── after the add: the queue opens on the page that added; Clear and add ──
+
+/** A session on a Ready card; `placed` collects what it reports as added by itself. */
+async function readySheet(env) {
+  const s = await consented(env);
+  s.placed = [];
+  s.onPlaced = (n) => s.placed.push(n);
+  await s.build({ prompt: "chill jazz", count: 10, useSeed: false });
+  await s.pump(2);
+  assert.equal(s.view, "ready");
+  return s;
+}
+
+test("after the add: only the sheet that pressed Add reports it; another page that had the card, or presses it later, just says what was added", withEnv(async (env) => {
+  env.start();
+  const a = await readySheet(env);
+  const pages = [];
+  for (let i = 0; i < 2; i++) {
+    const s = sheet(env);
+    s.placed = [];
+    s.onPlaced = (n) => s.placed.push(n);
+    await s.open();
+    assert.equal(s.view, "ready", "the other page shows the same card");
+    pages.push(s);
+  }
+  await a.place("append");
+  assert.deepEqual(a.placed, [10]);
+  assert.equal(a.message, "", "the queue and the toast say it");
+  await pages[0].refresh();
+  await pages[1].place("append");
+  for (const s of pages) {
+    assert.deepEqual(s.placed, []);
+    assert.equal(s.view, "form");
+    assert.equal(s.message, "Added 10 tracks to the queue.");
+  }
+  assert.equal(env.v.added.length, 1);
+}));
+
+test("after the add: a failed or partly failed one is not reported; the sheet keeps its message", withEnv(async (env) => {
+  const v = await volumioQueue(env);
+  env.start();
+  for (const [loads, message] of [[0, errorCopy("queue_failed")], [7, "Added 7 tracks to the queue."]]) {
+    v.unloadable.clear();
+    const s = await readySheet(env);
+    env.ai.job.items.slice(loads).forEach((c) => v.unloadable.add(c.uri));
+    await settled(env, s.place("append").then(() => true));
+    assert.deepEqual(s.placed, []);
+    assert.equal(s.message, message);
+  }
+  const s = await readySheet(env);
+  await s.place("discard");
+  assert.deepEqual(s.placed, [], "a discard adds nothing");
+}));
+
+const playing = { uri: "music-library/NAS/now/playing.flac", service: "mpd", title: "Now Playing", artist: "Current Artist", album: "Current Album" };
+const other = { uri: "music-library/NAS/now/other.flac", service: "mpd", title: "Other", artist: "Other Artist", album: "Other Album" };
+
+test("Clear and add: the queue is the playing song and the new ones, reported like an add", withEnv(async (env) => {
+  const v = await volumioQueue(env, { queue: [other, playing, other], position: 1 });
+  env.start();
+  const s = await readySheet(env);
+  await settled(env, s.place("replace").then(() => true));
+  assert.deepEqual(s.placed, [10]);
+  assert.equal(v.uris().length, 11);
+  assert.equal(v.uris()[0], "mnt/NAS/now/playing.flac");
+}));
+
+test("Clear and add that doesn't work out says what is left: nothing added -> not cleared; too few -> the old songs are still there", withEnv(async (env) => {
+  const v = await volumioQueue(env, { queue: [other, playing], position: 1 });
+  env.start();
+  for (const [loads, message, length] of [
+    [0, COPY.replaceFailed, 2],
+    [3, "Added 3 tracks, but the queue wasn't cleared: the songs from before are still in it.", 5],
+  ]) {
+    v.unloadable.clear();
+    const s = await readySheet(env);
+    env.ai.job.items.slice(loads).forEach((c) => v.unloadable.add(c.uri));
+    await settled(env, s.place("replace").then(() => true));
+    assert.deepEqual(s.placed, []);
+    assert.equal(s.message, message);
+    assert.equal(v.uris().length, length);
+  }
+}));
+
+test("Ready card: Add to queue first, Clear and add beside it with its line; a plugin that doesn't name the choice gets neither, and the call isn't sent", withEnv(async (env) => {
+  await import("../../frontend/src/components/ai-sheet.js");
+  const Sheet = customElements.get("litgui-ai-sheet");
+  env.start();
+  const s = await readySheet(env);
+  const page = () => {
+    const el = Object.create(Sheet.prototype);
+    Object.defineProperty(el, "_session", { value: s });
+    return flat(el._renderCloud());
+  };
+  const now = page();
+  assert.match(now, /<button class="primary" [^]*>Add to queue<\/button>[^]*>Clear and add<\/button>/);
+  assert.ok(now.includes(COPY.replaceHint), now);
+  // the same plugin, as an older one answers
+  const real = s.request;
+  const sent = [];
+  s.request = async (body) => {
+    sent.push(body.op);
+    const r = await real(body);
+    if (r.body.job && r.body.job.ready) delete r.body.job.ready.choices;
+    return r;
+  };
+  await s.refresh();
+  const before = page();
+  assert.ok(before.includes("Add to queue") && !before.includes("Clear and add"), before);
+  sent.length = 0;
+  await s.place("replace");
+  assert.deepEqual(sent, []);
+  await s.place("append");
+  assert.deepEqual(s.placed, [10]);
 }));
 
 test("Ready + the queue changed -> 'Your queue changed. Review and choose again.' with a fresh token; Add to queue then works", withEnv(async (env) => {

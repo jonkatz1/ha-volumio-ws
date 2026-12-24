@@ -6,7 +6,8 @@
  * forwards to the LitGUI plugin's litgui-ai endpoint (T73-DESIGN.md §3.1, §22.14):
  *   status -> {enabled, reason, consent, uncertain, job, radio:{on, current}, gens}
  *   build {prompt, count, seed?, expect:{epoch, jobSeq, consentGen, historyGen}}
- *   place {jobId, jobToken, choice, stateToken, expect?:{epoch, rev}}  (expect only for Play now)
+ *   place {jobId, jobToken, choice, stateToken, expect?:{epoch, rev}}  (expect only for Play now;
+ *     choice replace = Clear and add, only when status's job.ready.choices names it)
  *   cancel {jobId, jobToken}; consent {version, expect} / {withdraw, clear?, expect};
  *   clearHistory {expect}
  * Refusals: {error: code} with the Worker's status; stale_gen carries gens.
@@ -71,6 +72,8 @@ export const COPY = {
   buildUnconfirmed: "Couldn't confirm the playlist started. Try again.",
   queueChanged: "Your queue changed. Review and choose again.",
   gone: "This playlist is no longer available. Build it again.",
+  replaceHint: "Clear and add removes the other songs from the queue and keeps the one that is playing.",
+  replaceFailed: "Couldn't add the tracks, so the queue wasn't cleared. Try again.",
   stale: "Something changed on this player. Check and try again.",
   cleared: "AI history cleared.",
   off: "AI is off on this player.",
@@ -128,6 +131,12 @@ export function errorCopy(code, nowMs = Date.now()) {
   if (code === "ai_daily_cap") return `Today's AI allowance for your account is used up. It resets at ${resetText(nowMs)}.`;
   if (code === "ai_plan_cap") return `Today's AI playlist limit for your account is reached. It resets at ${resetText(nowMs)}.`;
   return ERROR_COPY[code] || NETWORK_COPY;
+}
+
+/** What a placement did, for the ones that keep the sheet open. */
+function placedCopy(job) {
+  if (job.error === "not_cleared") return `Added ${job.added} tracks, but the queue wasn't cleared: the songs from before are still in it.`;
+  return `Added ${job.added} tracks to the queue.`;
 }
 
 const LIVE = new Set(["planning", "searching", "choosing"]);
@@ -198,7 +207,8 @@ export function uncertainApplied(op, expect, gens) {
 
 /**
  * One AI sheet. `request(body)` -> Promise<{status, body}>; `setTimer(fn, ms)` / `clearTimer`;
- * `onChange()` after every state change. State:
+ * `onChange()` after every state change; `onPlaced(added)` when this sheet's own Add put every track
+ * in the queue (never for a placement it only reads about in status). State:
  *   view: loading | unavailable | disclosure | form | progress | ready | checking
  *   status (last good), job (the live job this sheet knows: {id, token}), message, busy,
  *   seed: the starting track the user confirmed {marker, title, artist, position, uri}, or null.
@@ -207,11 +217,12 @@ export function uncertainApplied(op, expect, gens) {
  * must confirm again. Nothing is substituted.
  */
 export class AiSession {
-  constructor({ request, setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (t) => clearTimeout(t), onChange = () => {}, track = null }) {
+  constructor({ request, setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (t) => clearTimeout(t), onChange = () => {}, onPlaced = () => {}, track = null }) {
     this.request = request;
     this.setTimer = setTimer;
     this.clearTimer = clearTimer;
     this.onChange = onChange;
+    this.onPlaced = onPlaced;
     this.view = "loading";
     this.status = null;
     this.job = null;
@@ -449,7 +460,7 @@ export class AiSession {
     }
     if (mine && j.phase === "placed") {
       this.job = null;
-      this._set({ view: "form", message: `Added ${j.added} tracks to the queue.` });
+      this._set({ view: "form", message: placedCopy(j) });
       return;
     }
     this.job = null;
@@ -549,10 +560,17 @@ export class AiSession {
     }
   }
 
-  /** Ready card: choice append | playnow | discard. */
+  /** Clear and add is offered only when the plugin says it knows it (an older one doesn't). */
+  get canReplace() {
+    const ready = this.status && this.status.job && this.status.job.ready;
+    return !!ready && Array.isArray(ready.choices) && ready.choices.includes("replace");
+  }
+
+  /** Ready card: choice append | replace | playnow | discard. */
   async place(choice) {
     if (this.busy || !this.job || !this.status || !this.status.job || !this.status.job.ready) return;
     if (choice === "playnow" && !PLAY_NOW_ENABLED) return;
+    if (choice === "replace" && !this.canReplace) return;
     this._set({ busy: true, message: "" });
     try {
       const ready = this.status.job.ready;
@@ -563,8 +581,12 @@ export class AiSession {
         const j = r.data.job;
         this.job = null;
         this._stopPoll();
-        return this._set({ view: "form", message: choice === "discard" ? "" : `Added ${j.added} tracks to the queue.` });
+        if (choice === "discard") return this._set({ view: "form", message: "" });
+        if (j.error || j.added < ready.count) return this._set({ view: "form", message: placedCopy(j) });
+        this._set({ view: "form", message: "" });
+        return this.onPlaced(j.added);
       }
+      if (r.error === "queue_failed" && choice === "replace") return this._set({ message: COPY.replaceFailed });
       if (r.error === "state_changed") {
         await this.refresh();
         return this._set({ message: COPY.queueChanged });

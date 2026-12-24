@@ -119,6 +119,18 @@ function readApiBase(file) {
   return /^https:\/\/[A-Za-z0-9.-]+(:[0-9]{1,5})?$/.test(v) ? v : null;
 }
 
+/**
+ * The queue item that is playing, paused or being started: its index, or -1. Volumio says "stop"
+ * while it loads a track, with the playback timer already running (statemachine.js play() ->
+ * startPlaybackTimer). A volatile source (AirPlay, Spotify Connect) or a UPnP sender plays outside
+ * the queue.
+ */
+function currentItem(sm) {
+  if (sm.isVolatile || sm.isUpnp) return -1;
+  if (sm.currentStatus !== 'play' && sm.currentStatus !== 'pause' && sm.runPlaybackTimer !== true) return -1;
+  return sm.playQueue.arrayQueue[sm.currentPosition] ? Number(sm.currentPosition) : -1;
+}
+
 function ControllerLitGUI(context) {
   this.context = context;
   this.commandRouter = this.context.coreCommand;
@@ -164,9 +176,57 @@ ControllerLitGUI.prototype._aiVolumio = function () {
       });
       var pos = sm.currentPosition;
       var cur = queue[pos];
-      return { queue: queue, position: pos, status: sm.currentStatus, service: cur ? cur.service : undefined, volatile: !!sm.isVolatile };
+      return {
+        queue: queue, position: pos, status: sm.currentStatus, service: cur ? cur.service : undefined, volatile: !!sm.isVolatile,
+        current: currentItem(sm),
+        prefetched: sm.prefetchDone === true
+      };
     },
     addQueueItems: function (items) { return r().addQueueItems(items); },
+    // The queue's own item objects, for removeOld.
+    queueItems: function () { return r().stateMachine.playQueue.arrayQueue.slice(); },
+    /**
+     * Clear and add: takes the `old` items out of the queue, except the current one. Not through
+     * stateMachine.removeQueueItem: that shows a "removed from queue" toast, writes the queue file and
+     * sends the whole queue to every client once per song, and clearQueue() stops the music. This is
+     * the same bookkeeping (playQueue.removeQueueItem's splice, the shifted position) for all of them
+     * in one synchronous step, so nothing sees a queue in between, followed by Volumio's own save and
+     * push. The player itself isn't touched: it holds only the current song. Items that came after
+     * `old` was read, the new list and anyone else's songs, stay.
+     */
+    removeOld: function (old) {
+      var router = r();
+      var sm = router.stateMachine;
+      var cur = currentItem(sm);
+      var left = old.slice();
+      var position = 0;
+      var queue = [];
+      sm.playQueue.arrayQueue.forEach(function (q, i) {
+        var o = left.indexOf(q);
+        if (o !== -1) left.splice(o, 1);
+        if (o !== -1 && i !== cur) return;
+        if (i === cur) position = queue.length;
+        queue.push(q);
+      });
+      if (queue.length === sm.playQueue.arrayQueue.length) return;
+      sm.playQueue.arrayQueue = queue;
+      sm.currentPosition = position;
+      // Random play keeps indexes into the old queue; the next one past the end would stop the music.
+      // A new order that starts at the current song (randomqueue.js next()).
+      sm.nextRandomIndex = undefined;
+      sm.randomQueue.queueMap = [];
+      sm.randomQueue.modifyQueueLength(position);
+      sm.randomQueue.reset();
+      sm.updateTrackBlock();
+      // the queue is cleared by now: a client that can't be told doesn't change that
+      try {
+        sm.playQueue.saveQueue();
+        router.volumioPushQueue(queue);
+        sm.pushState();
+      } catch (e) {
+        self.logger.warn('[LitGUI] queue push failed: ' + (e && e.message ? e.message : e));
+      }
+    },
     replaceAndPlay: function (arg) { return r().replaceAndPlay(arg); },
     search: function (q) { return aiRadio.localGet('/api/v1/search?query=' + encodeURIComponent(q)); },
     browse: function (uri) {

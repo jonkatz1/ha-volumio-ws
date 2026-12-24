@@ -4,13 +4,14 @@
  * Cloud shell: the full sheet over the device-host Worker's POST /__litgui/ai (CloudAdapter
  * #aiRequest), driven by AiSession (utils/ai-flow.js): first use shows the disclosure (Continue /
  * Not now; nothing runs before it is accepted); prompt (≤ 200), "Use current track as a starting
- * point" (off by default), length 10 / 25, Build; progress; the Ready card with Add to queue
- * (Play now only when B-2 + B-16 pass) and Discard; footer menu: Clear AI history, Stop using AI
- * on this player, …and clear AI history.
+ * point" (off by default), length 10 / 25, Build; progress; the Ready card with Add to queue, Clear
+ * and add when the plugin knows it (Play now only when B-2 + B-16 pass) and Discard; footer menu:
+ * Clear AI history, Stop using AI on this player, …and clear AI history.
  * LAN and HA (P1/P2): the static card only ("available in the LitGUI cloud player"), linking to
  * {apiBase}/dashboard when the API base is known. No AI call is made.
  *
- * Text is rendered through Lit bindings (escaped). Fires "litgui-ai-close".
+ * Text is rendered through Lit bindings (escaped). Fires "litgui-ai-close", and "litgui-ai-placed"
+ * {added} when an Add pressed here put every track in the queue.
  */
 
 import { LitElement, html, css } from "lit";
@@ -71,6 +72,7 @@ class LitguiAiSheet extends LitElement {
           this._session = new AiSession({
             request: (body) => this.adapter.aiRequest(body),
             onChange: () => { this._tick++; },
+            onPlaced: (added) => this._placed(added),
             track: this.track,
           });
         }
@@ -89,6 +91,11 @@ class LitguiAiSheet extends LitElement {
   _close() {
     this._menu = false;
     this.dispatchEvent(new CustomEvent("litgui-ai-close", { bubbles: true, composed: true }));
+  }
+
+  _placed(added) {
+    this._menu = false;
+    this.dispatchEvent(new CustomEvent("litgui-ai-placed", { detail: { added }, bubbles: true, composed: true }));
   }
 
   render() {
@@ -161,9 +168,11 @@ class LitguiAiSheet extends LitElement {
             <p class="count">${r.count} tracks ready</p>
             <div class="actions">
               <button class="primary" ?disabled=${s.busy} @click=${() => s.place("append")}>Add to queue</button>
+              ${s.canReplace ? html`<button ?disabled=${s.busy} @click=${() => s.place("replace")}>Clear and add</button>` : ""}
               ${PLAY_NOW_ENABLED ? html`<button ?disabled=${s.busy} @click=${() => s.place("playnow")}>Play now</button>` : ""}
               <button ?disabled=${s.busy} @click=${() => s.place("discard")}>Discard</button>
             </div>
+            ${s.canReplace ? html`<p class="hint">${COPY.replaceHint}</p>` : ""}
           </div>`;
       }
       default:
@@ -237,6 +246,7 @@ class LitguiAiSheet extends LitElement {
       .actions { display: flex; gap: 8px; flex-wrap: wrap; }
       .msg { margin: 0; color: var(--secondary-text-color, #bbb); }
       .track { margin: 0; font-size: 13px; color: var(--secondary-text-color, #bbb); }
+      .hint { margin: 8px 0 0; font-size: 13px; color: var(--secondary-text-color, #bbb); }
       .count { font-size: 18px; font-weight: 600; margin: 0 0 8px; }
       .disclosure p { margin: 0 0 8px; font-size: 13px; line-height: 1.45; }
       .disclosure a, .link { color: var(--primary-color, #3d7eff); }
