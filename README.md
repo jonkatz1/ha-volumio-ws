@@ -28,6 +28,8 @@ curl -sSL https://litgui.com/install.sh | bash
 
 Then enable it in **Settings → Plugins → Installed Plugins → LitGUI** (toggle on), and open `http://<your-volumio>:7777`.
 
+Uninstalling the plugin in Volumio also ends LitGUI remote access and forgets the pairing. A later install has to be paired again; remove the old entry on your LitGUI dashboard.
+
 A Volumio plugin store listing (beta channel) is on the way.
 
 The rest of this README covers the Home Assistant integration.

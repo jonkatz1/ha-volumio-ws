@@ -121,9 +121,10 @@ setup_user() {
 # 0700 dir, both litgui-tunnel-owned, on a root-owned ancestor
 # (/var/lib -- persistent, overlay upperdir=/mnt/ext) so volumio cannot
 # traverse, rename, or substitute. Generated ONLY if absent --
-# regenerating orphans a bound identity. Survives plugin
-# uninstall/reinstall. An existing key is the service's file and is
-# never touched by root (T72: no chown/chmod through the service dir).
+# regenerating orphans a bound identity. Survives plugin updates and
+# reinstalls over the top; uninstall.sh removes it, which ends the
+# pairing. An existing key is the service's file and is never touched by
+# root (T72: no chown/chmod through the service dir).
 setup_key() {
   ensure_dir "$STATE_DIR" 0700 "$TUNNEL_USER:$TUNNEL_USER"
   if [ -e "$KEY_FILE" ] || [ -L "$KEY_FILE" ]; then
@@ -193,7 +194,7 @@ setup_wrapper() {
 }
 
 # -- 4b. Pairing drop dir -----------------------------------------
-# volumio's /api/pair writes the code file here (atomically, mode 0640);
+# volumio's /api/pair drops the code here (as a symlink's target text);
 # the SERVICE consumes and deletes it (claim is signed in service
 # context -- volumio never touches the key). Owner volumio (writes),
 # group litgui-tunnel (reads + deletes); setgid so new files inherit

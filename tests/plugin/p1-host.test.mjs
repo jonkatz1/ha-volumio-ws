@@ -10,6 +10,7 @@
 //
 //   LITGUI_PLUGIN_DEPS=<dir> node --test tests/plugin/p1-host.test.mjs
 
+import "./posix-links.mjs";
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -82,6 +83,7 @@ function setStatus(state, origin = "https://preview.example") {
   else fs.writeFileSync(statusFile, JSON.stringify({ state, detail: "", deviceId: "", name: "", ...(origin === null ? {} : { origin }) }));
 }
 const pairDirEntries = () => fs.readdirSync(pairDir).sort();
+const droppedText = () => fs.readlinkSync(path.join(pairDir, "code"));
 
 function freePort() {
   return new Promise((resolve, reject) => {
@@ -322,20 +324,15 @@ test("pair: empty JSON POST (no body framing at all) reaches the route's 400, no
   assert.match(raw, /^HTTP\/1\.1 400 /, raw.split("\r\n")[0]);
 });
 
-test("pair: idle service -> 200, code written ONLY to the fixture dir, atomically", async () => {
+test("pair: idle service -> 200, code dropped ONLY in the fixture dir, as text no file read returns", async () => {
   setStatus("idle");
   try {
     const r = await pair("localhost", "application/json", '{"code":"ab-cd 1234"}');
     assert.equal(r.status, 200, r.body);
-    assert.deepEqual(pairDirEntries(), ["code"], "no temp file left behind");
-    assert.equal(fs.readFileSync(path.join(pairDir, "code"), "utf8"), "origin https://preview.example\nABCD1234\n");
-    if (process.platform !== "win32") {
-      assert.equal(fs.statSync(path.join(pairDir, "code")).mode & 0o777, 0o640);
-    }
-    // A second code replaces the first (rename over), never appends.
-    const r2 = await pair("localhost", "application/json", '{"code":"ZZZZ9999"}');
-    assert.equal(r2.status, 200);
-    assert.equal(fs.readFileSync(path.join(pairDir, "code"), "utf8"), "origin https://preview.example\nZZZZ9999\n");
+    assert.deepEqual(pairDirEntries(), ["code"]);
+    assert.equal(droppedText(), "origin https://preview.example\nABCD1234");
+    // Volumio's web server returns what opening the path returns: nothing.
+    assert.throws(() => fs.readFileSync(path.join(pairDir, "code")), { code: "ENOENT" });
   } finally {
     fs.rmSync(path.join(pairDir, "code"), { force: true });
     setStatus(null);
@@ -400,23 +397,56 @@ test("pair: client-sent origin must match the snapshot (stale -> 409; same -> 20
     assert.deepEqual(pairDirEntries(), []);
     const ok = await pair("localhost", "application/json", '{"code":"ABCD1234","origin":"https://preview.example"}');
     assert.equal(ok.status, 200, ok.body);
-    assert.equal(fs.readFileSync(path.join(pairDir, "code"), "utf8"), "origin https://preview.example\nABCD1234\n");
+    assert.equal(droppedText(), "origin https://preview.example\nABCD1234");
   } finally {
     fs.rmSync(path.join(pairDir, "code"), { force: true });
     setStatus(null);
   }
 });
 
-test("pair: a failed publish (rename blocked) -> 500 and no temp file left", async () => {
+test("pair: a code still waiting for the service is not replaced -> 409 queued; once taken, the next is accepted", async () => {
   setStatus("idle");
-  fs.mkdirSync(path.join(pairDir, "code", "blocker"), { recursive: true });
+  const code = path.join(pairDir, "code");
   try {
-    const r = await pair("localhost");
-    assert.equal(r.status, 500, r.body);
-    assert.deepEqual(pairDirEntries(), ["code"], "temp .code.* file must be removed");
+    assert.equal((await pair("localhost", "application/json", '{"code":"FIRST111"}')).status, 200);
+    const second = await pair("localhost", "application/json", '{"code":"SECOND22"}');
+    assert.equal(second.status, 409, second.body);
+    assert.equal(JSON.parse(second.body).state, "queued");
+    assert.equal(droppedText(), "origin https://preview.example\nFIRST111");
+    fs.rmSync(code); // the service took it
+    assert.equal((await pair("localhost", "application/json", '{"code":"SECOND22"}')).status, 200);
+    assert.equal(droppedText(), "origin https://preview.example\nSECOND22");
   } finally {
-    fs.rmSync(path.join(pairDir, "code"), { recursive: true, force: true });
+    fs.rmSync(code, { force: true });
     setStatus(null);
+  }
+});
+
+test("pair: a drop that can't be created -> 500; the log names the error code, never the pairing code", async () => {
+  setStatus("idle");
+  const { pairDir: dir, logger } = controller;
+  const lines = [];
+  controller.pairDir = path.join(scratch, "no-such-dir");
+  controller.logger = { ...logger, warn: (m) => lines.push(m) };
+  try {
+    const r = await pair("localhost", "application/json", '{"code":"SECRET99"}');
+    assert.equal(r.status, 500, r.body);
+    assert.deepEqual(lines, ["[LitGUI] Could not write pairing code (ENOENT)"]);
+  } finally {
+    Object.assign(controller, { pairDir: dir, logger });
+    setStatus(null);
+  }
+});
+
+test("every reply refuses to be framed: page, bundle, deep link, API, refusals", async () => {
+  for (const [urlPath, host, status] of [
+    ["/", "localhost", 200], ["/litgui-panel.js", "localhost", 200], ["/playback", "volumio.lan:7777", 200],
+    ["/api/cloud", "localhost", 200], ["/api/cloud", "evil.example", 403],
+  ]) {
+    const r = await request({ urlPath, host });
+    assert.equal(r.status, status, urlPath);
+    assert.equal(r.headers["content-security-policy"], "frame-ancestors 'none'", urlPath);
+    assert.equal(r.headers["x-frame-options"], "DENY", urlPath);
   }
 });
 

@@ -324,12 +324,56 @@ case_manual_plugin_dir_run_keeps_override() {
   check "relative: wrapper placed" cmp -s "$WRAPPER_SRC" "$(wrapper_dst)"
 }
 
+# Uninstall ends remote access: run uninstall.sh's remove_all on what a
+# real install (plus a pairing) left in the scratch root.
+UNINSTALL="$(dirname "$INSTALL")/uninstall.sh"
+run_uninstall() {  # run_uninstall <service still active: 0|1>
+  (
+    export LITGUI_INSTALL_LIB=1
+    # shellcheck source=/dev/null
+    . "$UNINSTALL"
+    ROOT="$R"
+    systemctl() { echo "systemctl $*" >> "$R/ops.log"; if [ "$1" = is-active ]; then [ "$ACTIVE" = 1 ]; fi; }
+    id() { return 0; }
+    userdel() { echo "userdel $*" >> "$R/ops.log"; }
+    ACTIVE="$1"
+    remove_all
+  ) > "$R/out.log" 2>&1
+}
+seed_paired_install() {
+  make_stage
+  run_main "$R/stage/install.sh" "$R/stage"
+  echo 00000000-0000-4000-8000-0000000000aa | tee "$R/var/lib/litgui-tunnel/device-id" > "$R/var/lib/litgui-tunnel/claimed"
+  mkdir -p "$R/run/litgui-tunnel"; echo '{"state":"running"}' > "$R/run/litgui-tunnel/status.json"
+  cp "$R/var/lib/litgui-tunnel/device.key" "$R/victims/old.key"
+  : > "$R/ops.log"
+}
+installed_left() { find "$R/usr" "$R/etc" "$R/var" "$R/run" -name '*litgui*'; }
+
+case_t59_uninstall_ends_remote_access() {
+  seed_paired_install
+  ln -s "$R/victims" "$R/var/lib/litgui-pair/planted"
+  run_uninstall 0
+  check "exit 0" test $? = 0
+  check "service stopped and disabled first" test "$(head -n1 "$R/ops.log")" = "systemctl disable --now litgui-tunnel.service"
+  check "unit, wrapper, config, key, pairing and status gone" test -z "$(installed_left)"
+  check "service user removed" grep -qxF "userdel litgui-tunnel" "$R/ops.log"
+  check "a planted symlink is not followed" victims_intact
+  run_main "$R/stage/install.sh" "$R/stage"
+  check "installing again: completed, unpaired, new device key" eval 'completed && [ ! -e "$R/var/lib/litgui-tunnel/claimed" ] && ! cmp -s "$R/victims/old.key" "$R/var/lib/litgui-tunnel/device.key"'
+}
+
+case_t59_uninstall_fails_if_service_keeps_running() {
+  seed_paired_install
+  run_uninstall 1
+  check "non-zero" test $? != 0
+  check "says why, removes nothing" eval 'grep -q "ERROR: could not stop" "$R/out.log" && [ -e "$R/var/lib/litgui-tunnel/claimed" ]'
+}
+
 case_posix_sh_syntax() {
-  if command -v dash >/dev/null 2>&1; then
-    check "dash -n install.sh" dash -n "$INSTALL"
-  else
-    check "sh -n install.sh" sh -n "$INSTALL"
-  fi
+  local sh=sh f
+  command -v dash >/dev/null 2>&1 && sh=dash
+  for f in "$INSTALL" "$UNINSTALL"; do check "$sh -n $(basename "$f")" "$sh" -n "$f"; done
 }
 
 # ======================================================================
@@ -350,6 +394,8 @@ ALL_CASES=(
   run_without_own_file_refused
   staged_wrapper_symlink_refused
   manual_plugin_dir_run_keeps_override
+  t59_uninstall_ends_remote_access
+  t59_uninstall_fails_if_service_keeps_running
   posix_sh_syntax
 )
 

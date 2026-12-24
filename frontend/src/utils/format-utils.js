@@ -53,13 +53,18 @@ function _b64urlEncode(str) {
     .replace(/=+$/, "");
 }
 
+/** What resolveArt returns for art that goes through HA's proxy. */
+const ART_PROXY_URL = /^\/api\/volumio_ws\/art\?entry=[^&]+&path=[A-Za-z0-9_-]*$/;
+
 /**
  * Resolve a Volumio albumart URL.
  *
  * When a configEntryId is provided, Volumio-hosted art is rewritten to flow
  * through HA's backend proxy (/api/volumio_ws/art) so it loads under HTTPS
- * without mixed-content blocking. CDN URLs (https://) and HA proxy URLs
- * (/api/...) pass through unchanged.
+ * without mixed-content blocking. CDN URLs (https://) and the art proxy
+ * URLs this function itself returned pass through unchanged. Any other
+ * path is a path on the player, never on the page's own server: albumart
+ * comes from the player, which must not choose requests to HA.
  *
  * In standalone mode (no configEntryId), falls back to the prior behavior:
  * relative paths get volumioUrl prepended; absolute URLs returned as-is.
@@ -84,9 +89,8 @@ export function resolveArt(albumart, volumioUrl, configEntryId) {
     return "";
   }
 
-  // HA-internal paths (e.g. /api/media_player_proxy/, /api/volumio_ws/art)
-  // are served by HA itself — pass through.
-  if (/^\/api\//.test(albumart)) return albumart;
+  // Already resolved (a card hands its resolved art to the next view).
+  if (ART_PROXY_URL.test(albumart)) return albumart;
 
   // Absolute https:// — CDN (Qobuz/TIDAL/etc), pass through.
   if (/^https:\/\//i.test(albumart)) return albumart;
@@ -109,4 +113,18 @@ export function resolveArt(albumart, volumioUrl, configEntryId) {
   // Standalone / no proxy — original behavior.
   if (volumioUrl && !/^https?:\/\//i.test(volumioUrl)) return "";
   return volumioUrl ? `${volumioUrl}${albumart}` : albumart;
+}
+
+/**
+ * Art of the current track, from the adapter's state. In HA, albumArt is the entity's picture: a path
+ * to HA's own image proxy, written by HA, so it passes. HA has no picture for art it doesn't fetch
+ * (e.g. from a media server on the network): the browser then loads the player's albumart itself.
+ *
+ * @param {{state: string, albumArt: string, rawAlbumart: string}} s - adapter state
+ * @param {string} [configEntryId] - as for resolveArt
+ * @returns {string}
+ */
+export function resolvePlayerArt(s, configEntryId) {
+  if (configEntryId && s.albumArt.startsWith("/api/media_player_proxy/")) return s.albumArt;
+  return resolveArt(s.albumArt || (s.state === "off" ? "" : s.rawAlbumart), "", configEntryId);
 }

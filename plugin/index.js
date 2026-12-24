@@ -29,7 +29,6 @@ var libQ = require('kew');
 var express = require('express');
 var path = require('path');
 var fs = require('fs');
-var crypto = require('crypto');
 var net = require('net');
 var os = require('os');
 var TapHandler = require('./tap-command.js').TapHandler;
@@ -45,9 +44,6 @@ var STATUS_FILE = '/run/litgui-tunnel/status.json';
 // A queued code is tagged with it so the service never sends a code to
 // a different API origin than the one it was entered for.
 var API_BASE_FILE = '/etc/litgui-tunnel/api-base';
-// Pairing drop file mode: owner volumio (writer) + group litgui-tunnel
-// (reader, via the setgid PAIR_DIR install.sh creates); nobody else.
-var PAIR_CODE_MODE = 416; // 0640
 
 module.exports = ControllerLitGUI;
 
@@ -86,29 +82,18 @@ function hostAllowed(hostHeader) {
     (self !== '' && (name === self || name === self + '.local'));
 }
 
-// T72: hand the code to the tunnel service atomically and privately: a
-// fresh O_EXCL temp file (never follows or reuses an existing path),
-// mode forced to 0640 regardless of umask, then rename over "code" so
-// the service never reads a partial write.
-// Any failure after the temp file exists (write, fchmod, close, rename)
-// removes it, so a full volume can't accumulate .code.* files.
-// Content: "origin <api-base>\n<code>\n" (the service discards a code
-// whose tag differs from its api-base, and any untagged drop).
+// T72: hand the code to the tunnel service atomically and privately.
+// The drop is the target text of a dangling symlink, not a file: Volumio's
+// web server (same user as this process) serves the files this process can
+// read, and a code belongs to whoever claims it first. Only readlink
+// returns the text, and only group litgui-tunnel reaches PAIR_DIR (2770,
+// install.sh). symlink(2) creates the entry complete or not at all, and
+// never over an existing one: a code still waiting for the service is not
+// replaced (EEXIST).
+// Text: "origin <api-base>\n<code>" (the service discards a code whose
+// tag differs from its api-base, and any untagged drop).
 function writePairCode(dir, origin, code) {
-  var tmp = path.join(dir, '.code.' + process.pid + '.' + crypto.randomBytes(6).toString('hex'));
-  var fd = fs.openSync(tmp, 'wx', PAIR_CODE_MODE);
-  try {
-    try {
-      fs.writeSync(fd, 'origin ' + origin + '\n' + code + '\n');
-      fs.fchmodSync(fd, PAIR_CODE_MODE);
-    } finally {
-      fs.closeSync(fd);
-    }
-    fs.renameSync(tmp, path.join(dir, 'code'));
-  } catch (e) {
-    try { fs.unlinkSync(tmp); } catch (e2) {}
-    throw e;
-  }
+  fs.symlinkSync('origin ' + origin + '\n' + code, path.join(dir, 'code'));
 }
 
 // The API base exactly as the service reads it (first line, whitespace
@@ -304,6 +289,16 @@ ControllerLitGUI.prototype._startExpress = function () {
 
   var app = express();
 
+  // No other page may show this one in a frame: a framed page takes the
+  // user's clicks and typing without them seeing what they act on. The copy
+  // Volumio's :3000 serves can't carry these headers; there the panel
+  // itself refuses to pair in a frame (settings-panel.js).
+  app.use(function (req, res, next) {
+    res.setHeader('Content-Security-Policy', "frame-ancestors 'none'");
+    res.setHeader('X-Frame-Options', 'DENY');
+    next();
+  });
+
   // Serve static assets (index.html, litgui-panel.js, favicon.svg).
   app.use(express.static(uiDir));
 
@@ -414,9 +409,12 @@ ControllerLitGUI.prototype._startExpress = function () {
     try {
       writePairCode(self.pairDir, status.origin, code);
     } catch (e) {
-      self.logger.warn(
-        '[LitGUI] Could not write pairing code: ' + (e && e.message ? e.message : e)
-      );
+      // The service takes a queued code within seconds; the first one stands.
+      if (e && e.code === 'EEXIST') {
+        return res.status(409).json({ error: 'pairing unavailable', state: 'queued' });
+      }
+      // Never the exception text: a symlink error quotes the link's target, which is the code.
+      self.logger.warn('[LitGUI] Could not write pairing code (' + ((e && e.code) || 'unknown error') + ')');
       return res.status(500).json({ error: 'could not write pairing code' });
     }
     res.status(200).json({ accepted: true });

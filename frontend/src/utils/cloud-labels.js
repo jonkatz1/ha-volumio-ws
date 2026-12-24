@@ -103,6 +103,18 @@ export function cloudStateLabel(status) {
   return STATE_LABELS[state] || state;
 }
 
+/**
+ * Shown while the player is linked to an account: how an owner finds out it is not theirs, and takes
+ * it back. The player doesn't know whose account it is, the dashboard does. Uninstalling the plugin
+ * removes the pairing (uninstall.sh). "" in every other state.
+ */
+export const NOT_YOURS_HINT =
+  "Not on your LitGUI dashboard? Then this player is linked to someone else's account. To take it back, uninstall LitGUI in Volumio → Plugins, install it again and pair it with your own code.";
+
+export function linkedHint(status) {
+  return ["running", "waiting-tunnel", "lapsed"].includes(cloudState(status)) ? NOT_YOURS_HINT : "";
+}
+
 /** Status dot class. */
 export function cloudDotClass(status) {
   const state = cloudState(status);

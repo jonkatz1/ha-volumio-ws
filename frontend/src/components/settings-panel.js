@@ -13,7 +13,7 @@
 import { LitElement, html, css } from "lit";
 import { unsafeHTML } from "lit/directives/unsafe-html.js";
 import { iconDark } from "../assets/branding/index.js";
-import { cloudState, cloudStateLabel, cloudDotClass, dashboardLink, pairAllowed, pairBlockedMessage, STALE_PAIR_MESSAGE } from "../utils/cloud-labels.js";
+import { cloudState, cloudStateLabel, cloudDotClass, dashboardLink, linkedHint, pairAllowed, pairBlockedMessage, STALE_PAIR_MESSAGE } from "../utils/cloud-labels.js";
 import { PairDraft } from "../utils/pair-draft.js";
 
 class VolumioSettingsPanel extends LitElement {
@@ -487,9 +487,12 @@ class VolumioSettingsPanel extends LitElement {
               <div class="setting-label"><span class="status-dot ${this._cloudDotClass()}"></span>Remote access</div>
               <div class="setting-desc">${this._cloudStateLabel()}</div>
               ${this._renderDashboardLink()}
+              ${linkedHint(this.cloudStatus) ? html`<div class="setting-desc linked-hint">${linkedHint(this.cloudStatus)}</div>` : ""}
             </div>
           </div>
-          ${this._cloudState() === "idle" || this._cloudState() === "error" ? html`
+          ${this._waitsForCode() && this._framed() ? html`
+            <div class="setting-desc pair-framed">Pairing is off while LitGUI is shown inside another page. <a class="cloud-link" href=${window.location.href} target="_blank" rel="noopener noreferrer">Open LitGUI in its own tab</a> to enter the code.</div>
+          ` : this._waitsForCode() ? html`
             <div class="setting-row">
               <input
                 class="pair-input"
@@ -606,6 +609,17 @@ class VolumioSettingsPanel extends LitElement {
 
   _cloudDotClass() {
     return cloudDotClass(this.cloudStatus);
+  }
+
+  _waitsForCode() {
+    return this._cloudState() === "idle" || this._cloudState() === "error";
+  }
+
+  // A page around this one can hide it and take the user's clicks and typing, so no code is entered
+  // in a frame. The plugin's own server forbids framing by header; Volumio's :3000, which serves the
+  // same files, does not.
+  _framed() {
+    return window.top !== window.self;
   }
 
   // T59 PC-8: a link to the dashboard of the server this device is set up for, in every state. The
