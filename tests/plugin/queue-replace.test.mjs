@@ -351,7 +351,7 @@ async function landedLate(env, volumio) {
   v.hold = null;
   load();
   await flush();
-  assert.equal(v.uris().length, 13);
+  assert.equal(v.uris().length, 3 + v.sent.length);
   assert.equal((await press("append")).err, "state_changed");
   assert.equal((await env.status()).job.ready.count, 0, "the second list has the same songs");
   const { sent } = v;
@@ -390,6 +390,27 @@ test("a second list that has landed already, Clear and add while its first song 
   assert.deepEqual([r.ok?.job.phase, r.ok?.job.error], ["placed", undefined]);
   assert.deepEqual(v.uris(), sent);
   assert.equal(v.sm.currentPosition, 0);
+  assert.deepEqual(v.player.log, []);
+}));
+
+test("a second list of five that has landed already, Clear and add while its first song plays and the next is with the player: all five stay, the second is current by then", withEnv(async (env) => {
+  env.stepScript.pick = (body) => ({ status: 200, body: { picks: body.candidates.slice(0, 5).map((c) => c.id) } });
+  const { v, press, sent } = await landedLate(env, { queue: olds(3), position: 1 });
+  assert.equal(sent.length, 5);
+  await v.sm.play(3);
+  await flush();
+  assert.equal((await press("replace")).err, "state_changed");
+  v.prefetch();
+  const p = press("replace");
+  await flush();
+  await env.advance(1000);
+  v.reset();
+  v.songEnds();
+  const r = await settled(env, p);
+  assert.deepEqual([r.ok?.job.phase, r.ok?.job.at, r.ok?.job.error], ["placed", 0, undefined], JSON.stringify(r));
+  assert.deepEqual(v.uris(), sent);
+  assert.equal(v.sm.currentPosition, 1);
+  assert.equal(v.player.playing, sent[1]);
   assert.deepEqual(v.player.log, []);
 }));
 

@@ -1590,15 +1590,14 @@ function notQueued(items, s, versions) {
   return items.filter(function (c) { return !isQueued(c, keys); });
 }
 
-/** Where `s`'s queue holds the candidates, one entry each (the last one), in queue order; never at `except`. */
-function entriesOf(items, s, except, versions) {
+/** Where `s`'s queue holds the candidates, one entry each (the current one, else the last), in queue order. */
+function entriesOf(items, s, versions) {
   var keys = s.queue.map(function (q) { return queueKeys({ queue: [q] }, versions); });
   var at = [];
   items.forEach(function (c) {
+    if (s.current !== -1 && at.indexOf(s.current) === -1 && isQueued(c, keys[s.current])) return at.push(s.current);
     for (var i = keys.length - 1; i >= 0; i--) {
-      if (i === except || at.indexOf(i) !== -1 || !isQueued(c, keys[i])) continue;
-      at.push(i);
-      return;
+      if (at.indexOf(i) === -1 && isQueued(c, keys[i])) return at.push(i);
     }
   });
   return at.sort(function (a, b) { return a - b; });
@@ -1858,7 +1857,7 @@ AiRadio.prototype._place = function (op) {
     // Every song of the card is queued (an earlier slow add landed): those entries are the list.
     // Volumio wouldn't add them again either when they are the end of the queue.
     if (op.choice !== 'playnow' && !notQueued(job.items, s, job.versions).length) {
-      var kept = entriesOf(replace ? items : job.items, s, replace ? s.current : -1, job.versions);
+      var kept = entriesOf(job.items, s, job.versions); // the playing one too: another may play at the cut
       if (!replace) {
         job.added = 0;
         job.at = kept[0];
