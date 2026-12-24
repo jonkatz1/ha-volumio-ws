@@ -18,6 +18,7 @@ import socket
 import sys
 import types
 import unittest
+from urllib.parse import unquote
 
 import aiohttp
 from aiohttp import web
@@ -110,8 +111,19 @@ class Waiting(Base):
                     await ws.send_str('42["pushBrowseLibrary",{"navigation":{"lists":[{"items":[{"uri":"a"}]}]}}]')
             return ws
 
+        async def search(request: web.Request) -> web.Response:
+            query = unquote(request.query["query"])  # as Volumio: decoded once more than the web server does
+            await asyncio.sleep({"slow": 0.2, "never": 5}.get(query, 0))
+            if query == "refused":
+                return web.Response(status=500, text="{}")
+            if query == "huge":
+                return web.Response(body=b" " * (co.MAX_SEARCH + 1))
+            nav = {"isSearchResult": True, "lists": [{"items": [{"uri": query}]}]}
+            return web.json_response({"error": "No Result"} if query == "error" else {"navigation": nav})
+
         app = web.Application()
         app.router.add_get("/socket.io/", handler)
+        app.router.add_get("/api/v1/search", search)
         self.runner = web.AppRunner(app)
         await self.runner.setup()
         await web.TCPSite(self.runner, "127.0.0.1", self.port).start()
@@ -146,12 +158,13 @@ class Waiting(Base):
         self.assertEqual(set(self.events), {"getState", "getBrowseSources", "getMyCollectionStats", "pause"})
         self.events.clear()
         self.stats = {"songs": 1}
-        await asyncio.gather(*calls[:-1])
+        found = (await asyncio.gather(*calls))[-1]
+        self.assertEqual(found["navigation"]["lists"][0]["items"], [{"uri": "abc"}])
+        # of the two that play at once, only the newer
         self.assertEqual(
             self.events[1:],
-            ["browseLibrary", "addToQueue", "replaceAndPlay", "playPlaylist", "enqueue", "addToFavourites", "addToPlaylist", "search"],
+            ["browseLibrary", "addToQueue", "playPlaylist", "enqueue", "addToFavourites", "addToPlaylist"],
         )
-        calls[-1].cancel()
 
     async def test_mpd_never_starts(self):
         co.START_WAIT = 0.3
@@ -164,8 +177,14 @@ class Waiting(Base):
         await self.coordinator.async_connect()
         self.assertTrue((await self.coordinator.async_add_to_queue(SONG))["success"])
         await asyncio.sleep(0.05)
-        self.assertEqual(self.events.count("getMyCollectionStats"), co.START_SILENT_MAX)
+        self.assertEqual(self.events.count("getMyCollectionStats"), 1)
         self.assertEqual(self.events[-1], "addToQueue")
+
+    async def test_browse_without_uri(self):
+        self.stats = {"songs": 1}
+        await self.coordinator.async_connect()
+        await self.coordinator.async_browse()
+        self.assertEqual(self.data[-1][1]["uri"], "")
 
     async def test_connection_lost_while_waiting(self):
         await self.coordinator.async_connect()
@@ -191,7 +210,7 @@ class Late(Waiting):
         await super().asyncTearDown()
 
     async def push(self, uri: str, **extra) -> None:
-        nav = {"lists": [{"items": [{"uri": uri}]}], **({"isSearchResult": True} if extra.pop("search", False) else {})}
+        nav = {"lists": [{"items": [{"uri": uri}]}]}
         await self.ws.send_str("42" + json.dumps(["pushBrowseLibrary", {"navigation": nav, **extra}]))
 
     async def test_browse_answers_in_any_order(self):
@@ -214,23 +233,43 @@ class Late(Waiting):
         await self.push("b", ref=self.data[-1][1]["ref"])
         self.assertEqual((await b)["navigation"]["lists"][0]["items"], [{"uri": "b"}])
 
-    async def test_one_search_at_a_time(self):
-        a, b = (asyncio.create_task(self.coordinator.async_search(q)) for q in "ab")
-        await asyncio.sleep(0.1)
-        self.assertEqual([d for e, d in self.data if e == "search"], [{"value": "a"}])
-        await self.push("a", search=True)
-        await a
+    async def test_searches_run_at_once_and_keep_their_answers(self):
+        start = asyncio.get_running_loop().time()
+        queries = ["slow", "AC/DC", "100% a+b", "\u00e9 & ?"]
+        answers = await asyncio.gather(*(self.coordinator.async_search(q) for q in queries))
+        self.assertEqual([a["navigation"]["lists"][0]["items"][0]["uri"] for a in answers], queries)
+        self.assertLess(asyncio.get_running_loop().time() - start, 0.28)
+
+    async def test_search_without_an_answer(self):
+        for query in ("never", "error", "refused", "huge"):
+            self.assertIsNone(await self.coordinator.async_search(query), query)
+        self.assertTrue(self.coordinator.connected)
+
+    async def test_list_nobody_asked_for(self):
+        a = asyncio.create_task(self.coordinator.async_browse("a"))
         await asyncio.sleep(0.05)
-        await self.push("b", search=True)
+        await self.push("a", ref=self.data[-1][1]["ref"])
+        await a
+        b = asyncio.create_task(self.coordinator.async_browse("b"))
+        await asyncio.sleep(0.05)
+        await self.push("favourites")
+        await self.push("b", ref=self.data[-1][1]["ref"])
         self.assertEqual((await b)["navigation"]["lists"][0]["items"], [{"uri": "b"}])
 
-    async def test_search_given_up_replaces_the_connection(self):
-        self.assertIsNone(await self.coordinator.async_search("a"))
-        self.assertFalse(self.coordinator.connected)
+    async def test_error_message_ends_the_only_open_list(self):
+        co.LIST_ANSWER = 5
+        a = asyncio.create_task(self.coordinator.async_browse("a"))
+        await asyncio.sleep(0.05)
+        for kind in ("success", "error"):
+            self.assertFalse(a.done())
+            await self.ws.send_str("42" + json.dumps(["pushToastMessage", {"type": kind}]))
+            await asyncio.sleep(0.05)
+        self.assertTrue(a.done())
+        self.assertIsNone(await a)
 
     # (the tests of Waiting ran already)
     test_running_player = test_starting_player = test_mpd_never_starts = None
-    test_question_never_answered = test_connection_lost_while_waiting = None
+    test_question_never_answered = test_connection_lost_while_waiting = test_browse_without_uri = None
 
 
 DIRS = [d for d in os.environ.get("LITGUI_VOLUMIO_DIRS", "").split(";") if d]
@@ -248,9 +287,11 @@ class Volumio(Base):
                 )
                 self.assertIn(b"listening", await asyncio.wait_for(player.stdout.readline(), 10))
                 await self.coordinator.async_connect()
-                favourites, tidal = await asyncio.gather(
-                    self.coordinator.async_list_favourites(), self.coordinator.async_browse("tidal://x")
+                favourites, tidal, found = await asyncio.gather(
+                    self.coordinator.async_list_favourites(), self.coordinator.async_browse("tidal://x"),
+                    self.coordinator.async_search("100% abc"),
                 )
+                self.assertTrue(found["navigation"]["isSearchResult"])
                 self.assertEqual((len(favourites), len(tidal["navigation"]["lists"][0]["items"])), (3, 3))
                 await asyncio.sleep(0.7)
                 await self.coordinator.async_disconnect()

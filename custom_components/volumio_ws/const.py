@@ -60,6 +60,9 @@ WS_MUSIC_EVENTS = frozenset(
     }
 )
 
+# Of these, held while Volumio starts, only the newest is sent.
+WS_PLAY_EVENTS = frozenset({WS_REPLACE_AND_PLAY, WS_PLAY_PLAYLIST})
+
 # ── Future / not yet wired ───────────────────────────────────────────
 # Captured Volumio WS event names with no current caller. Move into the
 # block above when a feature is implemented; do not introduce callers
@@ -82,6 +85,7 @@ WS_PUSH_BROWSE_SOURCES = "pushBrowseSources"
 WS_PUSH_LIST_PLAYLIST = "pushListPlaylist"
 WS_PUSH_MULTI_ROOM = "pushMultiRoomDevices"
 WS_PUSH_COLLECTION_STATS = "pushMyCollectionStats"
+WS_PUSH_TOAST = "pushToastMessage"
 
 # State mapping: Volumio status -> HA MediaPlayerState
 VOLUMIO_STATE_MAPPING = {

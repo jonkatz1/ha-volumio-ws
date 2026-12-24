@@ -63,9 +63,9 @@ const MUSIC_EVENTS = new Set([
   "addToFavourites",
   "addToPlaylist",
 ]);
+const PLAY_EVENTS = new Set(["replaceAndPlay", "playPlaylist"]); // of those held, only the newest is sent
 const START_ASK_MS = 1000;        // "not yet" -> asked again after this
-const START_SILENT_MS = 3000;     // no answer -> asked again after this
-const START_SILENT_MAX = 7;       // never an answer, this often: this Volumio can't say; don't hold requests
+const START_SILENT_MS = 21000;    // no answer: this Volumio can't say; requests aren't held any longer
 const START_WAIT_MS = 30000;      // a request waits this long at most; it is then not sent
 
 // T70-W (stale state after idle): page resume. A phone that sleeps drops the socket while the page
@@ -346,9 +346,8 @@ export class VolumioAdapter {
     // Has Volumio's MPD plugin started? Asked once per connection (_askStarted).
     this._started = false;
     this._startTimer = null;
-    this._startNotYet = false;        // it said "not yet" on this connection
-    this._startSilent = 0;            // questions without an answer on this connection
     this._startWaiters = new Set();   // (started) => void, requests held meanwhile
+    this._playSeq = 0;                // PLAY_EVENTS so far
 
     // Connect promise — resolved when "40" handshake ack arrives
     this._connectResolve = null;
@@ -371,8 +370,10 @@ export class VolumioAdapter {
     // FIFO pending response queues (browseLibrary uses :browse / :search keys)
     this._pendingResponses = new Map();
     this._browseRef = 0;              // see _browse
+    this._refSeen = false;            // this Volumio returns it
     this._searchSeq = 0;              // see _search
     this._searchOut = null;           // the search Volumio hasn't answered yet
+    this._ackWaiters = [];            // () => void, called at the next handshake
   }
 
   // ── Lifecycle ────────────────────────────────────────────
@@ -639,7 +640,7 @@ export class VolumioAdapter {
   /** A page, or null when no answer came. Volumio returns `ref`, so answers can come in any order. */
   _browse(uri) {
     const ref = String((this._browseRef += 1));
-    return this._emitAndWait("browseLibrary", { uri, ref }, "browseLibrary:browse", LIST_ANSWER_MS, ref);
+    return this._emitAndWait("browseLibrary", { uri: uri || "", ref }, "browseLibrary:browse", LIST_ANSWER_MS, ref);
   }
 
   /**
@@ -648,7 +649,16 @@ export class VolumioAdapter {
    */
   async _search(query) {
     const seq = (this._searchSeq += 1);
-    while (this._searchOut) await this._searchOut;
+    if (this._searchOut) {
+      while (this._searchOut) await this._searchOut;
+      // That one was given up, and the socket with it: this one goes out on the next.
+      if (!this._handshakeComplete) {
+        await new Promise((resolve) => {
+          this._ackWaiters.push(resolve);
+          setTimeout(resolve, RESPONSE_TIMEOUT_MS);
+        });
+      }
+    }
     if (seq !== this._searchSeq) return null;
     this._searchOut = this._emitAndWait("search", { value: query }, "browseLibrary:search", LIST_ANSWER_MS);
     const result = await this._searchOut;
@@ -1398,6 +1408,7 @@ export class VolumioAdapter {
       while (this._pendingResponses.has(key)) this._resolvePending(key, null);
     }
     this._handshakeComplete = true;
+    for (const resolve of this._ackWaiters.splice(0)) resolve();
     this._verifyPending = false; // T70-T: a new socket, alive now
     this._reconnectAttempts = 0;
     this._wakeRetries = 0; // T70-L: connected: the wake is over
@@ -1468,6 +1479,9 @@ export class VolumioAdapter {
         break;
       case "pushMyCollectionStats":
         this._onStartAnswer(data);
+        break;
+      case "pushToastMessage":
+        this._onPushToast(data);
         break;
       case "pushMethod":
         this._resolvePending("callMethod", data);
@@ -1544,7 +1558,16 @@ export class VolumioAdapter {
       return;
     }
     const { ref, ...page } = data || {};
+    // Volumio also sends lists nobody asked for (after a favourite or a playlist song was removed).
+    if (ref === undefined && this._refSeen) return;
+    if (ref !== undefined) this._refSeen = true;
     this._resolvePending("browseLibrary:browse", page, ref);
+  }
+
+  /** A list Volumio can't open is only answered with an error message to every client, without saying which. */
+  _onPushToast(toast) {
+    const key = "browseLibrary:browse";
+    if (toast?.type === "error" && this._pendingResponses.get(key)?.length === 1) this._resolvePending(key, null);
   }
 
   // ── Volumio still starting ────────────────────────────────
@@ -1555,11 +1578,7 @@ export class VolumioAdapter {
    * a running player the answer is there before a list is asked for.
    */
   _askStarted() {
-    this._startTimer = setTimeout(() => {
-      this._startSilent += 1;
-      if (!this._startNotYet && this._startSilent >= START_SILENT_MAX) this._endStart(true);
-      else this._askStarted();
-    }, START_SILENT_MS);
+    this._startTimer = setTimeout(() => this._endStart(true), START_SILENT_MS);
     this._send("getMyCollectionStats");
   }
 
@@ -1569,7 +1588,6 @@ export class VolumioAdapter {
       this._endStart(true);
       return;
     }
-    this._startNotYet = true;
     clearTimeout(this._startTimer);
     this._startTimer = setTimeout(() => this._askStarted(), START_ASK_MS);
   }
@@ -1579,8 +1597,6 @@ export class VolumioAdapter {
     clearTimeout(this._startTimer);
     this._startTimer = null;
     this._started = started;
-    this._startNotYet = false;
-    this._startSilent = 0;
     const waiters = [...this._startWaiters];
     this._startWaiters.clear();
     for (const settle of waiters) settle(started);
@@ -1608,7 +1624,10 @@ export class VolumioAdapter {
    * callers use this to surface failures via _fireAndAck.
    */
   async _emit(event, data) {
-    if (MUSIC_EVENTS.has(event) && !(await this._awaitStarted())) return false;
+    if (MUSIC_EVENTS.has(event) && !this._started) {
+      const play = PLAY_EVENTS.has(event) ? (this._playSeq += 1) : 0;
+      if (!(await this._awaitStarted()) || (play && play !== this._playSeq)) return false;
+    }
     return this._send(event, data);
   }
 
@@ -1673,7 +1692,7 @@ export class VolumioAdapter {
         console.warn(`[volumio-adapter] Timeout waiting for ${event}`);
         resolve(null);
         // Its answer may still come, and would be taken for the next search's.
-        if (event === "search") this._reconnectFresh();
+        if (event === "search" && this._handshakeComplete) this._reconnectFresh();
       }, timeoutMs);
 
       const sent = this._sendRaw(

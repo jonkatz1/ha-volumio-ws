@@ -12,9 +12,10 @@ const path = require("path"), net = require("net"), http = require("http"), fs =
 const [, , dir, port, mpdAfterMs] = process.argv;
 const load = (p) => require(path.join(dir, p));
 
-// Only for the log files, and its newest parts need a newer node than Volumio 3 has.
+// winston is only for the log files, and its newest parts need a newer node than Volumio 3 has;
+// moment only for the player's other pages.
 const Module = require("module"), moduleLoad = Module._load;
-Module._load = function (name, ...rest) { return name === "winston" ? {} : moduleLoad.call(this, name, ...rest); };
+Module._load = function (name, ...rest) { return name === "winston" || name === "moment" ? {} : moduleLoad.call(this, name, ...rest); };
 
 process.on("uncaughtException", (e) => {
   console.log(`FATAL ${e.message} | ${String(e.stack).split("\n")[1].trim()}`);
@@ -76,7 +77,13 @@ core.stateMachine = sm;
 plugins.mpd = new (load("app/plugins/music_service/mpd/index.js"))({ coreCommand: core, logger, configManager: {} });
 plugins.mpd.config.get = () => undefined;
 
-const server = http.createServer((q, r) => r.end());
+const rest = new (load("app/plugins/user_interface/rest_api/browse.js"))({ coreCommand: core, logger });
+const server = http.createServer((q, r) => {
+  const { pathname, searchParams } = new URL(q.url, "http://player");
+  if (pathname !== "/api/v1/search") return r.end();
+  r.setHeader("Content-Type", "application/json");
+  rest.listingSearch({ query: Object.fromEntries(searchParams) }, { json: (o) => r.end(JSON.stringify(o)) });
+});
 const ws = new (load("app/plugins/user_interface/websocket/index.js"))({ coreCommand: core, logger, websocketServer: server, configManager: {} });
 ws.logClientConnection = () => {};
 ws.printToastMessage = () => {};

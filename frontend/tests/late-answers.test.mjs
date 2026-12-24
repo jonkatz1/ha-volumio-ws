@@ -92,6 +92,35 @@ timed("browse: a Volumio that doesn't return the ref", async () => {
   await adapter.disconnect();
 });
 
+timed("browse: a list nobody asked for is no answer once this Volumio has returned a ref", async () => {
+  const { adapter, socket } = await connected();
+  const a = adapter.call("browse", { uri: "a" });
+  await tick();
+  socket.receive("pushBrowseLibrary", page("a", socket.of("browseLibrary")[0].ref));
+  await a;
+  const b = adapter.call("browse", { uri: "b" });
+  await tick();
+  socket.receive("pushBrowseLibrary", page("favourites"));
+  socket.receive("pushBrowseLibrary", page("b", socket.of("browseLibrary")[1].ref));
+  assert.equal(first(await b), "b");
+  await adapter.disconnect();
+});
+
+timed("browse: Volumio's error message ends the open request, when there is only one", async () => {
+  const { adapter, socket } = await connected();
+  const a = adapter.call("browse", { uri: "a" });
+  await tick();
+  socket.receive("pushToastMessage", { type: "success", title: "t" });
+  const b = adapter.call("browse", { uri: "b" });
+  await tick();
+  socket.receive("pushToastMessage", { type: "error", title: "t" });
+  socket.receive("pushBrowseLibrary", page("b", socket.of("browseLibrary")[1].ref));
+  assert.equal(first(await b), "b");
+  socket.receive("pushToastMessage", { type: "error", title: "t" });
+  assert.equal((await a).missed, true);
+  await adapter.disconnect();
+});
+
 timed("search: one is out at a time, and only the newest waits", async () => {
   const { adapter, socket } = await connected();
   const a = adapter.call("search", { query: "a" });
@@ -111,17 +140,18 @@ timed("search: one is out at a time, and only the newest waits", async () => {
   await adapter.disconnect();
 });
 
-timed("search: given up after 60 s, the socket is replaced, and the next search works", async () => {
+timed("search: given up after 60 s, the socket is replaced, and the search that waited goes out on it", async () => {
   const { adapter, socket } = await connected();
   const a = adapter.call("search", { query: "a" });
   await tick();
+  const b = adapter.call("search", { query: "b" });
   mock.timers.tick(60000);
   assert.equal((await a).missed, true);
   const next = FakeSocket.last;
   assert.notEqual(next, socket);
+  await tick();
   next.listeners.message({ data: "40" });
   next.receive("pushMyCollectionStats", { songs: 1 });
-  const b = adapter.call("search", { query: "b" });
   await tick();
   next.receive("pushBrowseLibrary", found("b"));
   assert.equal(first(await b), "b");
@@ -211,11 +241,42 @@ timed("panel: a late album doesn't pull the user out of another view", async () 
   assert.equal(p._activeView, "now-playing");
 });
 
-timed("panel: the heart isn't cleared when the player doesn't answer", async () => {
+const ALBUM = { response: { navigation: { info: { type: "album", title: "T" }, lists: [{ items: [{ uri: "s", type: "song" }] }] } } };
+
+timed("panel: a late album doesn't open over a search or the sources", async () => {
+  for (const leave of [(p) => { p._onSearch({ detail: { query: "abc" } }); }, (p) => { p._onBack(); }]) {
+    const p = panel();
+    p._browseTo("a", "A");
+    leave(p);
+    p.asked[0].answer(ALBUM);
+    await tick();
+    assert.equal(p._activeView, "browse");
+  }
+});
+
+timed("panel: a folder still loading doesn't end up in an album or artist opened meanwhile", async () => {
   const p = panel();
-  p._isFavorite = true;
-  p._checkFavorite();
-  p.asked[0].answer({ response: { items: [] }, missed: true });
+  p._browseTo("a", "A");
+  p._enterAlbumDetail({ title: "T", artist: "X", uri: "", service: "" }); // looks the album up first
+  p.asked[0].answer({ response: page("folder") });
   await tick();
-  assert.equal(p._isFavorite, true);
+  assert.deepEqual(p.shows(), ["", true, ""]);
+  const q = panel();
+  q._browseTo("a", "A");
+  q._enterArtistDetail({ artist: "X", uri: "globalUriArtist/X", service: "tidal" });
+  q.asked[0].answer({ response: page("folder") });
+  await tick();
+  assert.deepEqual(q.shows(), ["", true, ""]);
+});
+
+timed("panel: without an answer the heart goes by the favourites known so far", async () => {
+  const p = panel();
+  p._favoritesCache = [{ uri: "liked" }];
+  for (const [uri, liked] of [["liked", true], ["other", false]]) {
+    p._adapter.getState = () => ({ uri });
+    p._checkFavorite();
+    p.asked.at(-1).answer({ response: { items: [] }, missed: true });
+    await tick();
+    assert.equal(p._isFavorite, liked);
+  }
 });

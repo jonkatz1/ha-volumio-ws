@@ -90,10 +90,48 @@ timed("starting player: song requests wait, in order, everything else goes out",
   socket.receive("pushMyCollectionStats", { songs: 1 });
   await tick();
   assert.deepEqual(socket.events.slice(5), [
-    "browseLibrary", "search", "addToQueue", "replaceAndPlay", "playPlaylist", "enqueue", "addToFavourites", "addToPlaylist",
+    "browseLibrary", "search", "addToQueue", /* replaceAndPlay: a newer one came */ "playPlaylist", "enqueue", "addToFavourites", "addToPlaylist",
   ]);
   await adapter.disconnect();
   await Promise.all(calls);
+});
+
+timed("starting player: of several songs to play now, only the newest is sent", async () => {
+  const { adapter, socket } = await connected();
+  const calls = [
+    adapter.call("replace_and_play", { uri: "a" }), adapter.call("playlist_play", { name: "p" }),
+    adapter.call("queue_add", { uri: "c" }), adapter.call("replace_and_play", { uri: "b" }),
+  ];
+  socket.receive("pushMyCollectionStats", { songs: 1 });
+  assert.deepEqual((await Promise.all(calls)).map((r) => r.response.success), [false, false, true, true]);
+  assert.deepEqual(socket.sent.slice(-2), ['42["addToQueue",{"uri":"c"}]', '42["replaceAndPlay",{"uri":"b"}]']);
+  await adapter.disconnect();
+});
+
+timed("a browse without a URI still sends an object", async () => {
+  const { adapter, socket } = await connected();
+  socket.receive("pushMyCollectionStats", { songs: 1 });
+  const answer = adapter.call("browse", {});
+  await tick();
+  assert.equal(JSON.parse(socket.sent.at(-1).slice(2))[1].uri, "");
+  await adapter.disconnect();
+  await answer;
+});
+
+timed("panel: an add that wasn't sent doesn't say it was added", async () => {
+  globalThis.window ??= { location: { hostname: "player", port: "7777", search: "" }, innerWidth: 1200, addEventListener() {}, removeEventListener() {} };
+  await import("../src/volumio-panel.js");
+  const panel = new (customElements.get("volumio-panel"))();
+  const asked = [];
+  panel._adapter = { ready: true, getState: () => ({ queuePosition: 0 }), call: async (service) => { asked.push(service); return { response: { success: false } }; } };
+  panel._getDefaultClickAction = () => "add_to_queue";
+  await panel._onTrackPlay({ detail: { uri: "a" } });
+  assert.equal(panel._toastMessage, "Failed to add to queue");
+  panel._queue = [{}, {}, {}];
+  panel._ctxTarget = { uri: "a" };
+  await panel._onContextAction({ detail: { action: "play_next" } });
+  assert.deepEqual(asked, ["queue_add", "queue_add"]);
+  assert.equal(panel._toastMessage, "Action failed");
 });
 
 timed("MPD never comes up: the request ends without being sent", async () => {
@@ -115,6 +153,7 @@ timed("a Volumio that never answers the question: requests go out after 21 s", a
   await tick();
   for (let s = 0; s < 20; s++) mock.timers.tick(1000);
   await tick();
+  assert.equal(socket.events.filter((e) => e === "getMyCollectionStats").length, 1);
   assert.ok(!socket.events.includes("addToQueue"));
   mock.timers.tick(1000);
   assert.equal((await answer).response.success, true);

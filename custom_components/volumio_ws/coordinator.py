@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from collections import deque
 from typing import Any, Callable
+from urllib.parse import quote
 
 import aiohttp
 from homeassistant.core import HomeAssistant, callback
@@ -36,7 +38,7 @@ from .const import (
     WS_GET_COLLECTION_STATS,
     WS_MUSIC_EVENTS,
     WS_BROWSE_LIBRARY,
-    WS_SEARCH,
+    WS_PLAY_EVENTS,
     WS_PUSH_COLLECTION_STATS,
     WS_PUSH_STATE,
     WS_PUSH_QUEUE,
@@ -44,6 +46,7 @@ from .const import (
     WS_PUSH_BROWSE_SOURCES,
     WS_PUSH_LIST_PLAYLIST,
     WS_PUSH_MULTI_ROOM,
+    WS_PUSH_TOAST,
 )
 from .transport import EIO3Transport
 
@@ -51,11 +54,11 @@ _LOGGER = logging.getLogger(__name__)
 
 # Is Volumio's MPD plugin up (see _watch_start)? Seconds.
 START_ASK = 1.0  # "not yet": asked again after this
-START_SILENT = 3.0  # no answer: asked again after this
-START_SILENT_MAX = 7  # never an answer, this often: this Volumio can't say; don't hold requests
+START_SILENT = 21.0  # no answer: this Volumio can't say; requests aren't held any longer
 START_WAIT = 30.0  # a request waits this long at most; it is then not sent
 
 LIST_ANSWER = 60.0  # browse / search: Volumio waits for its slowest source
+MAX_SEARCH = 4 * 1024 * 1024  # bytes of a search answer; as much as a socket message may have
 
 
 class VolumioWebSocketCoordinator:
@@ -97,16 +100,17 @@ class VolumioWebSocketCoordinator:
         # _on_push_browse_library).
         self._pending_responses: dict[str, "deque[asyncio.Future]"] = {}
 
-        # See async_browse and async_search.
+        # See async_browse.
         self._browse_ref = 0
         self._browse_waiting: dict[str, asyncio.Future] = {}
-        self._search_lock = asyncio.Lock()
+        self._ref_seen = False  # this Volumio returns it
 
         # This connection: True once WS_MUSIC_EVENTS may be sent, False when
         # it ended before that.
         self._started: asyncio.Future[bool] | None = None
         self._start_answer: asyncio.Future[Any] | None = None
         self._start_task: asyncio.Task | None = None
+        self._play_seq = 0  # WS_PLAY_EVENTS so far
 
         # Register event handlers on transport
         self._register_handlers()
@@ -124,6 +128,7 @@ class VolumioWebSocketCoordinator:
         self._transport.on(WS_PUSH_BROWSE_LIBRARY, self._on_push_browse_library)
         self._transport.on("pushMethod", self._on_push_method)
         self._transport.on(WS_PUSH_COLLECTION_STATS, self._on_push_collection_stats)
+        self._transport.on(WS_PUSH_TOAST, self._on_push_toast)
 
     # ── Transport event handlers ─────────────────────────────────────
 
@@ -146,20 +151,16 @@ class VolumioWebSocketCoordinator:
         getMyCollectionStats is the one question about MPD that is safe at any
         time: Volumio answers "" until its MPD connection is up, then counts.
         """
-        not_yet = False
-        silent = 0
-        while not_yet or silent < START_SILENT_MAX:
+        while True:
             self._start_answer = self.hass.loop.create_future()
             if not await self._transport.emit(WS_GET_COLLECTION_STATS):
                 return
             try:
                 answer = await asyncio.wait_for(self._start_answer, START_SILENT)
             except asyncio.TimeoutError:
-                silent += 1
-                continue
+                break
             if answer != "":
                 break
-            not_yet = True
             await asyncio.sleep(START_ASK)
         if not started.done():
             started.set_result(True)
@@ -244,24 +245,31 @@ class VolumioWebSocketCoordinator:
     def _on_push_browse_library(self, data: Any) -> None:
         """Handle browse library response for request/reply pattern.
 
-        Volumio sends pushBrowseLibrary in response to BOTH browseLibrary
-        and search emits. Search responses carry
-        navigation.isSearchResult=true, browse responses the request's ref
-        (see async_browse).
+        The answer carries the request's ref (see async_browse). Volumio
+        also sends lists nobody asked for, without one (after a favourite or
+        a playlist song was removed).
         """
-        nav = data.get("navigation") if isinstance(data, dict) else None
-        is_search = (
-            bool(nav.get("isSearchResult")) if isinstance(nav, dict) else False
-        )
-        if is_search:
-            self._resolve_pending("browseLibrary:search", data)
-            return
         ref = data.pop("ref", None) if isinstance(data, dict) else None
-        if ref is None:  # a Volumio that doesn't return it: the oldest
+        if ref is not None:
+            self._ref_seen = True
+        elif not self._ref_seen:  # a Volumio that doesn't return it: the oldest
             ref = next(iter(self._browse_waiting), None)
         future = self._browse_waiting.get(ref)
         if future and not future.done():
             future.set_result(data)
+
+    def _on_push_toast(self, data: Any) -> None:
+        """Handle pushToastMessage event.
+
+        A list Volumio can't open is only answered with an error message to
+        every client, without saying which.
+        """
+        if not isinstance(data, dict) or data.get("type") != "error":
+            return
+        if len(self._browse_waiting) == 1:
+            [future] = self._browse_waiting.values()
+            if not future.done():
+                future.set_result(None)
 
     def _on_push_method(self, data: Any) -> None:
         """Handle callMethod response."""
@@ -412,9 +420,14 @@ class VolumioWebSocketCoordinator:
             send failed. Mutation methods use this to surface failures to
             callers rather than silently dropping commands.
         """
-        if event in WS_MUSIC_EVENTS and not await self._await_started():
-            _LOGGER.warning("Not sent, Volumio isn't ready: %s", event)
-            return False
+        if event in WS_MUSIC_EVENTS and not (self._started and self._started.done()):
+            self._play_seq += event in WS_PLAY_EVENTS
+            play = self._play_seq
+            if not await self._await_started():
+                _LOGGER.warning("Not sent, Volumio isn't ready: %s", event)
+                return False
+            if event in WS_PLAY_EVENTS and play != self._play_seq:
+                return False
         return await self._transport.emit(event, data)
 
     async def async_emit_and_wait(
@@ -444,24 +457,19 @@ class VolumioWebSocketCoordinator:
         queue = self._pending_responses.setdefault(key, deque())
         queue.append(future)
 
+        sent = await self.async_emit(event, data)
+        if not sent:
+            # Transport refused to send — roll back the pending future.
+            self._discard_pending(key, future)
+            return None
+
         try:
-            if not await self.async_emit(event, data):
-                # Transport refused to send — roll back the pending future.
-                self._discard_pending(key, future)
-                return None
             return await asyncio.wait_for(future, timeout=timeout)
         except asyncio.TimeoutError:
             # Remove THIS future (FIFO order may have other live waiters).
             self._discard_pending(key, future)
             _LOGGER.warning("Timeout waiting for response to %s", event)
-            if event == WS_SEARCH:
-                self._transport.reconnect()
             return None
-        except asyncio.CancelledError:
-            self._discard_pending(key, future)
-            if event == WS_SEARCH:
-                self._transport.reconnect()
-            raise
 
     def _discard_pending(
         self, key: str, future: asyncio.Future
@@ -489,7 +497,7 @@ class VolumioWebSocketCoordinator:
         ref = str(self._browse_ref)
         future = self._browse_waiting[ref] = self.hass.loop.create_future()
         try:
-            data = {"uri": uri, "ref": ref} if uri else {"ref": ref}
+            data = {"uri": uri, "ref": ref}
             if not await self.async_emit(WS_BROWSE_LIBRARY, data):
                 return None
             return await asyncio.wait_for(future, LIST_ANSWER)
@@ -518,16 +526,30 @@ class VolumioWebSocketCoordinator:
     async def async_search(self, query: str) -> dict[str, Any] | None:
         """Search the library. None when no answer came.
 
-        The answers don't say which search they belong to: one is out at a
-        time, and one that is given up takes its connection with it.
+        Over REST: the same search, but on the socket the answers don't say
+        which request they belong to, and all users share it.
         """
-        async with self._search_lock:
-            return await self.async_emit_and_wait(
-                WS_SEARCH,
-                {"value": query},
-                response_key="browseLibrary:search",
-                timeout=LIST_ANSWER,
-            )
+        if not await self._await_started():
+            return None
+        session = async_get_clientsession(self.hass)
+        try:
+            async with session.get(
+                f"{self.base_url}/api/v1/search",
+                params={"query": quote(query, safe="")},  # Volumio decodes it twice
+                headers={"Accept-Encoding": "identity"},
+                allow_redirects=False,
+                timeout=aiohttp.ClientTimeout(total=LIST_ANSWER),
+            ) as resp:
+                body = bytearray()
+                while len(body) <= MAX_SEARCH and (chunk := await resp.content.read(65536)):
+                    body += chunk
+                if resp.status != 200 or len(body) > MAX_SEARCH:
+                    raise ValueError(f"HTTP {resp.status}, {len(body)} bytes")
+            result = json.loads(body)
+        except (asyncio.TimeoutError, aiohttp.ClientError, ValueError) as err:
+            _LOGGER.warning("Search failed: %s", err or type(err).__name__)
+            return None
+        return result if isinstance(result, dict) and "navigation" in result else None
 
     # ── Queue methods ─────────────────────────────────────────────────
 

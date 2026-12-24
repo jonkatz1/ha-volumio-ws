@@ -435,10 +435,6 @@ class EIO3Transport:
 
     # ── Reconnection ─────────────────────────────────────────────────
 
-    def reconnect(self) -> None:
-        """Replace the connection: an answer still to come on it isn't wanted."""
-        self._handle_connection_lost()
-
     def _handle_connection_lost(self) -> None:
         """Handle unexpected connection loss — start reconnect loop."""
         if self._shutting_down:

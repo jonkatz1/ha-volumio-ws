@@ -985,9 +985,11 @@ class VolumioPanel extends LitElement {
 
   // ── Adapter Delegates ──────────────────────────────────────
 
-  /** Call a volumio_ws service via adapter. */
+  /** Call a volumio_ws service via adapter. Throws when a change wasn't sent to the player. */
   async _callService(service, data = {}) {
-    return await this._adapter.call(service, data);
+    const result = await this._adapter.call(service, data);
+    if (result?.response?.success === false) throw new Error(`${service} not sent`);
+    return result;
   }
 
   /**
@@ -1013,6 +1015,12 @@ class VolumioPanel extends LitElement {
     } finally {
       clearTimeout(slow);
     }
+  }
+
+  /** What `list` shows now is something else: the answer to an open request for it belongs nowhere. */
+  _dropList(list) {
+    this._listAsks[list] = (this._listAsks[list] || 0) + 1;
+    this._listNotes = { ...this._listNotes, [list]: "" };
   }
 
   /** The note for the list on screen, or "". */
@@ -1707,6 +1715,7 @@ class VolumioPanel extends LitElement {
           this._browseTo(sourceUri, source || "Browse");
         } else if (this._browseStack.length === 0) {
           // Reset to source grid
+          this._dropList("browse");
           this._activeSourceUri = "";
           this._browseItems = [];
         }
@@ -1896,6 +1905,7 @@ class VolumioPanel extends LitElement {
       this._loadBrowseItems(parent.uri);
     } else if (this._browseStack.length === 1) {
       // Back to source grid
+      this._dropList("browse");
       this._browseStack = [];
       this._browseItems = [];
       this._activeSourceUri = "";
@@ -2017,6 +2027,7 @@ class VolumioPanel extends LitElement {
   }
 
   async _browseToArtist(uri, name, service) {
+    this._dropList("browse");
     this._browseLoading = true;
     try {
       // If using fallback globalUriArtist and we know the service,
@@ -2162,6 +2173,8 @@ class VolumioPanel extends LitElement {
       uri: uri || "",
       service: service || "",
     };
+    this._dropList("browse");
+    this._browseLoading = false;
     this._browseItems = [];
     if (searchTrail !== undefined) {
       this._searchTrail = searchTrail;
@@ -2351,6 +2364,8 @@ class VolumioPanel extends LitElement {
     this._browseLoading = true;
     this._browseItems = [];
     const view = this._activeView;
+    const stack = this._browseStack;
+    const query = this._searchQuery;
 
     try {
       const result = await this._askList("browse", "browse", { uri });
@@ -2375,8 +2390,10 @@ class VolumioPanel extends LitElement {
             !!info.artist &&
             items.length > 0 &&
             items.every((it) => it && it.type === "song")));
-      // (not when the user left for another view meanwhile)
-      if (looksLikeAlbum && this._activeView === view && view !== "now-playing") {
+      // Only where it was asked: not over a view or a search the user opened meanwhile.
+      const stayed =
+        this._activeView === view && view !== "now-playing" && this._browseStack === stack && this._searchQuery === query;
+      if (looksLikeAlbum && stayed) {
         // Resolve info.albumart against volumio_url. The album-detail
         // component renders <img src="${albumArt}"> directly — for raw
         // /albumart?... paths we must produce an absolute URL.
@@ -2832,6 +2849,7 @@ class VolumioPanel extends LitElement {
       }
     } catch (err) {
       console.error("[volumio-panel] Track play failed:", err);
+      if (action === "add_to_queue") this._showToast("Failed to add to queue");
     }
   }
 
@@ -3589,8 +3607,7 @@ class VolumioPanel extends LitElement {
     if (!this._adapter.ready) return;
     try {
       const result = await this._adapter.call("favorites_list");
-      if (isMissed(result)) return;
-      const items = result?.response?.items || [];
+      const items = isMissed(result) ? this._favoritesCache : result.response?.items || [];
       this._favoritesCache = items;
       const s = this._adapter.getState();
       this._isFavorite = !!(s.uri && items.some((it) => it?.uri === s.uri));
