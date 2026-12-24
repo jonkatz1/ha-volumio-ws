@@ -518,7 +518,7 @@ test("the switch on Volumio's settings page: on for 10 minutes, off again, none 
   const saved = controller.commandRouter;
   controller.commandRouter = {
     ...saved,
-    pushToastMessage: (...a) => toasts.push(a[2]),
+    broadcastToastMessage: (...a) => toasts.push(a[2]),
     broadcastMessage: (m, c) => pushed.push([m, c]),
     getUIConfigOnPlugin: () => controller.getUIConfig(),
     i18nJson: () => createRequire(path.join(scratch, "index.js"))("kew").resolve(JSON.parse(fs.readFileSync(path.join(scratch, "UIConfig.json"), "utf8"))),
@@ -538,13 +538,51 @@ test("the switch on Volumio's settings page: on for 10 minutes, off again, none 
     assert.equal(button.description, "Linking is allowed for 10 more minutes.");
     await controller.toggleLinking();
     assert.equal(controller.linkWindow.secondsLeft({ state: "idle" }), 0);
-    assert.equal(toasts.length, 2);
+    assert.deepEqual(toasts, ["Linking to LitGUI Cloud is open for 10 minutes.", "Linking is off."]);
+    controller.commandRouter.broadcastToastMessage = () => { throw new Error("no toasts"); };
+    await controller.toggleLinking();
+    assert.ok(controller.linkWindow.secondsLeft({ state: "idle" }) > 590, "on, message or not");
     setStatus("running");
     const linked = await section();
     assert.deepEqual(linked.content, []);
     assert.match(linked.description, /This player is linked/);
   } finally {
     controller.commandRouter = saved;
+    controller.linkWindow.open();
+    setStatus(null);
+  }
+});
+
+test("every open Volumio page is told once when a code has linked the player, and only then", async () => {
+  const toasts = [];
+  const saved = controller.commandRouter;
+  const pollMs = controller.linkPollMs;
+  const ticks = () => new Promise((r) => setTimeout(r, 150));
+  controller.commandRouter = { ...saved, broadcastToastMessage: (...a) => toasts.push(a) };
+  controller.linkPollMs = 10;
+  try {
+    setStatus("running"); // linked already, as after a restart
+    await ticks();
+    assert.deepEqual(toasts, []);
+    for (const broken of [false, true]) {
+      setStatus("idle");
+      if (broken) controller.commandRouter.broadcastToastMessage = () => { throw new Error("no toasts"); };
+      controller.linkWindow.open();
+      assert.equal((await pairCode('{"code":"ABCD1234"}')).status, 200);
+      fs.rmSync(path.join(pairDir, "code"));
+      setStatus("claiming");
+      await ticks();
+      assert.equal(toasts.length, broken ? 1 : 0);
+      setStatus("waiting-tunnel");
+      await ticks();
+      setStatus("running");
+      await ticks();
+      assert.deepEqual(toasts, [["success", "LitGUI", "This player is now linked to a LitGUI account."]]);
+    }
+    assert.equal((await request({ urlPath: "/api/cloud", host: "localhost" })).status, 200);
+  } finally {
+    controller.commandRouter = saved;
+    controller.linkPollMs = pollMs;
     controller.linkWindow.open();
     setStatus(null);
   }

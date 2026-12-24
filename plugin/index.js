@@ -33,7 +33,7 @@ var crypto = require('crypto');
 var net = require('net');
 var os = require('os');
 var TapHandler = require('./tap-command.js').TapHandler;
-var LinkWindow = require('./link-window.js').LinkWindow;
+var linking = require('./link-window.js');
 
 var DEFAULT_PORT = 7777;
 // T70-T round 5: Volumio's POST /api/v1/pluginEndpoint {endpoint: TAP_ENDPOINT, data} reaches
@@ -150,8 +150,10 @@ function ControllerLitGUI(context) {
   this.statusFile = STATUS_FILE;
   this.pairDir = PAIR_DIR;
   this.apiBaseFile = API_BASE_FILE;
-  this.linkWindow = new LinkWindow();
+  this.linkWindow = new linking.LinkWindow();
   this.pairKey = null;
+  this.linkPollMs = 2000;
+  this.linkPoll = null;
   // T70-T round 5: device-checked player taps (tap-command.js), one handler for both paths.
   var logger = this.logger;
   this.taps = new TapHandler({
@@ -314,11 +316,35 @@ ControllerLitGUI.prototype.toggleLinking = function () {
   var open = self.linkWindow.secondsLeft(self._readStatus()) > 0;
   if (open) self.linkWindow.close();
   else self.linkWindow.open();
-  self.commandRouter.pushToastMessage('success', 'LitGUI',
-    self._text(open ? 'LINKING_NOW_OFF' : 'LINKING_NOW_ON'));
+  self._tellEveryone(open ? 'LINKING_NOW_OFF' : 'LINKING_NOW_ON');
   return self.commandRouter.getUIConfigOnPlugin('user_interface', 'litgui', {}).then(function (config) {
     self.commandRouter.broadcastMessage('pushUiConfig', config);
   });
+};
+
+// A short message on every open Volumio page, so linking never goes unnoticed. Linking doesn't depend on it.
+ControllerLitGUI.prototype._tellEveryone = function (key) {
+  try {
+    this.commandRouter.broadcastToastMessage('success', 'LitGUI', this._text(key));
+  } catch (e) {
+    this.logger.warn('[LitGUI] Could not show a message: ' + (e && e.message));
+  }
+};
+
+// After the page handed over a code: tell every page once the service reports the link. For an hour
+// at most; only a code starts it, so a restart of a linked player says nothing.
+ControllerLitGUI.prototype._announceLink = function () {
+  var self = this;
+  var end = Date.now() + 3600 * 1000;
+  clearInterval(self.linkPoll);
+  self.linkPoll = setInterval(function () {
+    var status = self._readStatus();
+    var linked = status && linking.LINKED[status.state];
+    if (!linked && Date.now() < end) return;
+    clearInterval(self.linkPoll);
+    if (linked) self._tellEveryone('NOW_LINKED');
+  }, self.linkPollMs);
+  self.linkPoll.unref();
 };
 
 ControllerLitGUI.prototype._text = function (key) {
@@ -486,6 +512,7 @@ ControllerLitGUI.prototype._startExpress = function () {
       self.logger.warn('[LitGUI] Could not write pairing code (' + ((e && e.code) || 'unknown error') + ')');
       return res.status(500).json({ error: 'could not write pairing code' });
     }
+    self._announceLink();
     res.status(200).json({ accepted: true });
   });
 
@@ -562,6 +589,8 @@ ControllerLitGUI.prototype._startExpress = function () {
 
 ControllerLitGUI.prototype.onStop = function () {
   var self = this;
+
+  clearInterval(self.linkPoll);
 
   // Close the Express server so the port is freed and the plugin can be
   // cleanly restarted. Guarded — onStop must resolve even if Express
@@ -665,8 +694,7 @@ ControllerLitGUI.prototype._fillLinkingSection = function (section) {
   var status = this._readStatus();
   var state = status && status.state;
   if (state !== 'idle' && state !== 'error') {
-    var linked = state === 'running' || state === 'waiting-tunnel' || state === 'lapsed';
-    section.description = this._text(linked ? 'LINKING_LINKED' : 'LINKING_NOT_NOW');
+    section.description = this._text(linking.LINKED[state] ? 'LINKING_LINKED' : 'LINKING_NOT_NOW');
     return;
   }
   var minutes = Math.ceil(this.linkWindow.secondsLeft(status) / 60);

@@ -66,4 +66,4 @@ LinkWindow.prototype._installerUntil = function () {
   }
 };
 
-module.exports = { LinkWindow: LinkWindow };
+module.exports = { LinkWindow: LinkWindow, LINKED: LINKED };
