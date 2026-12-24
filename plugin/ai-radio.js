@@ -1590,6 +1590,20 @@ function notQueued(items, s, versions) {
   return items.filter(function (c) { return !isQueued(c, keys); });
 }
 
+/** Where `s`'s queue holds the candidates, one entry each (the last one), in queue order; never at `except`. */
+function entriesOf(items, s, except, versions) {
+  var keys = s.queue.map(function (q) { return queueKeys({ queue: [q] }, versions); });
+  var at = [];
+  items.forEach(function (c) {
+    for (var i = keys.length - 1; i >= 0; i--) {
+      if (i === except || at.indexOf(i) !== -1 || !isQueued(c, keys[i])) continue;
+      at.push(i);
+      return;
+    }
+  });
+  return at.sort(function (a, b) { return a - b; });
+}
+
 /**
  * What putting `key` next leads to, with `left` rows after it and `counts` (rows per key, this one
  * included): how many neighbours must share a key from here on, and how long one key's run gets.
@@ -1840,6 +1854,22 @@ AiRadio.prototype._place = function (op) {
     var replace = op.choice === 'replace';
     var stays = replace ? { queue: s.current === -1 ? [] : [s.queue[s.current]] } : s;
     var items = spread(notQueued(job.items, stays, job.versions));
+    var clearBy = self.mono() + CLEAR_MS;
+    // Every song of the card is queued (an earlier slow add landed): those entries are the list.
+    // Volumio wouldn't add them again either when they are the end of the queue.
+    if (op.choice !== 'playnow' && !notQueued(job.items, s, job.versions).length) {
+      var kept = entriesOf(replace ? items : job.items, s, replace ? s.current : -1, job.versions);
+      if (!replace) {
+        job.added = 0;
+        job.at = kept[0];
+        self._endJob(job, 'placed');
+        self.log('[LitGUI] ai-build already queued job=' + job.id);
+        return { job: self._publicJob(job) };
+      }
+      self.rev++;
+      return self._clearAndEnd(job, kept.map(function (i) { return s.queue[i]; }),
+        self.volumio.queueItems().filter(function (q, i) { return kept.indexOf(i) === -1; }), clearBy, true);
+    }
     // P13: the queue gets the bounded full metadata (only the model saw clipped text), so later
     // queue comparisons key the same way the candidates did
     var list = items.map(function (c) {
@@ -1851,7 +1881,6 @@ AiRadio.prototype._place = function (op) {
     // P11: additions are counted against the queue as it was before the call (Play now replaces it)
     var before = op.choice === 'playnow' ? [] : s.queue;
     var old = op.choice === 'playnow' ? null : self.volumio.queueItems(); // the queue the user saw: nothing added later
-    var clearBy = self.mono() + CLEAR_MS;
     self.rev++;
     var call;
     try {
@@ -1873,17 +1902,12 @@ AiRadio.prototype._place = function (op) {
         fail('queue_failed');
       }
       if (r.confirmed < list.length) self.log('[LitGUI] ai-build unresolved job=' + job.id + ' n=' + (list.length - r.confirmed));
-      return Promise.resolve(!replace || self._clearOld(list, old, clearBy)).then(function (cleared) {
-        self.lastSnapshot = null;
-        var here = null;
-        try { if (old) here = newPicks(list, self.volumio.newItems(old)); } catch (e) {}
-        // only what the authoritative queue shows (§5.4); the clear can have waited, so what is there now
-        job.added = replace && here ? here.n : r.confirmed;
-        if (here && here.n) job.at = here.at;
-        self._endJob(job, 'placed', cleared ? undefined : 'not_cleared');
-        self.log('[LitGUI] ai-build placed job=' + job.id + ' n=' + job.added + ' choice=' + op.choice + (cleared ? '' : ' (not cleared)'));
-        return { job: self._publicJob(job) };
-      });
+      if (replace) return self._clearAndEnd(job, list, old, clearBy, false);
+      try { if (old) job.at = newPicks(list, self.volumio.newItems(old)).at; } catch (e) {}
+      job.added = r.confirmed; // only what the authoritative queue shows (§5.4)
+      self._endJob(job, 'placed');
+      self.log('[LitGUI] ai-build placed job=' + job.id + ' n=' + job.added + ' choice=' + op.choice);
+      return { job: self._publicJob(job) };
     });
   };
   // §9.5: one promise chain per device for every AI commit.
@@ -2020,6 +2044,24 @@ AiRadio.prototype._clearOld = function (list, old, until) {
       self.setTimer(check, CONFIRM_POLL_MS);
     };
     self.setTimer(check, CONFIRM_POLL_MS);
+  });
+};
+
+/**
+ * Clear and add's second half: clears, and ends the job with what the queue shows then (§5.4; the clear
+ * can have waited). `present`: the list was in the queue before, so a cleared one counts as 0 added.
+ */
+AiRadio.prototype._clearAndEnd = function (job, list, old, until, present) {
+  var self = this;
+  return this._clearOld(list, old, until).then(function (cleared) {
+    self.lastSnapshot = null;
+    var here = { n: 0, at: undefined };
+    try { here = newPicks(list, self.volumio.newItems(old)); } catch (e) {}
+    job.added = present && cleared ? 0 : here.n;
+    job.at = here.at;
+    self._endJob(job, 'placed', cleared ? undefined : 'not_cleared');
+    self.log('[LitGUI] ai-build placed job=' + job.id + ' n=' + here.n + ' choice=replace' + (present ? ' (already queued)' : '') + (cleared ? '' : ' (not cleared)'));
+    return { job: self._publicJob(job) };
   });
 };
 

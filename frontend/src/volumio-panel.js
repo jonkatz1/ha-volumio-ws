@@ -16,7 +16,7 @@ import { formatClock, resolveArt } from "./utils/format-utils.js";
 import { HISTORY_KEY, appHistoryKey, safeGet, safeSet, safeRemove } from "./utils/storage-utils.js";
 import { createAdapter } from "./adapters/index.js";
 import { pairErrorMessage } from "./utils/cloud-labels.js";
-import { siteOrigin } from "./utils/ai-flow.js";
+import { COPY, siteOrigin } from "./utils/ai-flow.js";
 import { attachPullToRefresh } from "./utils/pull-refresh.js";
 import { APP_VERSION } from "./version.js";
 import "./components/litgui-icon.js";
@@ -1609,14 +1609,16 @@ class VolumioPanel extends LitElement {
    */
   _onAiPlaced(e) {
     const { added, count, at } = e.detail;
-    this._showToast(added < count
+    this._showToast(!added
+      ? COPY.alreadyQueued
+      : added < count
       ? `Added ${added} of ${count} songs to the queue`
       : `Added ${added} song${added === 1 ? "" : "s"} to the queue`);
     if (!this._aiOpen) return;
     this._aiOpen = false;
     this._showQueue = true;
-    // The plugin says where the first new song is (an older one doesn't: then they are the last ones). The pushed queue can arrive after the answer, and Clear and
-    // add pushes twice: until this expires every queue that comes in is scrolled once.
+    // The plugin says where the first new song is (an older one doesn't: then they are the last ones).
+    // The pushed queue can arrive after the answer, and Clear and add pushes twice: until this expires every queue that comes in is scrolled once.
     const scroll = { added, at, queue: null, focused: false };
     this._queueScroll = scroll;
     setTimeout(() => { if (this._queueScroll === scroll) this._queueScroll = null; }, 3000);

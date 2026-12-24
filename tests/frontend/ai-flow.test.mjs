@@ -208,6 +208,9 @@ test("Add while the player still loads the earlier list -> refused with its own 
   assert.equal(v.uris().length, 12);
   await s.place("append");
   assert.deepEqual([s.view, s.message], ["ready", COPY.queueChanged]);
+  await s.place("append");
+  assert.deepEqual([s.view, s.placed, s.at], ["form", [0, 0], 2], "the same list: it is there already");
+  assert.equal(v.uris().length, 12);
 }));
 
 test("the sheet closed while the add runs: how it ended comes as a message; a full add stays the add it is", withEnv(async (env) => {

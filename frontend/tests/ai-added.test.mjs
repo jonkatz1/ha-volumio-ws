@@ -61,6 +61,15 @@ test("AI add: someone else's songs after the new ones -> still scrolled to the f
   assert.equal(p.list.scrollTop, ROW);
 });
 
+test("AI add: everything was in the queue already -> it opens there, and the toast says so", () => {
+  const p = panel({ _queue: songs(30) });
+  p._onAiPlaced(placed(0, 0, 4));
+  p._scrollToAdded();
+  assert.equal(p._showQueue, true);
+  assert.equal(p.list.scrollTop, 4 * ROW);
+  assert.equal(p._toastMessage, "Already in the queue");
+});
+
 test("AI add: the new queue arrives after the answer -> scrolled again; the user's own scrolling is left alone", () => {
   const p = panel({ _queue: songs(15) });
   p._onAiPlaced(placed(10));

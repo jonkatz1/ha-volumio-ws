@@ -75,6 +75,7 @@ export const COPY = {
   gone: "This playlist is no longer available. Build it again.",
   replaceHint: "Clear and add removes the other songs from the queue and keeps the one that is playing.",
   replaceFailed: "The tracks aren't in the queue yet, so it wasn't cleared. Check the queue before building again.",
+  alreadyQueued: "Already in the queue",
   stillAdding: "The player is still adding the earlier tracks. Wait up to a minute, then choose again.",
   stale: "Something changed on this player. Check and try again.",
   cleared: "AI history cleared.",
@@ -141,7 +142,7 @@ function placedCopy(job) {
     if (!job.added) return "The new tracks aren't in the queue any more, so it wasn't cleared.";
     return `The queue has ${job.added} of the new tracks. It wasn't cleared: the songs from before are still in it.`;
   }
-  return `Added ${job.added} tracks to the queue.`;
+  return job.added ? `Added ${job.added} tracks to the queue.` : COPY.alreadyQueued;
 }
 
 const LIVE = new Set(["planning", "searching", "choosing"]);
@@ -213,7 +214,8 @@ export function uncertainApplied(op, expect, gens) {
 /**
  * One AI sheet. `request(body)` -> Promise<{status, body}>; `setTimer(fn, ms)` / `clearTimer`;
  * `onChange()` after every state change; `onPlaced(added, count, at)` when this sheet's own Add
- * put `added` of the card's `count` tracks in the queue, the first at position `at` (never for a placement it only reads about in
+ * put `added` of the card's `count` tracks in the queue, the first at position `at` (0: they were there
+ * already; never for a placement it only reads about in
  * status); `onMissed(message)` for how its own Add or Discard ended when the sheet was closed
  * meanwhile. State:
  *   view: loading | unavailable | disclosure | form | progress | ready | checking

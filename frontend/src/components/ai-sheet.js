@@ -168,7 +168,7 @@ class LitguiAiSheet extends LitElement {
         const r = s.status.job.ready;
         return html`
           <div class="ready">
-            <p class="count">${r.count} tracks ready</p>
+            <p class="count">${r.count ? `${r.count} tracks ready` : COPY.alreadyQueued}</p>
             <div class="actions">
               <button class="primary" ?disabled=${s.busy} @click=${() => s.place("append")}>Add to queue</button>
               ${s.canReplace ? html`<button aria-describedby="replace-hint" ?disabled=${s.busy} @click=${() => s.place("replace")}>Clear and add</button>` : ""}
