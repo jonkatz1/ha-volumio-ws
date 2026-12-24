@@ -1079,6 +1079,68 @@ test("years: they never cost a candidate, and the request stays within its cap",
   assert.ok(dated > 0 && bytes() <= 20480 - 1024, `${dated} ${bytes()}`);
 }));
 
+// ── artist queries ────────────────────────────────────────────────────────────
+
+/** What the Build of a plan with these queries found: the candidates' artists, the albums opened, the searches. */
+async function gathered(env, queries, results) {
+  env.stepScript.plan = { status: 200, body: { title: "x", queries } };
+  await yearsFor(env, results);
+  return { artists: env.steps[1].body.candidates.map((c) => c.a), albums: env.v.browses.slice(1), searches: env.v.searches.length };
+}
+const by = (artist, n) => Array.from({ length: n }, () => songOf("qobuz", artist, "Album"));
+
+test("artist queries: only that artist's songs, and only an album of theirs is opened; a genre query as before", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const wrong = albumOf("qobuz", "Lamb of God", "Ashes"), right = albumOf("qobuz", "Lamb", "Fear of Fours");
+  const results = {
+    Lamb: answer(wrong, right, ...by("Lamb of God", 28), ...by("Lamb", 5)), // theirs come after the 25 a query keeps
+    [`browse:${wrong.uri}`]: answer(...by("Lamb of God", 3)), [`browse:${right.uri}`]: answer(...by("Lamb", 2), ...by("Various", 1)),
+  };
+  const a = await gathered(env, [{ q: "Lamb", kind: "artist" }], results);
+  assert.deepEqual([a.artists, a.albums, a.searches], [Array(7).fill("Lamb"), [right.uri], 1]);
+  const g = await gathered(env, [{ q: "Lamb", kind: "genre" }], results);
+  assert.deepEqual([g.artists, g.albums], [Array(25).fill("Lamb of God"), [wrong.uri]]);
+}));
+
+test("artist queries: no album of someone else is opened when the search has 5 of the artist's songs", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const x = await gathered(env, [{ q: "Zed Bias", kind: "artist" }], { "Zed Bias": answer(albumOf("qobuz", "Various Artists", "UK Garage"), ...by("Zed", 5), ...by("Zed Bias", 5)) });
+  assert.deepEqual([x.artists, x.albums], [Array(5).fill("Zed Bias"), []]);
+}));
+
+test("artist queries: with fewer than 5 different songs of the artist, everything is kept as for any query", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const other = albumOf("qobuz", "Various Artists", "UK Garage"), copy = { title: "Neighbourhood" };
+  const songs = [...by("Zed Bias", 3), songOf("qobuz", "Zed Bias", "A", copy), songOf("tidal", "Zed Bias", "A", copy), ...by("Alice In Chains", 3)];
+  const results = { "Zed Bias": answer(other, ...songs), [`browse:${other.uri}`]: answer(...by("Wookie", 2)) };
+  const a = await gathered(env, [{ q: "Zed Bias", kind: "artist" }], results);
+  assert.deepEqual(a, await gathered(env, [{ q: "Zed Bias", kind: "genre" }], results));
+  assert.deepEqual([a.artists.length, a.albums], [9, [other.uri]]);
+}));
+
+test("artist queries: which credits are the artist's", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  for (const [q, yes, no] of [
+    ["DJ EZ", ["DJ EZ", "dj ez & MC Kie", "Wookie (feat. DJ EZ)", "DJ EZ x Wookie"], ["Rob Base & DJ EZ Rock", "EZ"]],
+    ["Lamb", ["Lamb", "Wookie feat. Lamb", "Wookie, Lamb"], ["Lamb of God", "Annabel Lamb"]],
+    ["Queen", ["Queen", "The Queen", "Queen + Adam Lambert", "Queen/David Bowie"], ["Queens of the Stone Age", "Queen Latifah"]],
+    ["Florence and the Machine", ["Florence + The Machine", "Calvin Harris vs. Florence & The Machine"], ["Florence Welch", "Machine Head"]],
+    ["AC/DC", ["AC/DC", "ACDC"], ["AC", "DC Talk"]],
+    ["Beyonce", ["Beyoncé", "JAY-Z & Beyoncé"], ["Beyond"]],
+    ["Bill Evans", ["Bill Evans Trio", "Tony Bennett and Bill Evans"], ["Bill Evans Smith", "Gil Evans"]],
+    ["The Jimi Hendrix Experience", ["Jimi Hendrix"], ["Jimi Goodwin"]],
+    ["Earth, Wind & Fire", ["Earth, Wind and Fire", "Earth, Wind & Fire, The Emotions"], ["Fire"]],
+    ["周杰倫", ["周杰倫", "周杰倫 (Jay Chou)"], ["Jay Chou"]],
+  ]) {
+    const x = await gathered(env, [{ q, kind: "artist" }], { [q]: answer(...[...no, ...yes].flatMap((a) => by(a, 5))) });
+    assert.deepEqual(x.artists, yes.flatMap((a) => Array(5).fill(a)), q);
+  }
+}));
+
 test("plan queries: Hindi and Thai (combining marks) are searched; one that starts with a mark, or is only marks, is not", withEnv(async (env) => {
   env.start();
   await env.consent();
