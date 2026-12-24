@@ -856,6 +856,7 @@ test("want.versions: versions of a song stay separate candidates and picks; one 
   env.start();
   await env.consent();
   const song = (service, n, title) => ({ type: "song", service, title, artist: "Queen", album: "A", uri: service === "mpd" ? `music-library/q/${n}.flac` : `${service}://song/${n}` });
+  env.v.results["jazz four"] = { navigation: { lists: [] } }; // the picks are the first ones offered
   env.v.results["jazz one"] = { navigation: { lists: [{ items: [
     song("tidal", 1, "Radio Ga Ga"), song("tidal", 2, "Radio Ga Ga (Live at Wembley)"), song("qobuz", 3, "Radio Ga Ga - Live At Wembley"), song("tidal", 4, "Radio Ga Ga (Remastered 2011)"),
     song("tidal", 5, "Innuendo"), song("tidal", 6, "Innuendo (Live)"),
@@ -1240,9 +1241,28 @@ test("a title's search keeps its songs when eight artists' long ones fill the re
   assert.ok(x.artists.filter((a) => a === "Singer").length >= 3 && names.every((a) => x.artists.includes(a)), x.artists.join());
 }));
 
+test("artist queries: an artist the player writes in another script has songs in the request, whatever fills it", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const utada = { q: "Hikaru Utada", kind: "artist" }, hers = answer(...by("宇多田ヒカル", 9));
+  const many = async (kind, n, artist, songs) => {
+    const names = Array.from({ length: n }, (_, i) => artist(i));
+    return gathered(env, [...names.map((q) => ({ q, kind })), utada], { ...Object.fromEntries(names.map((a) => [a, answer(...songs(a))])), "Hikaru Utada": hers });
+  };
+  const bytes = await many("artist", 8, (i) => `${i} ${"漢".repeat(50)}`, (a) => Array.from({ length: 25 }, (_, i) => songOf("qobuz", a, "漢".repeat(60), { title: `${i} ${"漢".repeat(70)}` })));
+  const rows = await many("track", 9, (i) => `Title ${i}`, (a) => by(a, 25));
+  assert.ok(bytes.artists.length < 88 && rows.artists.length === 200, `the caps were reached: ${bytes.artists.length} ${rows.artists.length}`);
+  for (const x of [bytes, rows]) assert.ok(x.artists.filter((a) => a === "宇多田ヒカル").length >= 3, x.artists.join());
+}));
+
 test("a player read ends at its deadline though the answer keeps coming; the timer goes with the read", async () => {
   const http = require("node:http"), real = { get: http.get, set: globalThis.setTimeout, clear: globalThis.clearTimeout };
-  const timers = new Map(), server = http.createServer((req, res) => { res.write(" "); if (req.url === "/ok") res.end("{}"); });
+  let dropped;
+  const timers = new Map(), server = http.createServer((req, res) => {
+    if (req.url === "/503") { res.statusCode = 503; dropped = new Promise((ok) => res.on("close", () => ok("dropped"))); }
+    res.write(" ");
+    if (req.url === "/ok") res.end("{}");
+  });
   await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
   try {
     http.get = (o, fn) => real.get({ ...o, port: server.address().port }, fn);
@@ -1250,6 +1270,8 @@ test("a player read ends at its deadline though the answer keeps coming; the tim
     globalThis.clearTimeout = (t) => { timers.delete(t); real.clear(t); };
     assert.deepEqual(await localGet("/ok"), {});
     assert.equal(timers.size, 0);
+    await assert.rejects(localGet("/503"), /HTTP 503/);
+    assert.equal(await Promise.race([dropped, new Promise((ok) => real.set(ok, 2000, "still read"))]), "dropped");
     const slow = localGet("/slow");
     await new Promise((ok) => real.set(ok, 100));
     [...timers.values()][0]();

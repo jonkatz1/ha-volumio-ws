@@ -1493,20 +1493,27 @@ AiRadio.prototype._gatherQuery = function (job, pool, n, years) {
 
 /**
  * Fills `body.candidates`, up to CANDIDATES_MAX and PICK_BYTES_MAX, and returns id -> song. First a song of each
- * query in turn, so that none is cut off, up to the artists' share; then more of the other queries; then what
- * the searches with fewer than MIN_PICKS songs of their artist found by others: the player may write the name
- * differently. No candidate is left out for a year. What is left of the cap goes to more songs of the artists,
- * with their years. `queued` = the queue now.
+ * query in turn, so that none is cut off, up to the artists' share; then more of the other queries. A search with
+ * fewer than MIN_PICKS songs of its artist counts as one of those, and what it found by others follows its own: the
+ * player may write the name differently. No candidate is left out for a year. What is left of the cap goes to more
+ * songs of the artists, with their years. `queued` = the queue now.
  */
 SongPool.prototype.fill = function (body, years, queued) {
   var rows = body.candidates;
   var map = new Map();
   var size = Buffer.byteLength(JSON.stringify(body), 'utf8');
   var done = new Set();
-  var queries = this.queries;
-  var lists = this.lists;
-  var artists = lists.filter(function (l, i) { return queries[i].kind === 'artist'; });
-  var rest = lists.filter(function (l, i) { return queries[i].kind !== 'artist'; });
+  var others = this.others;
+  var artists = [];
+  var rest = [];
+  var asked = 0; // artist queries
+  this.lists.forEach(function (l, i) {
+    if (this.queries[i].kind !== 'artist') { rest.push(l); return; }
+    asked++;
+    var own = l.filter(function (e) { return !isQueued(e.c, queued); });
+    if (own.length < MIN_PICKS) rest.push(own.concat(others[i]));
+    else artists.push(l);
+  }, this);
   var admit = function (e, dated) {
     if (!e || done.has(e) || rows.length >= CANDIDATES_MAX || isQueued(e.c, queued)) return;
     var c = e.c;
@@ -1524,12 +1531,9 @@ SongPool.prototype.fill = function (body, years, queued) {
   var inTurn = function (lists, from, to, dated) {
     for (var k = from; k < to; k++) lists.forEach(function (l) { admit(l[k], dated); });
   };
-  var share = Math.min(PER_QUERY_MAX, Math.floor(ARTIST_SHARE / Math.max(1, artists.length)));
+  var share = Math.min(PER_QUERY_MAX, Math.floor(ARTIST_SHARE / Math.max(1, asked)));
   inTurn(artists.concat(rest), 0, share, false);
-  inTurn(rest, share, PER_QUERY_MAX, false);
-  inTurn(this.others.filter(function (l, i) {
-    return lists[i].filter(function (e) { return !isQueued(e.c, queued); }).length < MIN_PICKS;
-  }), 0, PER_QUERY_MAX, false);
+  inTurn(rest, share, PER_QUERY_MAX + MIN_PICKS, false);
   rows.forEach(function (row) {
     if (row.y !== undefined || size + YEAR_BYTES > PICK_BYTES_MAX) return;
     var y = songYear(map.get(row.id), years);
@@ -1999,7 +2003,7 @@ function localGet(pathAndQuery) {
   var timer;
   return new Promise(function (resolve, reject) {
     var req = http.get({ host: '127.0.0.1', port: 3000, path: pathAndQuery, timeout: 8000, headers: { Accept: 'application/json' } }, function (res) {
-      if (res.statusCode !== 200) { res.resume(); return reject(new Error('HTTP ' + res.statusCode)); }
+      if (res.statusCode !== 200) { reject(new Error('HTTP ' + res.statusCode)); req.destroy(); return; }
       readBounded(res, 4 * 1024 * 1024, function (err, text) {
         if (err) return reject(err);
         try { resolve(JSON.parse(text)); } catch (e) { reject(e); }
