@@ -6,7 +6,7 @@
 #
 #   ONE_LINER=<litgui-site>/install.sh [NODE=<node>] [NPM_CLI=<npm-cli.js>] bash tests/plugin/one-liner.test.sh
 # Volumio 3: Node 14.15.4 with npm 6.14.10; Volumio 4: Node 20.5.1 with npm 9.8.0.
-# Needs: git with the tag plugin-v0.1.1, unzip.
+# Needs: git with the tag plugin-v0.1.1, unzip, flock (or perl).
 set -u
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 : "${ONE_LINER:?set ONE_LINER to install.sh of litgui-site}"
@@ -43,9 +43,14 @@ out="\$("$(command -v stat)" "\$@")" || exit
 if [ "\${LC_ALL:-}" != C ]; then out="\${out/regular file/reguläre Datei}"; fi
 printf '%s\n' "\$out"
 STAT
+# Git Bash has no flock; perl's is the same call on the same open file.
+command -v flock > /dev/null ||
+  printf '#!/bin/bash\nexec perl -e '"'"'open(my $f, ">&=", $ARGV[1]) or exit 2; exit(flock($f, 6) ? 0 : 1)'"'"' -- "$@"\n' > "$T/bin/flock"
 cat > "$T/bin/npm" << 'NPM'
 #!/bin/bash
 case "${NPM_BREAKS:-}" in
+  waits) (cd / && touch "$T/npm-runs" && until [ -e "$T/go" ]; do sleep 0.1; done); exec "$NODE" "$NPM_CLI" "$@" ;;
+  outlives) cd /; touch "$T/npm-runs"; until [ -e "$T/go" ]; do sleep 0.1; done ;;
   offline) exec "$NODE" "$NPM_CLI" "$@" --registry=http://127.0.0.1:1 --cache="$T/empty-cache" --fetch-retries=0 ;;
   halfway) "$NODE" "$NPM_CLI" "$@" > /dev/null 2>&1; rm -rf node_modules/express; echo "npm ERR! broke off" >&2; exit 1 ;;
   killed) "$NODE" "$NPM_CLI" "$@" > /dev/null 2>&1; rm -rf node_modules/express; kill -TERM "$ONE_LINER_PID"; exit 1 ;;
@@ -74,7 +79,7 @@ serves() {
       (function ask(){http.get("http://127.0.0.1:17777/",r=>end(r.statusCode===200?0:1)).on("error",()=>--left?setTimeout(ask,250):end(1));})();
     });' > /dev/null 2>&1)
 }
-no_leftovers() { [ "$(ls -A "$T/data")" = plugins ] && [ "$(ls -A "${P%/*}")" = litgui ]; }
+no_leftovers() { [ "$(ls -A "$T/data" | grep -vxF .litgui-installer.lock)" = plugins ] && [ "$(ls -A "${P%/*}")" = litgui ]; }
 fingerprint() { (cd "$P" && find . -type f | sort | xargs sha256sum | sha256sum); }
 
 echo "# $("$NODE" -v), npm $("$NODE" "$NPM_CLI" -v)"
@@ -112,6 +117,30 @@ mv "$P" "$T/data/.litgui-install.cutoff01/old"; mkdir "$T/data/.litgui-install.c
 run offline
 check "after a cut-off swap: 0.1.1 is back as it was, and runs" eval '[ "$(fingerprint)" = "$before" ] && serves'
 check "after a cut-off swap: nothing left over" no_leftovers
+echo "# two at once"
+rm -f "$T/npm-runs" "$T/go"
+PATH="$T/bin:$PATH" NPM_BREAKS=waits bash "$T/install.sh" > "$T/first.log" 2>&1 &
+first=$!
+until [ -e "$T/npm-runs" ]; do sleep 0.1; done
+staged="$(cd "$T/data" && find .litgui-install.* | sort)"
+run
+check "the second stops and says why" eval '[ "$RC" != 0 ] && grep -qxF "The LitGUI installer is already running on this player." "$T/out.log" && [ ! -s "$T/sudo.log" ]'
+check "the first one's files are untouched" eval '[ -n "$staged" ] && [ "$(cd "$T/data" && find .litgui-install.* | sort)" = "$staged" ] && [ "$(fingerprint)" = "$before" ]'
+touch "$T/go"; wait "$first"; FIRST_RC=$?
+check "the first finishes: 0.2.0 runs, nothing left over" eval '[ "$FIRST_RC" = 0 ] && [ "$(version)" = 0.2.0 ] && serves && no_leftovers'
+
+echo "# kill -9, with npm still running"
+rm -f "$T/npm-runs" "$T/go"
+PATH="$T/bin:$PATH" NPM_BREAKS=outlives bash "$T/install.sh" > "$T/first.log" 2>&1 &
+first=$!
+until [ -e "$T/npm-runs" ]; do sleep 0.1; done
+kill -KILL "$first"; wait "$first" 2> /dev/null
+check "its folder is left" test -n "$(ls -d "$T/data/.litgui-install."* 2> /dev/null)"
+run
+check "the next run isn't held up: 0.2.0 runs" eval '[ "$RC" = 0 ] && serves'
+touch "$T/go"
+check "and has cleared it" no_leftovers
+
 run
 check "update: exit 0, 0.2.0 runs" eval '[ "$RC" = 0 ] && [ "$(version)" = 0.2.0 ] && serves'
 check "update: nothing left over" no_leftovers
