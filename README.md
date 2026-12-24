@@ -16,7 +16,7 @@ It runs alongside the built-in integration (different domain: `volumio_ws`) so y
 
 Prefer to run LitGUI directly on your Volumio device, no Home Assistant required? The standalone plugin serves the same UI on its own port (`7777`), alongside Volumio's default interface. You can also set it as your default UI in Volumio's Appearance settings.
 
-Use at home works on **Volumio 3 and 4**, on any hardware. Remote access and the AI features need **Volumio 4**.
+Use at home works on **Volumio 3 and 4**, on any hardware. Remote access needs **Volumio 4**.
 
 **Install (available now):**
 
