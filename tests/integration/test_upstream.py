@@ -7,6 +7,7 @@ the addresses Home Assistant may fetch from. The module has no Home Assistant im
 from __future__ import annotations
 
 import asyncio
+import functools
 import gzip
 import importlib.util
 import pathlib
@@ -27,10 +28,16 @@ JPEG = b"\xff\xd8\xff\xe0" + b"j" * 100
 PNG = b"\x89PNG\r\n\x1a\n" + b"p" * 100
 SVG = b'<svg xmlns="http://www.w3.org/2000/svg"/>'
 PLAYER = "http://192.168.1.20:3000"
+fetch, fetch_json, fetch_picture, fetch_public_picture = (
+    functools.partial(f, player=PLAYER)
+    for f in (up.fetch, up.fetch_json, up.fetch_picture, up.fetch_public_picture)
+)
 
 
 class Server(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
+        up._reads.clear()  # a semaphore belongs to one event loop, and each test has its own
+        up._all_reads = asyncio.Semaphore(up.MAX_READS_TOTAL)
         self.reply = lambda request: web.Response(body=JPEG, content_type="image/jpeg")
         self.paths: list[str] = []
 
@@ -62,8 +69,8 @@ class Server(unittest.IsolatedAsyncioTestCase):
 class Fetch(Server):
     async def test_body_and_type_up_to_the_limit(self):
         self.reply = lambda r: web.Response(body=b"x" * 50, content_type="text/plain")
-        self.assertEqual(await up.fetch(self.session, self.base, 50), (b"x" * 50, "text/plain"))
-        await self.fails(up.fetch(self.session, self.base, 49), "too large")
+        self.assertEqual(await fetch(self.session, self.base, 50), (b"x" * 50, "text/plain"))
+        await self.fails(fetch(self.session, self.base, 49), "too large")
 
     async def test_a_reply_without_a_length_stops_at_the_limit(self):
         sent = 0
@@ -81,14 +88,14 @@ class Fetch(Server):
             return resp
 
         self.reply = endless
-        await self.fails(up.fetch(self.session, self.base, 100_000), "too large")
+        await self.fails(fetch(self.session, self.base, 100_000), "too large")
         self.assertLess(sent, 200, "the connection is dropped, not read to its end")
 
     async def test_a_compressed_reply_is_refused(self):
         self.reply = lambda r: web.Response(
             body=gzip.compress(b"0" * 1_000_000), headers={"Content-Encoding": "gzip"}
         )
-        await self.fails(up.fetch(self.session, self.base, 10_000), "encoded")
+        await self.fails(fetch(self.session, self.base, 10_000), "encoded")
 
     async def test_redirects_are_not_followed(self):
         for status in (301, 302, 307, 308):
@@ -96,7 +103,7 @@ class Fetch(Server):
             self.reply = lambda r: web.Response(status=status, headers={"Location": "/elsewhere"})
             for method, payload in (("GET", None), ("POST", {"a": 1})):
                 err = await self.fails(
-                    up.fetch(self.session, self.base + "/start", 100, method=method, payload=payload),
+                    fetch(self.session, self.base + "/start", 100, method=method, payload=payload),
                     f"HTTP {status}",
                 )
                 self.assertEqual(err.status, 502)
@@ -104,16 +111,16 @@ class Fetch(Server):
 
     async def test_errors_carry_the_status_to_answer(self):
         self.reply = lambda r: web.Response(status=404)
-        self.assertEqual((await self.fails(up.fetch(self.session, self.base, 9), "HTTP 404")).status, 404)
+        self.assertEqual((await self.fails(fetch(self.session, self.base, 9), "HTTP 404")).status, 404)
         await self.runner.cleanup()
-        self.assertEqual((await self.fails(up.fetch(self.session, self.base, 9), ".")).status, 502)
+        self.assertEqual((await self.fails(fetch(self.session, self.base, 9), ".")).status, 502)
 
     async def test_json(self):
         self.reply = lambda r: web.json_response({"a": [1]})
-        self.assertEqual(await up.fetch_json(self.session, self.base), {"a": [1]})
+        self.assertEqual(await fetch_json(self.session, self.base), {"a": [1]})
         for body in (b"<html>", b"\xff\xfe\xfd", b"[" * 200_000):
             self.reply = lambda r: web.Response(body=body, content_type="application/json")
-            await self.fails(up.fetch_json(self.session, self.base), "not JSON")
+            await self.fails(fetch_json(self.session, self.base), "not JSON")
 
     async def test_replies_that_never_begin_do_not_hold_up_the_others(self):
         """T49: Volumio's artist art can hang without sending anything."""
@@ -125,15 +132,39 @@ class Fetch(Server):
 
         self.reply = lambda r: hang(r) if r.path == "/hang" else web.Response(body=JPEG)
         hung = [
-            asyncio.create_task(up.fetch(self.session, self.base + "/hang", 100))
+            asyncio.create_task(fetch(self.session, self.base + "/hang", 100))
             for _ in range(up.MAX_READS * 3)
         ]
         while len(self.paths) < len(hung):
             await asyncio.sleep(0.01)
-        body, _ = await asyncio.wait_for(up.fetch(self.session, self.base, 1000), 2)
+        body, _ = await asyncio.wait_for(fetch(self.session, self.base, 1000), 2)
         self.assertEqual(body, JPEG)
         gate.set()
         await asyncio.gather(*hung)
+
+    async def test_a_player_whose_replies_stall_holds_up_only_itself(self):
+        gate = asyncio.Event()
+
+        async def stall(request):
+            resp = web.StreamResponse()
+            await resp.prepare(request)
+            await resp.write(b"x")
+            await gate.wait()
+            return resp
+
+        self.reply = lambda r: stall(r) if r.path == "/stall" else web.Response(body=JPEG)
+        stalled = [
+            asyncio.create_task(fetch(self.session, self.base + "/stall", 100))
+            for _ in range(up.MAX_READS_TOTAL)
+        ]
+        while len(self.paths) < len(stalled) or not up._reads[PLAYER].locked():
+            await asyncio.sleep(0.01)
+        body, _ = await asyncio.wait_for(
+            up.fetch(self.session, self.base, 1000, player="http://192.168.1.21:3000"), 2
+        )
+        self.assertEqual(body, JPEG)
+        gate.set()
+        await asyncio.gather(*stalled)
 
     async def test_few_replies_are_read_at_once(self):
         reading = peak = 0
@@ -150,8 +181,16 @@ class Fetch(Server):
                 reading -= 1
 
         with mock.patch.object(aiohttp.StreamReader, "read", read):
-            await asyncio.gather(*(up.fetch(self.session, self.base, 1000) for _ in range(20)))
-        self.assertEqual(peak, up.MAX_READS)
+            await asyncio.gather(*(fetch(self.session, self.base, 1000) for _ in range(20)))
+            self.assertEqual(peak, up.MAX_READS)
+            peak = 0
+            await asyncio.gather(
+                *(
+                    up.fetch(self.session, self.base, 1000, player=f"http://192.168.1.{i // 5}:3000")
+                    for i in range(60)
+                )
+            )
+        self.assertEqual(peak, up.MAX_READS_TOTAL)
 
 
 class Pictures(Server):
@@ -166,17 +205,17 @@ class Pictures(Server):
         ):
             for declared in ("image/jpeg", "binary/octet-stream", "text/html", "image/svg+xml"):
                 self.serve(body, declared)
-                self.assertEqual(await up.fetch_picture(self.session, self.base, allow_svg=True), (body, kind))
+                self.assertEqual(await fetch_picture(self.session, self.base, allow_svg=True), (body, kind))
 
     async def test_anything_else_is_refused(self):
         for declared in ("text/html", "image/jpeg", "application/xhtml+xml", "image/foo+xml"):
             self.serve(b"<html><body>hi</body></html>", declared)
-            await self.fails(up.fetch_picture(self.session, self.base, allow_svg=True), "not a picture")
+            await self.fails(fetch_picture(self.session, self.base, allow_svg=True), "not a picture")
 
     async def test_svg_only_where_it_is_allowed(self):
         self.serve(SVG, "image/svg+xml; charset=utf-8")
-        self.assertEqual(await up.fetch_picture(self.session, self.base, allow_svg=True), (SVG, "image/svg+xml"))
-        await self.fails(up.fetch_picture(self.session, self.base), "not a picture")
+        self.assertEqual(await fetch_picture(self.session, self.base, allow_svg=True), (SVG, "image/svg+xml"))
+        await self.fails(fetch_picture(self.session, self.base), "not a picture")
 
 
 class Sources(unittest.TestCase):
@@ -225,7 +264,7 @@ class PublicOnly(Server):
     async def test_a_name_on_the_home_network_is_never_contacted(self):
         for address in ("127.0.0.1", "192.168.1.1", "172.30.32.1", "::1", "::ffff:127.0.0.1"):
             with resolves_to(address):
-                await self.fails(up.fetch_public_picture(f"http://logos.example.com:{self.port}/a.jpg"), ".")
+                await self.fails(fetch_public_picture(f"http://logos.example.com:{self.port}/a.jpg"), ".")
         self.assertEqual(self.paths, [])
 
     async def test_only_the_public_addresses_of_a_name_are_used(self):
@@ -235,7 +274,7 @@ class PublicOnly(Server):
 
     async def test_a_public_picture_is_fetched(self):
         with resolves_to("127.0.0.1"), mock.patch.object(up, "_is_public", lambda a: True):
-            got = await up.fetch_public_picture(f"http://logos.example.com:{self.port}/a.jpg")
+            got = await fetch_public_picture(f"http://logos.example.com:{self.port}/a.jpg")
         self.assertEqual(got, (JPEG, "image/jpeg"))
         self.assertEqual(self.paths, ["/a.jpg"])
 

@@ -44,9 +44,10 @@ async def _fetch_system_version(hass: HomeAssistant, host: str, port: int) -> st
     GET http://{host}:{port}/api/v1/getSystemVersion
     Returns version string (e.g. '3.912') or None on failure.
     """
-    url = f"http://{host}:{port}/api/v1/getSystemVersion"
+    base_url = f"http://{host}:{port}"
+    url = f"{base_url}/api/v1/getSystemVersion"
     try:
-        data = await fetch_json(async_get_clientsession(hass), url)
+        data = await fetch_json(async_get_clientsession(hass), url, player=base_url)
     except UpstreamError as err:
         _LOGGER.warning("Failed to fetch Volumio system version: %s", err)
         return None

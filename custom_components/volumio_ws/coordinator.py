@@ -279,8 +279,8 @@ class VolumioWebSocketCoordinator:
         try:
             if url.startswith(f"{self.base_url}/"):
                 session = async_get_clientsession(self.hass)
-                return await fetch_picture(session, url)
-            return await fetch_public_picture(url)
+                return await fetch_picture(session, url, player=self.base_url)
+            return await fetch_public_picture(url, player=self.base_url)
         except UpstreamError as err:
             _LOGGER.debug("No art from %s: %s", url, err)
             return None, None
@@ -818,6 +818,7 @@ class VolumioWebSocketCoordinator:
             return await fetch_json(
                 async_get_clientsession(self.hass),
                 f"{self.base_url}/api/v1/pluginEndpoint",
+                player=self.base_url,
                 method="POST",
                 payload={"endpoint": endpoint, "data": data},
             )

@@ -18,6 +18,7 @@ import asyncio
 import ipaddress
 import json
 import socket
+from collections import defaultdict
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -27,10 +28,13 @@ from aiohttp.abc import AbstractResolver
 FETCH_TIMEOUT = aiohttp.ClientTimeout(total=10)
 MAX_PICTURE = 10 * 1024 * 1024
 MAX_JSON = 2 * 1024 * 1024
-# Replies being read at once, over all players. The wait for a reply to begin
-# is not counted: Volumio's artist art can hang (T49) and would block the rest.
+# Replies being read at once: for one player, so that a stalling one holds up
+# only itself, and in all. The wait for a reply to begin is not counted:
+# Volumio's artist art can hang (T49) and would block the rest.
 MAX_READS = 4
-_reads = asyncio.Semaphore(MAX_READS)
+MAX_READS_TOTAL = 16
+_reads: defaultdict[str, asyncio.Semaphore] = defaultdict(lambda: asyncio.Semaphore(MAX_READS))
+_all_reads = asyncio.Semaphore(MAX_READS_TOTAL)
 
 SVG = "image/svg+xml"
 
@@ -48,10 +52,13 @@ async def fetch(
     url: str,
     limit: int,
     *,
+    player: str,
     method: str = "GET",
     payload: Any = None,
 ) -> tuple[bytes, str]:
-    """Body and declared media type of a 200 reply of at most `limit` bytes."""
+    """Body and declared media type of a 200 reply of at most `limit` bytes.
+
+    `player` is the base URL of the player it is fetched for."""
     try:
         async with session.request(
             method,
@@ -71,7 +78,7 @@ async def fetch(
             if (resp.content_length or 0) > limit:
                 raise UpstreamError("reply too large")
             body = bytearray()
-            async with _reads:
+            async with _reads[player], _all_reads:
                 while chunk := await resp.content.read(limit + 1 - len(body)):
                     body += chunk
                     if len(body) > limit:
@@ -112,11 +119,11 @@ def picture_type(body: bytes) -> str | None:
 
 
 async def fetch_picture(
-    session: aiohttp.ClientSession, url: str, *, allow_svg: bool = False
+    session: aiohttp.ClientSession, url: str, *, player: str, allow_svg: bool = False
 ) -> tuple[bytes, str]:
     """A picture and its type. An SVG can carry script: a caller that allows
     it must serve it so that it can't run."""
-    body, declared = await fetch(session, url, MAX_PICTURE)
+    body, declared = await fetch(session, url, MAX_PICTURE, player=player)
     kind = picture_type(body)
     if kind is None and allow_svg and declared == SVG:
         kind = SVG
@@ -188,9 +195,9 @@ class PublicResolver(AbstractResolver):
         await self._inner.close()
 
 
-async def fetch_public_picture(url: str) -> tuple[bytes, str]:
+async def fetch_public_picture(url: str, *, player: str) -> tuple[bytes, str]:
     """A raster picture from a public host. `url` comes from picture_source,
     which refused addresses that aren't public; names are checked here."""
     connector = aiohttp.TCPConnector(resolver=PublicResolver())
     async with aiohttp.ClientSession(connector=connector) as session:
-        return await fetch_picture(session, url)
+        return await fetch_picture(session, url, player=player)

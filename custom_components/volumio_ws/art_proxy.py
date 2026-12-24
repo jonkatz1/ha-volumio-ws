@@ -89,7 +89,10 @@ class VolumioArtProxyView(HomeAssistantView):
         url = f"{coordinator.base_url}{path}"
         try:
             body, content_type = await fetch_picture(
-                async_get_clientsession(self.hass), url, allow_svg=True
+                async_get_clientsession(self.hass),
+                url,
+                player=coordinator.base_url,
+                allow_svg=True,
             )
         except UpstreamError as err:
             _LOGGER.debug("Art proxy: no picture from %s: %s", url, err)

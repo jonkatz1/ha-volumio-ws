@@ -140,7 +140,7 @@ class MediaImage(Player):
         fetched = mock.AsyncMock(return_value=(JPEG, "image/jpeg"))
         with mock.patch.object(coordinator_module, "fetch_public_picture", fetched):
             self.assertEqual(await entity.async_get_media_image(), (JPEG, "image/jpeg"))
-        fetched.assert_awaited_once_with("https://logos.example.com/a.png")
+        fetched.assert_awaited_once_with("https://logos.example.com/a.png", player=self.base)
 
     async def test_nothing_else_is_fetched(self):
         for albumart in (f"http://localhost:{self.port}/x", "https://10.0.0.1/x", None, 7):
