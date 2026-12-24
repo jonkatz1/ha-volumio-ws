@@ -33,6 +33,11 @@ from .coordinator import VolumioWebSocketCoordinator
 
 _LOGGER = logging.getLogger(__name__)
 
+# Queue subscriptions: the panel holds one per open browser tab. Each costs a
+# copy of the queue on every change, and any HA user can open them.
+MAX_QUEUE_SUBSCRIPTIONS = 64  # per player
+MAX_QUEUE_SUBSCRIPTIONS_PER_CONNECTION = 4  # per player and browser tab
+
 
 @callback
 def async_register_ws_api(hass: HomeAssistant) -> None:
@@ -130,18 +135,28 @@ async def ws_subscribe_queue(
 
     msg_id = msg["id"]
 
+    if (
+        coordinator.queue_listener_count() >= MAX_QUEUE_SUBSCRIPTIONS
+        or coordinator.queue_listener_count(connection)
+        >= MAX_QUEUE_SUBSCRIPTIONS_PER_CONNECTION
+    ):
+        connection.send_error(
+            msg_id, "too_many_subscriptions", "Too many queue subscriptions."
+        )
+        return
+
     @callback
     def _on_queue_change() -> None:
         """Push queue update to the subscribed panel."""
         connection.send_message(
             websocket_api.event_message(
                 msg_id,
-                {"queue": coordinator.queue},
+                {"queue": coordinator.queue_fragment},
             )
         )
 
     # Register the listener on the coordinator
-    unregister = coordinator.register_queue_listener(_on_queue_change)
+    unregister = coordinator.register_queue_listener(_on_queue_change, connection)
 
     # Clean up when the WS connection closes or panel navigates away
     @callback
@@ -159,6 +174,6 @@ async def ws_subscribe_queue(
     connection.send_message(
         websocket_api.event_message(
             msg_id,
-            {"queue": coordinator.queue},
+            {"queue": coordinator.queue_fragment},
         )
     )

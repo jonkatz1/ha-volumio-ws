@@ -103,6 +103,11 @@ export function cloudStateLabel(status) {
   return STATE_LABELS[state] || state;
 }
 
+/** Linked to an account: the player then shows what that account's dashboard calls it. */
+export function isLinked(status) {
+  return ["running", "waiting-tunnel", "lapsed"].includes(cloudState(status));
+}
+
 /** Status dot class. */
 export function cloudDotClass(status) {
   const state = cloudState(status);
@@ -158,6 +163,7 @@ export function pairErrorMessage(result) {
   const status = result ? result.status : 0;
   const state = result && result.body ? result.body.state : undefined;
   if (status === 409 && state === "stale") return STALE_PAIR_MESSAGE;
+  if (status === 409 && state === "closed") return "Linking was switched off before the code arrived. Switch it on again and enter the code.";
   if (status === 409) return "Pairing isn't available right now. Try again in a few seconds.";
   if (status === 400 || status === 415) return "That code isn't valid. Check it and try again.";
   if (status >= 500) return "The device couldn't save the code. Try again.";

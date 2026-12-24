@@ -12,7 +12,7 @@
 import { LitElement, html, css } from "lit";
 import { sharedStyles } from "./styles/shared-styles.js";
 import { detectQuality } from "./utils/quality-utils.js";
-import { resolveArt } from "./utils/format-utils.js";
+import { resolveArt, resolvePlayerArt } from "./utils/format-utils.js";
 import { safeGet, safeSet, safeRemove } from "./utils/storage-utils.js";
 import { createAdapter } from "./adapters/index.js";
 import { pairErrorMessage } from "./utils/cloud-labels.js";
@@ -1056,7 +1056,7 @@ class VolumioPanel extends LitElement {
   _renderDesktopLayout() {
     const s = this._adapter.getState();
     const qualityInfo = this._getQualityInfo();
-    const artUrl = resolveArt(s.albumArt, "", this._activeDeviceId);
+    const artUrl = resolvePlayerArt(s, this._activeDeviceId);
 
     const navSources = this._getNavSources();
 
@@ -1212,7 +1212,7 @@ class VolumioPanel extends LitElement {
   _renderMobileLayout() {
     const s = this._adapter.getState();
     const qualityInfo = this._getQualityInfo();
-    const artUrl = resolveArt(s.albumArt, "", this._activeDeviceId);
+    const artUrl = resolvePlayerArt(s, this._activeDeviceId);
 
     const navSources = this._getNavSources();
 

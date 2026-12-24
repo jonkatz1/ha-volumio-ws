@@ -10,6 +10,7 @@ LITGUI_VOLUMIO_DIRS in frontend/tests/startup-wait.test.mjs.
 from __future__ import annotations
 
 import asyncio
+import gzip
 import importlib
 import json
 import os
@@ -32,6 +33,7 @@ def load(name: str):
         "homeassistant": {},
         "homeassistant.core": {"HomeAssistant": object, "callback": lambda f: f},
         "homeassistant.helpers": {},
+        "homeassistant.helpers.json": {"json_bytes": lambda v: json.dumps(v).encode(), "json_fragment": bytes},
         "homeassistant.helpers.aiohttp_client": {"async_get_clientsession": lambda hass: hass.session},
     }
     package = types.ModuleType("volumio_ws_startup")
@@ -41,6 +43,7 @@ def load(name: str):
         for module, names in ha.items():
             sys.modules[module] = types.ModuleType(module)
             sys.modules[module].__dict__.update(names)
+            sys.modules[module].__path__ = []
         sys.modules["volumio_ws_startup"] = package
         return importlib.import_module(f"volumio_ws_startup.{name}")
     finally:
@@ -118,6 +121,13 @@ class Waiting(Base):
                 return web.Response(status=500, text="{}")
             if query == "huge":
                 return web.Response(body=b" " * (co.MAX_SEARCH + 1))
+            if query == "deep":
+                return web.Response(body=b"[" * 200_000)
+            if query == "moved":
+                raise web.HTTPFound("/api/v1/search?query=elsewhere")
+            if query == "packed":
+                body = json.dumps({"navigation": {"lists": []}}).encode()
+                return web.Response(body=gzip.compress(body), headers={"Content-Encoding": "gzip"})
             nav = {"isSearchResult": True, "lists": [{"items": [{"uri": query}]}]}
             return web.json_response({"error": "No Result"} if query == "error" else {"navigation": nav})
 
@@ -241,7 +251,7 @@ class Late(Waiting):
         self.assertLess(asyncio.get_running_loop().time() - start, 0.28)
 
     async def test_search_without_an_answer(self):
-        for query in ("never", "error", "refused", "huge"):
+        for query in ("never", "error", "refused", "huge", "deep", "moved", "packed"):
             self.assertIsNone(await self.coordinator.async_search(query), query)
         self.assertTrue(self.coordinator.connected)
 

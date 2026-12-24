@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 from collections import deque
 from typing import Any, Callable
@@ -12,6 +11,7 @@ from urllib.parse import quote
 import aiohttp
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.json import json_bytes, json_fragment
 
 from .const import (
     DOMAIN,
@@ -49,6 +49,13 @@ from .const import (
     WS_PUSH_TOAST,
 )
 from .transport import EIO3Transport
+from .upstream import (
+    UpstreamError,
+    fetch_json,
+    fetch_picture,
+    fetch_public_picture,
+    picture_source,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -81,6 +88,7 @@ class VolumioWebSocketCoordinator:
         self._transport = EIO3Transport(hass, host, port)
         self._state: dict[str, Any] = {}
         self._queue: list[dict[str, Any]] = []
+        self._queue_fragment: json_fragment | None = None
         self._playlists: list[str] = []
         self._browse_sources: list[dict[str, Any]] = []
         self._multiroom_devices: list[dict[str, Any]] = []
@@ -90,7 +98,7 @@ class VolumioWebSocketCoordinator:
 
         # Listeners
         self._state_listeners: list[Callable[[], None]] = []
-        self._queue_listeners: list[Callable[[], None]] = []
+        self._queue_listeners: list[tuple[Callable[[], None], Any]] = []
 
         # Response futures for request/reply pattern.
         # Multiple concurrent calls with the same response_key are queued
@@ -214,6 +222,7 @@ class VolumioWebSocketCoordinator:
             len(data) if isinstance(data, list) else 0,
         )
         self._queue = data if isinstance(data, list) else []
+        self._queue_fragment = None
         # Resolve oldest pending future awaiting getQueue (FIFO)
         self._resolve_pending("getQueue", self._queue)
         self.hass.loop.call_soon_threadsafe(self._notify_queue_listeners)
@@ -314,6 +323,13 @@ class VolumioWebSocketCoordinator:
         return self._queue
 
     @property
+    def queue_fragment(self) -> json_fragment:
+        """The current play queue as JSON, serialized once for all subscribers."""
+        if self._queue_fragment is None:
+            self._queue_fragment = json_fragment(json_bytes(self._queue))
+        return self._queue_fragment
+
+    @property
     def playlists(self) -> list[str]:
         """Return available playlists."""
         return self._playlists
@@ -351,6 +367,24 @@ class VolumioWebSocketCoordinator:
             return albumart
         return f"{self.base_url}{albumart}"
 
+    def media_image_url(self) -> str | None:
+        """Address of the current art, or None if it is not for HA to fetch."""
+        return picture_source(self._state.get("albumart"), self.base_url)
+
+    async def async_media_image(self) -> tuple[bytes, str] | tuple[None, None]:
+        """Fetch the current art: (picture, media type), or (None, None)."""
+        url = self.media_image_url()
+        if url is None:
+            return None, None
+        try:
+            if url.startswith(f"{self.base_url}/"):
+                session = async_get_clientsession(self.hass)
+                return await fetch_picture(session, url)
+            return await fetch_public_picture(url)
+        except UpstreamError as err:
+            _LOGGER.debug("No art from %s: %s", url, err)
+            return None, None
+
     # ── Listener management (unchanged) ──────────────────────────────
 
     def register_state_listener(
@@ -365,15 +399,23 @@ class VolumioWebSocketCoordinator:
         return unregister
 
     def register_queue_listener(
-        self, listener: Callable[[], None]
+        self, listener: Callable[[], None], owner: Any
     ) -> Callable[[], None]:
-        """Register a callback for queue changes."""
-        self._queue_listeners.append(listener)
+        """Register a callback for queue changes, held by `owner`."""
+        entry = (listener, owner)
+        self._queue_listeners.append(entry)
 
         def unregister():
-            self._queue_listeners.remove(listener)
+            self._queue_listeners.remove(entry)
 
         return unregister
+
+    def queue_listener_count(self, owner: Any = None) -> int:
+        """Number of queue listeners, of one owner if given."""
+        return sum(
+            1 for _, held_by in self._queue_listeners
+            if owner is None or held_by is owner
+        )
 
     def _notify_state_listeners(self) -> None:
         """Notify all state listeners."""
@@ -385,7 +427,7 @@ class VolumioWebSocketCoordinator:
 
     def _notify_queue_listeners(self) -> None:
         """Notify all queue listeners."""
-        for listener in self._queue_listeners:
+        for listener, _ in self._queue_listeners:
             try:
                 listener()
             except Exception:
@@ -531,23 +573,16 @@ class VolumioWebSocketCoordinator:
         """
         if not await self._await_started():
             return None
-        session = async_get_clientsession(self.hass)
+        value = quote(quote(query, safe=""), safe="")  # Volumio decodes it twice
         try:
-            async with session.get(
-                f"{self.base_url}/api/v1/search",
-                params={"query": quote(query, safe="")},  # Volumio decodes it twice
-                headers={"Accept-Encoding": "identity"},
-                allow_redirects=False,
+            result = await fetch_json(
+                async_get_clientsession(self.hass),
+                f"{self.base_url}/api/v1/search?query={value}",
+                MAX_SEARCH,
                 timeout=aiohttp.ClientTimeout(total=LIST_ANSWER),
-            ) as resp:
-                body = bytearray()
-                while len(body) <= MAX_SEARCH and (chunk := await resp.content.read(65536)):
-                    body += chunk
-                if resp.status != 200 or len(body) > MAX_SEARCH:
-                    raise ValueError(f"HTTP {resp.status}, {len(body)} bytes")
-            result = json.loads(body)
-        except (asyncio.TimeoutError, aiohttp.ClientError, ValueError) as err:
-            _LOGGER.warning("Search failed: %s", err or type(err).__name__)
+            )
+        except UpstreamError as err:
+            _LOGGER.warning("Search failed: %s", err)
             return None
         return result if isinstance(result, dict) and "navigation" in result else None
 
@@ -912,20 +947,13 @@ class VolumioWebSocketCoordinator:
         Returns Volumio's raw JSON response on success, or
         {"success": False, "error": "..."} on failure.
         """
-        url = f"{self.base_url}/api/v1/pluginEndpoint"
-        session = async_get_clientsession(self.hass)
         try:
-            async with session.post(
-                url,
-                json={"endpoint": endpoint, "data": data},
-                timeout=aiohttp.ClientTimeout(total=10),
-            ) as resp:
-                if resp.status != 200:
-                    return {"success": False, "error": f"HTTP {resp.status}"}
-                return await resp.json()
-        except asyncio.TimeoutError:
-            _LOGGER.warning("Timeout calling pluginEndpoint %s", endpoint)
-            return {"success": False, "error": "timeout"}
-        except Exception as err:
+            return await fetch_json(
+                async_get_clientsession(self.hass),
+                f"{self.base_url}/api/v1/pluginEndpoint",
+                method="POST",
+                payload={"endpoint": endpoint, "data": data},
+            )
+        except UpstreamError as err:
             _LOGGER.warning("pluginEndpoint %s failed: %s", endpoint, err)
             return {"success": False, "error": str(err)}

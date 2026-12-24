@@ -17,7 +17,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from typing import Any, Callable, Coroutine
+import math
+from typing import Any, Callable
 
 import aiohttp
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -31,6 +32,18 @@ RECONNECT_MAX = 60
 
 # Safety margin subtracted from pingInterval for sending pings
 PING_MARGIN_MS = 2000
+
+# Used when the Open packet has no usable value of its own.
+DEFAULT_PING_INTERVAL_MS = 25000
+DEFAULT_PING_TIMEOUT_MS = 5000
+
+
+def _timer_ms(value: Any, default: int) -> float:
+    """A timer from the Open packet if it is a number from 1 s to 5 min, else
+    the default. These timers run on Home Assistant's shared event loop."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    return value if math.isfinite(value) and 1000 <= value <= 300_000 else default
 
 
 class EIO3Transport:
@@ -60,12 +73,13 @@ class EIO3Transport:
 
         # EIO3 session params (updated from Open packet)
         self._sid: str | None = None
-        self._ping_interval_ms: int = 25000
-        self._ping_timeout_ms: int = 5000
+        self._ping_interval_ms: float = DEFAULT_PING_INTERVAL_MS
+        self._ping_timeout_ms: float = DEFAULT_PING_TIMEOUT_MS
 
         # Background tasks
         self._reader_task: asyncio.Task | None = None
         self._ping_task: asyncio.Task | None = None
+        self._pong_task: asyncio.Task | None = None
         self._reconnect_task: asyncio.Task | None = None
 
         # Pong tracking
@@ -87,7 +101,7 @@ class EIO3Transport:
     # ── Handler registration ─────────────────────────────────────────
 
     def on(self, event: str, handler: Callable) -> None:
-        """Register a handler for a Socket.IO event (e.g. pushState)."""
+        """Register a (synchronous) handler for a Socket.IO event (e.g. pushState)."""
         self._event_handlers[event] = handler
 
     def on_connect(self, handler: Callable) -> None:
@@ -95,7 +109,7 @@ class EIO3Transport:
         self._connect_handler = handler
 
     def on_disconnect(self, handler: Callable) -> None:
-        """Register a handler called when connection is lost."""
+        """Register a (synchronous) handler called when connection is lost."""
         self._disconnect_handler = handler
 
     # ── Connection lifecycle ─────────────────────────────────────────
@@ -115,7 +129,9 @@ class EIO3Transport:
         self._connected = False
 
         # Cancel background tasks
-        for task in (self._ping_task, self._reader_task, self._reconnect_task):
+        for task in (
+            self._ping_task, self._pong_task, self._reader_task, self._reconnect_task
+        ):
             if task and not task.done():
                 task.cancel()
                 try:
@@ -124,6 +140,7 @@ class EIO3Transport:
                     pass
 
         self._ping_task = None
+        self._pong_task = None
         self._reader_task = None
         self._reconnect_task = None
 
@@ -240,15 +257,22 @@ class EIO3Transport:
         """Parse EIO3 Open packet: 0{json}."""
         try:
             data = json.loads(raw[1:])
-            self._sid = data.get("sid")
-            self._ping_interval_ms = data.get("pingInterval", 25000)
-            self._ping_timeout_ms = data.get("pingTimeout", 5000)
-            _LOGGER.debug(
-                "EIO3 Open: sid=%s, pingInterval=%d, pingTimeout=%d",
-                self._sid, self._ping_interval_ms, self._ping_timeout_ms,
-            )
-        except (json.JSONDecodeError, KeyError) as err:
+        except (ValueError, RecursionError) as err:
             _LOGGER.warning("Failed to parse EIO3 Open packet: %s", err)
+            data = None
+        if not isinstance(data, dict):
+            data = {}
+        self._sid = data.get("sid")
+        self._ping_interval_ms = _timer_ms(
+            data.get("pingInterval"), DEFAULT_PING_INTERVAL_MS
+        )
+        self._ping_timeout_ms = _timer_ms(
+            data.get("pingTimeout"), DEFAULT_PING_TIMEOUT_MS
+        )
+        _LOGGER.debug(
+            "EIO3 Open: sid=%s, pingInterval=%d, pingTimeout=%d",
+            self._sid, self._ping_interval_ms, self._ping_timeout_ms,
+        )
 
     # ── Message reading ──────────────────────────────────────────────
 
@@ -295,10 +319,13 @@ class EIO3Transport:
 
         elif packet_type == "2":
             # Server sending PING — unexpected in EIO3 client-ping model
-            # but respond defensively
-            _LOGGER.debug("EIO3 server PING received (unexpected), sending PONG")
-            if self._ws and not self._ws.closed:
-                asyncio.create_task(self._ws.send_str("3"))
+            # but respond defensively. One PONG at a time: while one is still
+            # being sent, it answers the pings that arrive meanwhile.
+            if self._pong_task is None or self._pong_task.done():
+                _LOGGER.debug("EIO3 server PING received (unexpected), sending PONG")
+                self._pong_task = self._hass.async_create_background_task(
+                    self._send_pong(), "volumio_ws_pong"
+                )
 
         elif packet_type == "4":
             # Socket.IO message layer
@@ -321,11 +348,19 @@ class EIO3Transport:
         else:
             _LOGGER.debug("Unknown EIO packet type '%s': %s", packet_type, raw[:80])
 
+    async def _send_pong(self) -> None:
+        """Answer a server PING."""
+        if self._ws and not self._ws.closed:
+            try:
+                await self._ws.send_str("3")
+            except Exception as err:
+                _LOGGER.debug("Failed to send PONG: %s", err)
+
     def _dispatch_event(self, raw: str) -> None:
         """Parse a 42-type packet and call the registered handler."""
         try:
             payload = json.loads(raw[2:])
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             _LOGGER.warning("Failed to parse SIO event JSON: %s", raw[:100])
             return
 
@@ -339,9 +374,7 @@ class EIO3Transport:
         handler = self._event_handlers.get(event_name)
         if handler:
             try:
-                result = handler(event_data)
-                if asyncio.iscoroutine(result):
-                    asyncio.create_task(result)
+                handler(event_data)
             except Exception:
                 _LOGGER.exception("Error in handler for event '%s'", event_name)
         else:
@@ -450,9 +483,7 @@ class EIO3Transport:
         # Notify disconnect handler
         if was_connected and self._disconnect_handler:
             try:
-                result = self._disconnect_handler()
-                if asyncio.iscoroutine(result):
-                    asyncio.create_task(result)
+                self._disconnect_handler()
             except Exception:
                 _LOGGER.exception("Error in disconnect handler")
 

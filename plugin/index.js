@@ -33,6 +33,7 @@ var crypto = require('crypto');
 var net = require('net');
 var os = require('os');
 var TapHandler = require('./tap-command.js').TapHandler;
+var linking = require('./link-window.js');
 
 var DEFAULT_PORT = 7777;
 // T70-T round 5: Volumio's POST /api/v1/pluginEndpoint {endpoint: TAP_ENDPOINT, data} reaches
@@ -45,9 +46,32 @@ var STATUS_FILE = '/run/litgui-tunnel/status.json';
 // A queued code is tagged with it so the service never sends a code to
 // a different API origin than the one it was entered for.
 var API_BASE_FILE = '/etc/litgui-tunnel/api-base';
-// Pairing drop file mode: owner volumio (writer) + group litgui-tunnel
-// (reader, via the setgid PAIR_DIR install.sh creates); nobody else.
-var PAIR_CODE_MODE = 416; // 0640
+
+// The page encrypts a pairing code to this player (RSA-OAEP, SHA-256): the
+// page is plain http, and a code belongs to whoever claims it first. The
+// key pair is made at every plugin start and never leaves this process.
+// The page gets the modulus (the exponent is always 65537): the 256 bytes
+// after the 9-byte header of a 2048-bit PKCS#1 public key.
+function makePairKey(done) {
+  crypto.generateKeyPair('rsa', { modulusLength: 2048 }, function (err, publicKey, privateKey) {
+    if (err) return done(err);
+    var modulus = publicKey.export({ type: 'pkcs1', format: 'der' }).slice(9, 265);
+    done(null, { modulus: modulus.toString('base64'), privateKey: privateKey });
+  });
+}
+
+// The code in a page's "sealed" field; null for anything not encrypted to this key.
+function openSealed(pairKey, sealed) {
+  if (typeof sealed !== 'string') return null;
+  try {
+    return crypto.privateDecrypt(
+      { key: pairKey.privateKey, padding: crypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha256' },
+      Buffer.from(sealed, 'base64')
+    ).toString('utf8');
+  } catch (e) {
+    return null;
+  }
+}
 
 module.exports = ControllerLitGUI;
 
@@ -86,29 +110,18 @@ function hostAllowed(hostHeader) {
     (self !== '' && (name === self || name === self + '.local'));
 }
 
-// T72: hand the code to the tunnel service atomically and privately: a
-// fresh O_EXCL temp file (never follows or reuses an existing path),
-// mode forced to 0640 regardless of umask, then rename over "code" so
-// the service never reads a partial write.
-// Any failure after the temp file exists (write, fchmod, close, rename)
-// removes it, so a full volume can't accumulate .code.* files.
-// Content: "origin <api-base>\n<code>\n" (the service discards a code
-// whose tag differs from its api-base, and any untagged drop).
+// T72: hand the code to the tunnel service atomically and privately.
+// The drop is the target text of a dangling symlink, not a file: Volumio's
+// web server (same user as this process) serves the files this process can
+// read, and a code belongs to whoever claims it first. Only readlink
+// returns the text, and only group litgui-tunnel reaches PAIR_DIR (2770,
+// install.sh). symlink(2) creates the entry complete or not at all, and
+// never over an existing one: a code still waiting for the service is not
+// replaced (EEXIST).
+// Text: "origin <api-base>\n<code>" (the service discards a code whose
+// tag differs from its api-base, and any untagged drop).
 function writePairCode(dir, origin, code) {
-  var tmp = path.join(dir, '.code.' + process.pid + '.' + crypto.randomBytes(6).toString('hex'));
-  var fd = fs.openSync(tmp, 'wx', PAIR_CODE_MODE);
-  try {
-    try {
-      fs.writeSync(fd, 'origin ' + origin + '\n' + code + '\n');
-      fs.fchmodSync(fd, PAIR_CODE_MODE);
-    } finally {
-      fs.closeSync(fd);
-    }
-    fs.renameSync(tmp, path.join(dir, 'code'));
-  } catch (e) {
-    try { fs.unlinkSync(tmp); } catch (e2) {}
-    throw e;
-  }
+  fs.symlinkSync('origin ' + origin + '\n' + code, path.join(dir, 'code'));
 }
 
 // The API base exactly as the service reads it (first line, whitespace
@@ -137,6 +150,10 @@ function ControllerLitGUI(context) {
   this.statusFile = STATUS_FILE;
   this.pairDir = PAIR_DIR;
   this.apiBaseFile = API_BASE_FILE;
+  this.linkWindow = new linking.LinkWindow();
+  this.pairKey = null;
+  this.linkPollMs = 2000;
+  this.linkPoll = null;
   // T70-T round 5: device-checked player taps (tap-command.js), one handler for both paths.
   var logger = this.logger;
   this.taps = new TapHandler({
@@ -280,6 +297,64 @@ ControllerLitGUI.prototype.onStart = function () {
   return libQ.resolve();
 };
 
+// The tunnel service's status, or null when absent or not a JSON object.
+// writtenAt: the file's own time, for LinkWindow.
+ControllerLitGUI.prototype._readStatus = function () {
+  try {
+    var status = JSON.parse(fs.readFileSync(this.statusFile, 'utf8'));
+    if (!status || typeof status !== 'object' || Array.isArray(status)) return null;
+    Object.defineProperty(status, 'writtenAt', { value: fs.statSync(this.statusFile).mtimeMs });
+    return status;
+  } catch (e) {
+    return null;
+  }
+};
+
+/** The switch on LitGUI's settings page in Volumio: linking on for 10 minutes, or off again. */
+ControllerLitGUI.prototype.toggleLinking = function () {
+  var self = this;
+  var open = self.linkWindow.secondsLeft(self._readStatus()) > 0;
+  if (open) self.linkWindow.close();
+  else self.linkWindow.open();
+  self._tellEveryone(open ? 'LINKING_NOW_OFF' : 'LINKING_NOW_ON');
+  return self.commandRouter.getUIConfigOnPlugin('user_interface', 'litgui', {}).then(function (config) {
+    self.commandRouter.broadcastMessage('pushUiConfig', config);
+  });
+};
+
+// A short message on every open Volumio page, so linking never goes unnoticed. Linking doesn't depend on it.
+ControllerLitGUI.prototype._tellEveryone = function (key) {
+  try {
+    this.commandRouter.broadcastToastMessage('success', 'LitGUI', this._text(key));
+  } catch (e) {
+    this.logger.warn('[LitGUI] Could not show a message: ' + (e && e.message));
+  }
+};
+
+// After the page handed over a code: tell every page once the service reports the link. For an hour
+// at most; only a code starts it, so a restart of a linked player says nothing.
+ControllerLitGUI.prototype._announceLink = function () {
+  var self = this;
+  var end = Date.now() + 3600 * 1000;
+  clearInterval(self.linkPoll);
+  self.linkPoll = setInterval(function () {
+    var status = self._readStatus();
+    var linked = status && linking.LINKED[status.state];
+    if (!linked && Date.now() < end) return;
+    clearInterval(self.linkPoll);
+    if (linked) self._tellEveryone('NOW_LINKED');
+  }, self.linkPollMs);
+  self.linkPoll.unref();
+};
+
+ControllerLitGUI.prototype._text = function (key) {
+  try {
+    return JSON.parse(fs.readFileSync(__dirname + '/i18n/strings_en.json', 'utf8'))[key] || key;
+  } catch (e) {
+    return key;
+  }
+};
+
 ControllerLitGUI.prototype._startExpress = function () {
   var self = this;
 
@@ -302,7 +377,22 @@ ControllerLitGUI.prototype._startExpress = function () {
     );
   }
 
+  makePairKey(function (err, pairKey) {
+    if (err) self.logger.warn('[LitGUI] No key for pairing codes: ' + err.message);
+    else self.pairKey = pairKey;
+  });
+
   var app = express();
+
+  // No other page may show this one in a frame: a framed page takes the
+  // user's clicks and typing without them seeing what they act on. The copy
+  // Volumio's :3000 serves can't carry these headers; there the panel
+  // itself refuses to pair in a frame (settings-panel.js).
+  app.use(function (req, res, next) {
+    res.setHeader('Content-Security-Policy', "frame-ancestors 'none'");
+    res.setHeader('X-Frame-Options', 'DENY');
+    next();
+  });
 
   // Serve static assets (index.html, litgui-panel.js, favicon.svg).
   app.use(express.static(uiDir));
@@ -375,11 +465,11 @@ ControllerLitGUI.prototype._startExpress = function () {
     if (mediaType !== 'application/json') {
       return res.status(415).json({ error: 'content-type must be application/json' });
     }
-    var raw = req.body && req.body.code;
-    if (typeof raw !== 'string') {
-      return res.status(400).json({ error: 'invalid code' });
+    if (!self.pairKey) {
+      return res.status(409).json({ error: 'pairing unavailable', state: 'starting' });
     }
-    var code = String(raw).replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+    var raw = openSealed(self.pairKey, req.body && req.body.sealed);
+    var code = String(raw || '').replace(/[^A-Za-z0-9]/g, '').toUpperCase();
     if (!code || code.length > 32) {
       return res.status(400).json({ error: 'invalid code' });
     }
@@ -392,13 +482,13 @@ ControllerLitGUI.prototype._startExpress = function () {
     // origin it displayed ("origin"); a different one is stale -> 409.
     // The drop is tagged from the validated snapshot.
     var state = 'unavailable';
-    var status = null;
-    try {
-      status = JSON.parse(fs.readFileSync(self.statusFile, 'utf8'));
-      if (status && status.state) state = status.state;
-    } catch (e) {}
+    var status = self._readStatus();
+    if (status && status.state) state = status.state;
     if (state !== 'idle' && state !== 'error') {
       return res.status(409).json({ error: 'pairing unavailable', state: state });
+    }
+    if (self.linkWindow.secondsLeft(status) <= 0) {
+      return res.status(409).json({ error: 'pairing unavailable', state: 'closed' });
     }
     var origin = readApiBase(self.apiBaseFile);
     if (!origin) {
@@ -414,11 +504,15 @@ ControllerLitGUI.prototype._startExpress = function () {
     try {
       writePairCode(self.pairDir, status.origin, code);
     } catch (e) {
-      self.logger.warn(
-        '[LitGUI] Could not write pairing code: ' + (e && e.message ? e.message : e)
-      );
+      // The service takes a queued code within seconds; the first one stands.
+      if (e && e.code === 'EEXIST') {
+        return res.status(409).json({ error: 'pairing unavailable', state: 'queued' });
+      }
+      // Never the exception text: a symlink error quotes the link's target, which is the code.
+      self.logger.warn('[LitGUI] Could not write pairing code (' + ((e && e.code) || 'unknown error') + ')');
       return res.status(500).json({ error: 'could not write pairing code' });
     }
+    self._announceLink();
     res.status(200).json({ accepted: true });
   });
 
@@ -442,11 +536,8 @@ ControllerLitGUI.prototype._startExpress = function () {
   // ("unavailable"), not an error — this route never 404s or 500s, so
   // the UI can always render something.
   app.get('/api/cloud', function (req, res) {
-    var status = null;
-    try {
-      status = JSON.parse(fs.readFileSync(self.statusFile, 'utf8'));
-    } catch (e) {}
-    if (!status || typeof status !== 'object' || Array.isArray(status)) {
+    var status = self._readStatus();
+    if (!status) {
       status = {
         state: 'unavailable',
         detail: 'cloud service not running',
@@ -461,6 +552,9 @@ ControllerLitGUI.prototype._startExpress = function () {
       // `apiBase` never passes through; null when root's file is missing
       // or not an https origin.
       status.apiBase = readApiBase(self.apiBaseFile);
+      // Whether the page may take a pairing code now, and the key to encrypt it to.
+      status.linkOpen = self.linkWindow.secondsLeft(status) > 0;
+      status.pairKey = self.pairKey ? self.pairKey.modulus : null;
     }
     res.status(200).json(status);
   });
@@ -495,6 +589,8 @@ ControllerLitGUI.prototype._startExpress = function () {
 
 ControllerLitGUI.prototype.onStop = function () {
   var self = this;
+
+  clearInterval(self.linkPoll);
 
   // Close the Express server so the port is freed and the plugin can be
   // cleanly restarted. Guarded — onStop must resolve even if Express
@@ -582,6 +678,7 @@ ControllerLitGUI.prototype.getUIConfig = function () {
       }
 
       uiconf.sections[0].content = content;
+      self._fillLinkingSection(uiconf.sections[1]);
       defer.resolve(uiconf);
     })
     .fail(function (e) {
@@ -590,6 +687,24 @@ ControllerLitGUI.prototype.getUIConfig = function () {
     });
 
   return defer.promise;
+};
+
+// The switch, with what it is now; no switch while the service isn't waiting for a code.
+ControllerLitGUI.prototype._fillLinkingSection = function (section) {
+  var status = this._readStatus();
+  var state = status && status.state;
+  if (state !== 'idle' && state !== 'error') {
+    section.description = this._text(linking.LINKED[state] ? 'LINKING_LINKED' : 'LINKING_NOT_NOW');
+    return;
+  }
+  var minutes = Math.ceil(this.linkWindow.secondsLeft(status) / 60);
+  section.content = [{
+    id: 'linking',
+    element: 'button',
+    label: this._text(minutes > 0 ? 'LINKING_TURN_OFF' : 'LINKING_TURN_ON'),
+    description: minutes > 0 ? this._text('LINKING_IS_ON').replace('%d', minutes) : this._text('LINKING_IS_OFF'),
+    onClick: { type: 'plugin', endpoint: 'user_interface/litgui', method: 'toggleLinking', data: [] }
+  }];
 };
 
 // Return usable non-internal IPv4 interfaces as {iface, address}.
