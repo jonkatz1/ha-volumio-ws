@@ -50,28 +50,33 @@ var API_BASE_FILE = '/etc/litgui-tunnel/api-base';
 // The page encrypts a pairing code to this player (RSA-OAEP, SHA-256): the
 // page is plain http, and a code belongs to whoever claims it first. The
 // key pair is made at every plugin start and never leaves this process.
-// The page gets the modulus (the exponent is always 65537): the 256 bytes
-// after the 9-byte header of a 2048-bit PKCS#1 public key.
-function makePairKey(done) {
-  crypto.generateKeyPair('rsa', { modulusLength: 2048 }, function (err, publicKey, privateKey) {
-    if (err) return done(err);
-    var modulus = publicKey.export({ type: 'pkcs1', format: 'der' }).slice(9, 265);
-    done(null, { modulus: modulus.toString('base64'), privateKey: privateKey });
+// The page gets the modulus (the exponent is always 65537).
+// {modulus, open(sealed)}: open resolves with the code in a page's "sealed" field, or null for
+// anything not encrypted to this key. WebCrypto works outside the event loop, which Volumio's
+// playback shares (Node 15 or later: Volumio 4, which remote access needs anyway).
+function makePairKey() {
+  var subtle = crypto.webcrypto && crypto.webcrypto.subtle;
+  if (!subtle) return Promise.reject(new Error('needs Volumio 4'));
+  var alg = { name: 'RSA-OAEP', hash: 'SHA-256', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]) };
+  return subtle.generateKey(alg, false, ['encrypt', 'decrypt']).then(function (keys) {
+    return subtle.exportKey('jwk', keys.publicKey).then(function (jwk) {
+      return {
+        modulus: Buffer.from(jwk.n, 'base64').toString('base64'),
+        open: function (sealed) {
+          return subtle.decrypt(alg, keys.privateKey, Buffer.from(sealed, 'base64')).then(function (plain) {
+            return Buffer.from(plain).toString('utf8');
+          }, function () {
+            return null;
+          });
+        }
+      };
+    });
   });
 }
 
-// The code in a page's "sealed" field; null for anything not encrypted to this key.
-function openSealed(pairKey, sealed) {
-  if (typeof sealed !== 'string') return null;
-  try {
-    return crypto.privateDecrypt(
-      { key: pairKey.privateKey, padding: crypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha256' },
-      Buffer.from(sealed, 'base64')
-    ).toString('utf8');
-  } catch (e) {
-    return null;
-  }
-}
+// Base64 of the 256 bytes RSA-2048 makes. At most this many are opened a minute.
+var SEALED_LENGTH = 344;
+var OPENED_PER_MINUTE = 10;
 
 // Linking switched off by hand. In LitGUI's folder with Volumio's settings: kept over an update, gone
 // with an uninstall, and not served by any web server.
@@ -156,6 +161,8 @@ function ControllerLitGUI(context) {
   this.apiBaseFile = API_BASE_FILE;
   this.linkWindow = new linking.LinkWindow({ offFile: LINKING_OFF_FILE });
   this.pairKey = null;
+  this.pairOpening = false; // a code is being decrypted
+  this.pairOpened = [];     // process.uptime() of the last minute's
   this.linkPollMs = 2000;
   this.linkPoll = null;
   // T70-T round 5: device-checked player taps (tap-command.js), one handler for both paths.
@@ -371,6 +378,21 @@ ControllerLitGUI.prototype._text = function (key) {
   }
 };
 
+// Why the page may not hand over a code now (the reply's "state"), or null. ONE status snapshot
+// decides both "waiting for a code" and the API origin the running service has published (T72 round
+// 8). It must equal root's api-base: during an api-base change the old service can still say idle for
+// the old origin, and its code must not be tagged for the new one ("transition"). A client may send
+// the origin it displayed; a different one is "stale".
+ControllerLitGUI.prototype._pairRefusal = function (status, shownOrigin) {
+  if (!linking.waitsForCode(status)) return (status && status.state) || 'unavailable';
+  if (this.linkWindow.secondsLeft(status) <= 0) return 'closed';
+  var origin = readApiBase(this.apiBaseFile);
+  if (!origin) return 'unavailable';
+  if (status.origin !== origin) return 'transition';
+  if (shownOrigin !== undefined && shownOrigin !== origin) return 'stale';
+  return null;
+};
+
 ControllerLitGUI.prototype._startExpress = function () {
   var self = this;
 
@@ -393,9 +415,10 @@ ControllerLitGUI.prototype._startExpress = function () {
     );
   }
 
-  makePairKey(function (err, pairKey) {
-    if (err) self.logger.warn('[LitGUI] No key for pairing codes: ' + err.message);
-    else self.pairKey = pairKey;
+  makePairKey().then(function (pairKey) {
+    self.pairKey = pairKey;
+  }, function (err) {
+    self.logger.warn('[LitGUI] No key for pairing codes: ' + err.message);
   });
 
   var app = express();
@@ -472,7 +495,7 @@ ControllerLitGUI.prototype._startExpress = function () {
   // or unreadable, i.e. the service isn't running to consume a code) —
   // is a 409. ("unsupported" -- no pinned cloudflared for this
   // architecture -- is therefore refused too.)
-  app.post('/api/pair', function (req, res) {
+  app.post('/api/pair', function (req, res, next) {
     // T72 P-1: JSON only. A cross-site form or text/plain "simple"
     // request can't send application/json without a CORS preflight.
     // The declared header itself is checked (req.is() returns null for
@@ -481,55 +504,43 @@ ControllerLitGUI.prototype._startExpress = function () {
     if (mediaType !== 'application/json') {
       return res.status(415).json({ error: 'content-type must be application/json' });
     }
-    if (!self.pairKey) {
-      return res.status(409).json({ error: 'pairing unavailable', state: 'starting' });
-    }
-    var raw = openSealed(self.pairKey, req.body && req.body.sealed);
-    var code = String(raw || '').replace(/[^A-Za-z0-9]/g, '').toUpperCase();
-    if (!code || code.length > 32) {
+    var refuse = function (state) {
+      res.status(409).json({ error: 'pairing unavailable', state: state });
+    };
+    var body = req.body || {};
+    var refused = self.pairKey ? self._pairRefusal(self._readStatus(), body.origin) : 'starting';
+    if (refused) return refuse(refused);
+    if (typeof body.sealed !== 'string' || body.sealed.length !== SEALED_LENGTH) {
       return res.status(400).json({ error: 'invalid code' });
     }
+    var now = process.uptime();
+    self.pairOpened = self.pairOpened.filter(function (at) { return at > now - 60; });
+    if (self.pairOpening || self.pairOpened.length >= OPENED_PER_MINUTE) return refuse('busy');
+    self.pairOpened.push(now);
+    self.pairOpening = true;
 
-    // ONE status snapshot decides both "waiting for a code" and the API
-    // origin the running service has published (T72 round 8). It must
-    // equal root's api-base: during an api-base change the old service
-    // can still say idle for the old origin, and its code must not be
-    // tagged for the new one -> 409 "transition". A client may send the
-    // origin it displayed ("origin"); a different one is stale -> 409.
-    // The drop is tagged from the validated snapshot.
-    var state = 'unavailable';
-    var status = self._readStatus();
-    if (status && status.state) state = status.state;
-    if (!linking.waitsForCode(status)) {
-      return res.status(409).json({ error: 'pairing unavailable', state: state });
-    }
-    if (self.linkWindow.secondsLeft(status) <= 0) {
-      return res.status(409).json({ error: 'pairing unavailable', state: 'closed' });
-    }
-    var origin = readApiBase(self.apiBaseFile);
-    if (!origin) {
-      return res.status(409).json({ error: 'pairing unavailable', state: 'unavailable' });
-    }
-    if (typeof status.origin !== 'string' || status.origin !== origin) {
-      return res.status(409).json({ error: 'pairing unavailable', state: 'transition' });
-    }
-    if (req.body.origin !== undefined && req.body.origin !== status.origin) {
-      return res.status(409).json({ error: 'pairing unavailable', state: 'stale' });
-    }
-
-    try {
-      writePairCode(self.pairDir, status.origin, code);
-    } catch (e) {
-      // The service takes a queued code within seconds; the first one stands.
-      if (e && e.code === 'EEXIST') {
-        return res.status(409).json({ error: 'pairing unavailable', state: 'queued' });
+    self.pairKey.open(body.sealed).then(function (raw) {
+      self.pairOpening = false;
+      var code = String(raw || '').replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+      if (!code || code.length > 32) {
+        return res.status(400).json({ error: 'invalid code' });
       }
-      // Never the exception text: a symlink error quotes the link's target, which is the code.
-      self.logger.warn('[LitGUI] Could not write pairing code (' + ((e && e.code) || 'unknown error') + ')');
-      return res.status(500).json({ error: 'could not write pairing code' });
-    }
-    self._announceLink();
-    res.status(200).json({ accepted: true });
+      // The drop is tagged from the snapshot that allowed it.
+      var status = self._readStatus();
+      var refused = self._pairRefusal(status, body.origin);
+      if (refused) return refuse(refused);
+      try {
+        writePairCode(self.pairDir, status.origin, code);
+      } catch (e) {
+        // The service takes a queued code within seconds; the first one stands.
+        if (e && e.code === 'EEXIST') return refuse('queued');
+        // Never the exception text: a symlink error quotes the link's target, which is the code.
+        self.logger.warn('[LitGUI] Could not write pairing code (' + ((e && e.code) || 'unknown error') + ')');
+        return res.status(500).json({ error: 'could not write pairing code' });
+      }
+      self._announceLink();
+      res.status(200).json({ accepted: true });
+    }).catch(next);
   });
 
   // T70-T round 5: a player tap from the LAN page (same handler as the pluginEndpoint path).

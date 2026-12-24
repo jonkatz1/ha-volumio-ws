@@ -125,8 +125,10 @@ const sealed = (body, key = controller.pairKey.modulus) => {
   const { code, ...rest } = JSON.parse(body);
   return JSON.stringify({ sealed: sealCode(code, key), ...rest });
 };
-const pair = (host, contentType = "application/json", body = sealed('{"code":"ABCD1234"}')) =>
-  request({ method: "POST", urlPath: "/api/pair", host, contentType, body });
+const pair = (host, contentType = "application/json", body = sealed('{"code":"ABCD1234"}')) => {
+  controller.pairOpened = []; // the cap per minute has its own test
+  return request({ method: "POST", urlPath: "/api/pair", host, contentType, body });
+};
 const pairCode = (body) => pair("localhost", "application/json", sealed(body));
 
 before(async () => {
@@ -324,6 +326,7 @@ test("CORS does not reflect a different IPv6 host", async () => {
 test("pair: empty JSON POST (no body framing at all) reaches the route's 400, not 415", async () => {
   // Raw socket: neither Content-Length nor Transfer-Encoding, the case
   // where req.is() returns null although application/json is declared.
+  setStatus("idle");
   const raw = await new Promise((resolve, reject) => {
     const s = net.connect(port, "127.0.0.1", () => {
       s.end("POST /api/pair HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n");
@@ -333,6 +336,7 @@ test("pair: empty JSON POST (no body framing at all) reaches the route's 400, no
     s.on("end", () => resolve(data));
     s.on("error", reject);
   });
+  setStatus(null);
   assert.match(raw, /^HTTP\/1\.1 400 /, raw.split("\r\n")[0]);
 });
 
@@ -504,6 +508,47 @@ test("pair: a linked player takes no code, whatever its tunnel does; the switch 
       assert.equal(controller.linkWindow.secondsLeft({ state: "idle" }), 0, "a link closes it");
     }
   } finally {
+    controller.linkWindow.open();
+    setStatus(null);
+  }
+});
+
+test("pair: a code is decrypted only when it could be taken, one at a time and ten a minute", async () => {
+  const { open } = controller.pairKey;
+  const body = sealed('{"code":"ABCD1234"}');
+  const post = (b = body) => request({ method: "POST", urlPath: "/api/pair", host: "localhost", contentType: "application/json", body: b });
+  let opened = 0;
+  let finish = [];
+  controller.pairKey.open = () => { opened++; return new Promise((r) => finish.push(r)); };
+  try {
+    for (const state of ["running", "claiming", null]) {
+      setStatus(state);
+      assert.equal((await post()).status, 409);
+    }
+    setStatus("idle");
+    controller.linkWindow.close();
+    assert.equal(JSON.parse((await post()).body).state, "closed");
+    controller.linkWindow.open();
+    assert.equal((await post('{"sealed":"AAAA"}')).status, 400);
+    assert.equal(opened, 0);
+
+    controller.pairOpened = [];
+    const first = post();
+    while (!opened) await new Promise((r) => setTimeout(r, 5));
+    assert.equal(JSON.parse((await post()).body).state, "busy");
+    controller.linkWindow.close(); // switched off meanwhile
+    finish.pop()("ABCD1234");
+    assert.equal(JSON.parse((await first).body).state, "closed");
+    assert.deepEqual(pairDirEntries(), []);
+    controller.linkWindow.open();
+
+    controller.pairKey.open = async () => { opened++; return null; };
+    for (let i = 1; i < 10; i++) assert.equal((await post()).status, 400);
+    assert.equal(JSON.parse((await post()).body).state, "busy");
+    assert.equal(opened, 10);
+  } finally {
+    controller.pairKey.open = open;
+    controller.pairOpened = [];
     controller.linkWindow.open();
     setStatus(null);
   }
