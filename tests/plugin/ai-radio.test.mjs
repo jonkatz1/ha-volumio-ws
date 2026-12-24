@@ -1009,6 +1009,35 @@ test("years: from the info of the album browsed anyway; of two different years t
   assert.deepEqual([w[local.title], w[elsewhere.title]], [1959, undefined]);
 }));
 
+test("years: the kept copy of a song gets the earliest year among its copies; its own year wins; a local song stays without one only when no copy has one", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const copies = (title, ...list) => list.map(([service, album, more]) => songOf(service, "Nirvana", album, { title, ...more }));
+  const y = await yearsFor(env, { "jazz one": answer(
+    ...copies("Local", ["mpd", "Mine"], ["qobuz", "Best Of"], ["tidal", "Nevermind"]),
+    ...copies("Reversed", ["tidal", "Nevermind"], ["qobuz", "Best Of"], ["mpd", "Mine"]),
+    ...copies("Streamed", ["qobuz", "Best Of"], ["tidal", "Nevermind"]), // the kept copy's album is a later collection
+    ...copies("Own", ["mpd", "Mine", { year: 1993 }], ["tidal", "Nevermind"]),
+    ...copies("Twin's own", ["mpd", "Mine"], ["qobuz", "Unknown", { year: 1989 }], ["tidal", "Nevermind"]),
+    ...copies("None", ["mpd", "Mine"], ["qobuz", "Unknown"]),
+    albumOf("qobuz", "Nirvana", "Best Of", 2002), albumOf("tidal", "Nirvana", "Nevermind", 1991)) });
+  const seen = Object.fromEntries(["Local", "Reversed", "Streamed", "Own", "Twin's own", "None"].map((k) => [k, y[k]]));
+  assert.deepEqual(seen, { Local: 1991, Reversed: 1991, Streamed: 1991, Own: 1993, "Twin's own": 1989, None: undefined });
+}));
+
+test("years: with want.versions a live version doesn't take the studio year, only that of its own recording's copies", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const items = [
+    songOf("mpd", "Nirvana", "Mine", { title: "Polly (Live)" }), songOf("tidal", "Nirvana", "Nevermind", { title: "Polly" }),
+    songOf("mpd", "Nirvana", "Mine", { title: "Lithium (Live)" }), songOf("qobuz", "Nirvana", "Live at Reading", { title: "Lithium - Live" }), songOf("tidal", "Nirvana", "Nevermind", { title: "Lithium" }),
+    albumOf("tidal", "Nirvana", "Nevermind", 1991), albumOf("qobuz", "Nirvana", "Live at Reading", 2009),
+  ];
+  env.stepScript.plan = { status: 200, body: { ...PLAN, want: { artists: ["Nirvana"], versions: true } } };
+  const y = await yearsFor(env, { "jazz one": answer(...items) });
+  assert.deepEqual([y["Polly (Live)"], y.Polly, y["Lithium (Live)"], y.Lithium], [undefined, 1991, 2009, 1991]);
+}));
+
 test("years: they never cost a candidate, and the request stays within its cap", withEnv(async (env) => {
   env.start();
   await env.consent();

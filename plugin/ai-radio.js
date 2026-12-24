@@ -1287,11 +1287,29 @@ function albumKey(service, artist, album) {
   return a && t ? [service, a, t].join('\u0000') : '';
 }
 
+/** Keeps the earliest year of a key. */
+function keepEarliest(years, key, y) {
+  if (!(years.get(key) <= y)) years.set(key, y);
+}
+
 /** Notes an album's year; of two different ones the earliest stays (a reissue under the same title). */
 function noteYear(years, service, artist, album, year) {
   var key = albumKey(service, keyText(artist), keyText(album));
   var y = yearOf(year);
-  if (key && y !== null && !(years.get(key) <= y)) years.set(key, y);
+  if (key && y !== null) keepEarliest(years, key, y);
+}
+
+/**
+ * Candidate key -> the earliest year among its copies, each copy's own or else its album's: the copy
+ * dedupe keeps (local first) is mostly one without a year. A key for want.versions is one recording's.
+ */
+function songYears(cands, albumYears) {
+  var years = new Map();
+  cands.forEach(function (c) {
+    var y = c.year !== undefined ? c.year : albumYears.get(albumKey(c.service, c.full.artist, c.full.album));
+    if (y !== undefined) keepEarliest(years, c.key, y);
+  });
+  return years;
 }
 
 /** §5.2 step 2: a validated candidate or null. */
@@ -1529,6 +1547,7 @@ AiRadio.prototype._runJob = function (job) {
         tracks.add(k);
         return true;
       });
+      var borrowed = songYears(all, years);
       var cands = dedupe(all, queued).slice(0, CANDIDATES_MAX);
       var rows = [];
       var map = new Map();
@@ -1542,12 +1561,11 @@ AiRadio.prototype._runJob = function (job) {
         if (Buffer.byteLength(JSON.stringify(body), 'utf8') > PICK_BYTES_MAX) { rows.pop(); break; }
         map.set(row.id, c);
       }
-      // The albums' years go into what is left of the cap: no candidate is left out for one.
+      // A song's own year is in its row; the others go into what is left of the cap: no candidate is left out for one.
       var room = Math.floor((PICK_BYTES_MAX - Buffer.byteLength(JSON.stringify(body), 'utf8')) / YEAR_BYTES);
       rows.forEach(function (row) {
         if (row.y !== undefined || room < 1) return;
-        var c = map.get(row.id);
-        var y = years.get(albumKey(c.service, c.full.artist, c.full.album));
+        var y = borrowed.get(map.get(row.id).key);
         if (y !== undefined) { row.y = y; room--; }
       });
       if (rows.length < MIN_PICKS) throw new JobStop('not_enough_matches');
