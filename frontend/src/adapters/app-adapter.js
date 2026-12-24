@@ -71,6 +71,12 @@ const OUTDATES = {
 // ("http://192.168.1.20:3000/albumart?…"): here it is the player-relative "/albumart?…" again.
 const HOSTED_ART = /"https?:\/\/[^"/]+(\/albumart["?])/g;
 
+// Pictures from the web are only shown over https (the page's Content-Security-Policy). Radio logos come with
+// "http://"; the same address over https is asked for instead.
+const WEB_ART = /"(albumart|icon)":"http:\/\//g;
+
+const appArt = (json) => json.replace(HOSTED_ART, '"$1').replace(WEB_ART, '"$1":"https://');
+
 // What the native layer puts in place of a message over its limit: ["litgui:tooLarge", event].
 const TOO_LARGE = '42["litgui:tooLarge",';
 
@@ -289,7 +295,7 @@ export class AppAdapter extends VolumioAdapter {
       this._onTooLarge(JSON.parse(raw.slice(2))[1]);
       return;
     }
-    super._dispatchEvent(raw.replace(HOSTED_ART, '"$1'));
+    super._dispatchEvent(appArt(raw));
   }
 
   _onHandshakeAck() {
@@ -327,7 +333,7 @@ export class AppAdapter extends VolumioAdapter {
   }
 
   _onDeviceState(data) {
-    const state = JSON.parse(JSON.stringify(data).replace(HOSTED_ART, '"$1'));
+    const state = JSON.parse(appArt(JSON.stringify(data)));
     super._onDeviceState(state);
     this._keepState(state);
   }
