@@ -46,7 +46,7 @@ class FakePipe extends EventTarget {
   }
   drop(code = 1006) { this.readyState = 3; this.dispatchEvent(Object.assign(new Event("close"), { code })); }
   frame(data) { this.dispatchEvent(new MessageEvent("message", { data })); }
-  event(name, data) { this.frame(`42${JSON.stringify([name, data])}`); }
+  event(...event) { this.frame(`42${JSON.stringify(event)}`); }
   open() { this.readyState = 1; this.dispatchEvent(new Event("open")); }
   accept(started = { songs: 1 }) { this.open(); this.frame(OPEN); this.frame("40"); this.event("pushMyCollectionStats", started); }
   asked(name) { return this.sent.filter((s) => s.startsWith(`42["${name}"`)).length; }
@@ -636,8 +636,19 @@ test("a page is asked for once, then shown from the cache and refreshed behind i
 /** The marks of the lists asked for on this connection, oldest first. */
 const refs = (net) => net.pipe.sent.filter((m) => m.startsWith('42["browseLibrary"')).map((m) => JSON.parse(m.slice(2))[1].ref);
 
+/** Connected to a player that has shown that it returns the mark. */
+async function marked() {
+  const s = await connected();
+  const call = s.a.call("browse", { uri: "first" });
+  await flush();
+  s.net.pipe.event("pushBrowseLibrary", { ...page("first"), ref: refs(s.net)[0] });
+  await call;
+  s.net.pipe.sent.length = 0;
+  return s;
+}
+
 test("two pages asked for together go out together; each answer reaches its own, whichever comes first", async () => {
-  const { a, net, cache } = await connected();
+  const { a, net, cache } = await marked();
   const [x, y] = [a.call("browse", { uri: "x" }), a.call("browse", { uri: "y" })];
   await flush();
   const [rx, ry] = refs(net);
@@ -659,7 +670,7 @@ test("the same page asked for again before its answer is one request", async () 
 });
 
 test("a page that never comes holds up no other and leaves the socket; its late answer is nobody's", async () => {
-  const { a, net, cache } = await connected();
+  const { a, net, cache } = await marked();
   const slow = a.call("browse", { uri: "slow" });
   const next = a.call("browse", { uri: "next" });
   await flush();
@@ -673,6 +684,29 @@ test("a page that never comes holds up no other and leaves the socket; its late 
   assert.equal(net.pipes.length, 1);
   assert.equal(await cache.page(ME.id, "browse:slow"), null);
   assert.equal(titleOf((await cache.page(ME.id, "browse:next")).value), "next");
+});
+
+test("a player that doesn't return the mark: a page is never shown or cached as another; one given up isn't asked for unprompted", async () => {
+  const { a, net, cache } = await connected();
+  const x = a.call("browse", { uri: "x" });
+  const favourites = a.call("favorites_list");
+  await flush();
+  assert.equal(net.pipe.asked("browseLibrary"), 1);
+  net.pipe.event("pushBrowseLibrary", page("X"));
+  await flush();
+  net.pipe.event("pushBrowseLibrary", page("Favourites"));
+  assert.deepEqual([titleOf(await x), (await favourites).response.items[0].title], ["X", "Favourites"]);
+  await flush();
+  assert.equal(titleOf((await cache.page(ME.id, "browse:x")).value), "X");
+  assert.equal((await cache.page(ME.id, "favorites")).value.response.items[0].title, "Favourites");
+
+  const slow = a.call("browse", { uri: "slow" });
+  await flush();
+  for (let s = 0; s < 60; s++) { mock.timers.tick(1000); net.pipe.frame("3"); await flush(); }
+  assert.equal((await slow).missed, true);
+  assert.equal(net.pipes.length, 2);
+  assert.equal(a.wentUnanswered({ service: "browse", data: { uri: "slow" } }), true);
+  assert.equal(a.wentUnanswered({ service: "browse", data: { uri: "x" } }), false);
 });
 
 test("a search that never comes: a new socket, and it isn't asked for again unprompted", async () => {
@@ -869,12 +903,12 @@ test("the player restarts while the app is open: nothing that needs its music is
   mock.timers.tick(1000);
   net.pipe.event("pushMyCollectionStats", { songs: 1 });
   await flush();
-  assert.deepEqual(songs(net), [["browseLibrary", "albums://"], ["browseLibrary", "favourites"], ["addToQueue", "a"], ["replaceAndPlay", "c"]]);
+  assert.deepEqual(songs(net), [["browseLibrary", "albums://"], ["addToQueue", "a"], ["replaceAndPlay", "c"]]);
   assert.deepEqual([await added, await older, await newer].map((r) => r.response.success), [true, false, true]);
-  const refs = net.pipe.sent.filter((s) => s.startsWith('42["browseLibrary"')).map((s) => JSON.parse(s.slice(2))[1].ref);
-  net.pipe.event("pushBrowseLibrary", { ...page("Favourites"), ref: refs[1] });
-  net.pipe.event("pushBrowseLibrary", { ...page("Albums"), ref: refs[0] });
+  net.pipe.event("pushBrowseLibrary", { ...page("Albums"), ref: refs(net)[0] });
   assert.equal(titleOf(await page1), "Albums");
+  await flush();
+  net.pipe.event("pushBrowseLibrary", { ...page("Favourites"), ref: refs(net)[1] });
   assert.equal((await favourites).response.items[0].title, "Favourites");
   assert.equal(net.pipes.length, 3);
 });
@@ -887,6 +921,39 @@ test("a page over the app's limit is answered at once and not cached", async () 
   assert.equal(titleOf(await asked), undefined);
   await flush();
   assert.equal(await cache.page(ME.id, "browse:x"), null);
+});
+
+test("a list over the limit ends its own request and no other", async () => {
+  const { a, net, cache } = await marked();
+  const ended = [];
+  const ask = (name, service, data) => a.call(service, data).then((r) => { ended.push([name, !!r.missed]); return r; });
+  ask("search 1", "search", { query: "one" });
+  ask("large", "browse", { uri: "large" });
+  const small = ask("small", "browse", { uri: "small" });
+  await flush();
+  const [large, other] = refs(net);
+  net.pipe.event("litgui:tooLarge", "pushBrowseLibrary", { ref: large });
+  await flush();
+  assert.deepEqual(ended, [["large", true]]);
+  net.pipe.event("litgui:tooLarge", "pushBrowseLibrary"); // one nobody asked for
+  await flush();
+  assert.equal(ended.length, 1);
+
+  // The search is still out: the next one waits, and never gets its answer.
+  const next = ask("search 2", "search", { query: "two" });
+  await flush();
+  assert.equal(net.pipe.asked("search"), 1);
+  net.pipe.event("litgui:tooLarge", "pushBrowseLibrary", { search: true });
+  await flush();
+  assert.deepEqual(ended.at(-1), ["search 1", true]);
+  assert.equal(net.pipe.asked("search"), 2);
+  net.pipe.event("pushBrowseLibrary", { navigation: { ...page("two").navigation, isSearchResult: true } });
+  assert.equal(titleOf(await next), "two");
+  net.pipe.event("pushBrowseLibrary", { ...page("small"), ref: other });
+  assert.equal(titleOf(await small), "small");
+  await flush();
+  assert.equal(titleOf((await cache.page(ME.id, "search:two")).value), "two");
+  assert.equal(await cache.page(ME.id, "search:one"), null);
 });
 
 test("clear cache: an answer asked for before it is not kept, one asked for after it is", async () => {

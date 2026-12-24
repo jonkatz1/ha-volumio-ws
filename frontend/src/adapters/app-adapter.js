@@ -77,7 +77,7 @@ const WEB_ART = /"(albumart|icon)":"http:\/\//g;
 
 const appArt = (json) => json.replace(HOSTED_ART, '"$1').replace(WEB_ART, '"$1":"https://');
 
-// What the native layer puts in place of a message over its limit: ["litgui:tooLarge", event].
+// What the native layer puts in place of a message over its limit: ["litgui:tooLarge", event, whose?].
 const TOO_LARGE = '42["litgui:tooLarge",';
 
 // Every entry is a row on screen, however short it is.
@@ -316,7 +316,8 @@ export class AppAdapter extends VolumioAdapter {
 
   _dispatchEvent(raw) {
     if (raw.startsWith(TOO_LARGE)) {
-      this._onTooLarge(JSON.parse(raw.slice(2))[1]);
+      const [, event, whose] = JSON.parse(raw.slice(2));
+      this._onTooLarge(event, whose);
       return;
     }
     super._dispatchEvent(appArt(raw));
@@ -361,18 +362,19 @@ export class AppAdapter extends VolumioAdapter {
     this._cache.putLast(this._playerId, "state", state);
   }
 
-  /** The player sent `event` with more than the app takes; the content was thrown away on arrival. */
-  _onTooLarge(event) {
+  /**
+   * The player sent `event` with more than the app takes; the content was thrown away on arrival. `whose`, for
+   * a list: { search: true } or { ref }, whichever it had. Only the request it answers ends.
+   */
+  _onTooLarge(event, whose) {
     if (event === "pushQueue") {
       this._onPushQueue([]);
       this._queueTooLarge = true;
       this._largeAsked = this._connection;
       this._notifyQueue(this._queue);
     } else if (event === "pushBrowseLibrary") {
-      // Which one it was isn't known any more.
-      for (const key of ["browseLibrary:browse", "browseLibrary:search"]) {
-        while (this._pendingResponses.has(key)) this._resolvePending(key, null);
-      }
+      if (whose?.search) this._resolvePending("browseLibrary:search", null);
+      else this._onBrowseAnswer(null, whose?.ref);
     }
   }
 
@@ -487,7 +489,10 @@ export class AppAdapter extends VolumioAdapter {
     if (answer === null) {
       this._missing.add(responseKey);
       // Given up, and not because the connection ended: the base adapter replaced the socket for it.
-      if (event === "search" && Date.now() - asked >= timeoutMs) this._unanswered = PAGES.search({ query: data.value });
+      if (Date.now() - asked >= timeoutMs) {
+        if (event === "search") this._unanswered = PAGES.search({ query: data.value });
+        else if (event === "browseLibrary" && !this._refSeen) this._unanswered = data.uri === "favourites" ? PAGES.favorites_list() : PAGES.browse(data);
+      }
     }
     return answer;
   }
