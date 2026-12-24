@@ -169,6 +169,58 @@ test("art keeps to the player's own path: out to the queue, and back from other 
   assert.equal(a.getState().albumArt, shown);
 });
 
+test("radio logos given with http are asked for over https; streams and the player's own art are left as they are", async () => {
+  const { a, net } = await connected();
+  const stream = "http://stream.example/radio.mp3";
+  net.pipe.event("pushState", { status: "play", service: "webradio", title: "Christmas", uri: stream, albumart: "http://cdn-profiles.tunein.com/s142273/images/logoq.png?t=1" });
+  await flush();
+  const shown = a.getState();
+  assert.equal(shown.albumArt, "https://cdn-profiles.tunein.com/s142273/images/logoq.png?t=1");
+  assert.equal(shown.uri ?? a._state.uri, stream);
+  const page = a.call("browse", { uri: "radio" });
+  await flush();
+  const item = { service: "webradio", type: "webradio", title: "One", uri: stream };
+  net.pipe.event("pushBrowseLibrary", { navigation: { lists: [{ items: [{ ...item, albumart: "http://cdn-radiotime-logos.tunein.com/s258389q.png" }, { ...item, albumart: "http://192.168.1.20:3000/albumart?web=a" }] }] } });
+  const text = JSON.stringify(await page);
+  assert.match(text, /"https:\/\/cdn-radiotime-logos\.tunein\.com\/s258389q\.png"/);
+  assert.ok(text.includes(stream) && !text.includes("https://stream") && !text.includes("https://192.168"));
+});
+
+test("back in the app: connected again at once, however long the wait has become", async () => {
+  const on = {};
+  const { addEventListener } = document;
+  document.addEventListener = (type, fn) => { on[type] = fn; };
+  try {
+    const { a, net } = await connected();
+    const show = (state) => { document.visibilityState = state; on.visibilitychange(); };
+    show("hidden");
+    net.pipe.drop(1001); // the native layer closes it, and Android blocks the network
+    for (let i = 0; i < 4; i++) {
+      const n = net.pipes.length;
+      for (let s = 0; net.pipes.length === n; s++) {
+        assert.ok(s < 120, "it goes on trying");
+        mock.timers.tick(1000);
+        await flush();
+      }
+      net.pipe.drop(1006);
+      await flush();
+    }
+    const n = net.pipes.length;
+    mock.timers.tick(20_000);
+    await flush();
+    assert.equal(net.pipes.length, n, "a long wait by now");
+    show("visible");
+    await flush();
+    assert.equal(net.pipes.length, n + 1, "not a millisecond later");
+    net.pipe.accept();
+    await flush();
+    assert.equal(a.offline, false);
+  } finally {
+    document.visibilityState = "visible";
+    document.addEventListener = addEventListener;
+  }
+});
+
 test("player list: what each plugin state says", () => {
   for (const [plugin, { text }] of Object.entries(pluginStates.labels)) {
     assert.equal(playerStatus({ ...ME, plugin }), text);
