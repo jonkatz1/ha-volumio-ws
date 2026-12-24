@@ -27,7 +27,8 @@ class FakeSocket {
   send(m) { this.sent.push(m); }
 }
 
-async function connected() {
+/** `proven`: this player has shown that it returns the ref. */
+async function connected(proven = true) {
   globalThis.WebSocket = FakeSocket;
   const adapter = new VolumioAdapter();
   const connecting = adapter.connect({ host: "player" });
@@ -35,7 +36,16 @@ async function connected() {
   for (const data of ['0{"sid":"s","pingInterval":25000,"pingTimeout":5000}', "40"]) socket.listeners.message({ data });
   await connecting;
   socket.receive("pushMyCollectionStats", { songs: 1 });
+  if (proven) await prove(adapter, socket);
   return { adapter, socket };
+}
+
+async function prove(adapter, socket) {
+  const call = adapter.call("browse", { uri: "first" });
+  await tick();
+  socket.receive("pushBrowseLibrary", page("first", socket.of("browseLibrary")[0].ref));
+  await call;
+  socket.sent.length = 0;
 }
 
 function timed(name, fn) {
@@ -83,12 +93,68 @@ timed("browse: an answer after the request was given up goes to nobody", async (
   await adapter.disconnect();
 });
 
-timed("browse: a Volumio that doesn't return the ref", async () => {
-  const { adapter, socket } = await connected();
-  const call = adapter.call("browse", { uri: "a" });
+const uris = (socket) => socket.of("browseLibrary").map((b) => b.uri);
+
+timed("browse: a Volumio that doesn't return the ref gets one list request at a time, so no list is taken for another", async () => {
+  const { adapter, socket } = await connected(false);
+  const a = adapter.call("browse", { uri: "a" });
+  const favourites = adapter.call("favorites_list");
+  const b = adapter.call("browse", { uri: "b" });
   await tick();
+  assert.deepEqual(uris(socket), ["a"]);
   socket.receive("pushBrowseLibrary", page("a"));
-  assert.equal(first(await call), "a");
+  await tick();
+  assert.deepEqual(uris(socket), ["a", "favourites"]);
+  socket.receive("pushBrowseLibrary", page("favourites"));
+  await tick();
+  socket.receive("pushBrowseLibrary", page("b"));
+  assert.deepEqual([first(await a), (await favourites).response.items, first(await b)], ["a", [{ uri: "favourites" }], "b"]);
+  await adapter.disconnect();
+});
+
+timed("browse: the first answer with a ref lets the others go together; a new connection has to show it again", async () => {
+  const { adapter, socket } = await connected(false);
+  const lists = ["a", "b", "c"].map((uri) => adapter.call("browse", { uri }));
+  await tick();
+  assert.deepEqual(uris(socket), ["a"]);
+  socket.receive("pushBrowseLibrary", page("a", socket.of("browseLibrary")[0].ref));
+  await tick();
+  assert.deepEqual(uris(socket), ["a", "b", "c"]);
+  const [, b, c] = socket.of("browseLibrary");
+  socket.receive("pushBrowseLibrary", page("c", c.ref));
+  socket.receive("pushBrowseLibrary", page("b", b.ref));
+  assert.deepEqual((await Promise.all(lists)).map(first), ["a", "b", "c"]);
+
+  socket.readyState = 3;
+  socket.listeners.close({ code: 1006 });
+  mock.timers.tick(5000);
+  const next = FakeSocket.last;
+  next.listeners.message({ data: "40" });
+  next.receive("pushMyCollectionStats", { songs: 1 });
+  adapter.call("browse", { uri: "d" });
+  adapter.call("browse", { uri: "e" });
+  await tick();
+  assert.deepEqual(uris(next), ["d"]);
+  await adapter.disconnect();
+});
+
+timed("browse: without a ref, a list given up takes its socket with it, and the one that waited goes out on the next", async () => {
+  const { adapter, socket } = await connected(false);
+  const slow = adapter.call("browse", { uri: "slow" });
+  const favourites = adapter.call("favorites_list");
+  await tick();
+  mock.timers.tick(60000);
+  assert.equal((await slow).missed, true);
+  const next = FakeSocket.last;
+  assert.notEqual(next, socket);
+  await tick();
+  next.listeners.message({ data: "40" });
+  next.receive("pushMyCollectionStats", { songs: 1 });
+  await tick();
+  assert.deepEqual([uris(socket), uris(next)], [["slow"], ["favourites"]]);
+  socket.receive("pushBrowseLibrary", page("slow, late"));
+  next.receive("pushBrowseLibrary", page("favourites"));
+  assert.deepEqual((await favourites).response.items, [{ uri: "favourites" }]);
   await adapter.disconnect();
 });
 

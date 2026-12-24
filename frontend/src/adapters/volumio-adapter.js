@@ -380,7 +380,8 @@ export class VolumioAdapter {
     // FIFO pending response queues (browseLibrary uses :browse / :search keys)
     this._pendingResponses = new Map();
     this._browseRef = 0;              // see _browse
-    this._refSeen = false;            // this Volumio returns it
+    this._refSeen = false;            // on this connection Volumio has returned it
+    this._browseOut = null;           // until then: the list it hasn't answered yet
     this._searchSeq = 0;              // see _search
     this._searchOut = null;           // the search Volumio hasn't answered yet
     this._ackWaiters = [];            // () => void, called at the next handshake
@@ -641,10 +642,31 @@ export class VolumioAdapter {
     }
   }
 
-  /** A page, or null when no answer came. Volumio returns `ref`, so answers can come in any order. */
-  _browse(uri) {
+  /**
+   * A page, or null when no answer came. Volumio returns `ref`, so answers can come in any order. Until
+   * it has done so on this connection, one list is out at a time: an answer without it could be anyone's.
+   */
+  async _browse(uri) {
+    while (!this._refSeen && this._browseOut) {
+      await this._browseOut;
+      await this._nextSocket();
+    }
     const ref = String((this._browseRef += 1));
-    return this._emitAndWait("browseLibrary", { uri: uri || "", ref }, "browseLibrary:browse", LIST_ANSWER_MS, ref);
+    const answer = this._emitAndWait("browseLibrary", { uri: uri || "", ref }, "browseLibrary:browse", LIST_ANSWER_MS, ref);
+    if (this._refSeen) return answer;
+    this._browseOut = answer;
+    const result = await answer;
+    if (this._browseOut === answer) this._browseOut = null;
+    return result;
+  }
+
+  /** A request without an answer took the socket with it: what waited for it goes out on the next one. */
+  async _nextSocket() {
+    if (this._handshakeComplete || this._shuttingDown) return;
+    await new Promise((resolve) => {
+      this._ackWaiters.push(resolve);
+      setTimeout(resolve, RESPONSE_TIMEOUT_MS);
+    });
   }
 
   /**
@@ -655,13 +677,7 @@ export class VolumioAdapter {
     const seq = (this._searchSeq += 1);
     if (this._searchOut) {
       while (this._searchOut) await this._searchOut;
-      // That one was given up, and the socket with it: this one goes out on the next.
-      if (!this._handshakeComplete && !this._shuttingDown) {
-        await new Promise((resolve) => {
-          this._ackWaiters.push(resolve);
-          setTimeout(resolve, RESPONSE_TIMEOUT_MS);
-        });
-      }
+      await this._nextSocket();
     }
     if (seq !== this._searchSeq) return null;
     this._searchOut = this._emitAndWait("search", { value: query }, "browseLibrary:search", LIST_ANSWER_MS);
@@ -1552,6 +1568,7 @@ export class VolumioAdapter {
     this._wt("getState sent");
     this._emit("getState");
     this._emit("getBrowseSources");
+    this._refSeen = false;
     this._endStart(false); // a new connection may be a Volumio that was just restarted
     this._startSaidNo = false;
     this._askStarted();
@@ -1670,6 +1687,10 @@ export class VolumioAdapter {
       return;
     }
     const { ref, ...page } = data || {};
+    this._onBrowseAnswer(page, ref);
+  }
+
+  _onBrowseAnswer(page, ref) {
     // Volumio also sends lists nobody asked for (after a favourite or a playlist song was removed).
     if (ref === undefined && this._refSeen) return;
     if (ref !== undefined) this._refSeen = true;
@@ -1809,8 +1830,9 @@ export class VolumioAdapter {
         }
         console.warn(`[volumio-adapter] Timeout waiting for ${event}`);
         resolve(null);
-        // Its answer may still come, and would be taken for the next search's.
-        if (event === "search" && this._handshakeComplete) this._reconnectFresh();
+        // Its answer may still come, and would be taken for the next search's or list's.
+        const isUnmarked = event === "search" || (event === "browseLibrary" && !this._refSeen);
+        if (isUnmarked && this._handshakeComplete) this._reconnectFresh();
       }, timeoutMs);
 
       const sent = this._sendRaw(
