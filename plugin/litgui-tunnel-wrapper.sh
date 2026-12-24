@@ -206,12 +206,16 @@ json_escape() {
 # "error" can be a crashed tunnel): /api/pair takes no code then.
 # "unlinked": "<boot id> <uptime>" of the last confirmed removal, until
 # the player is linked again: link-window.js takes a code for a while.
+# Kept in RUN_DIR/unlinked over a restart of this service.
 UNLINKED_AT=""
 ACTIVE_ORIGIN=""
 status_write() {
   local id="" claimed=false tmp="$RUN_DIR/.status.json.$$"
   [[ "$DEVICE_ID" =~ $UUID_RE ]] && id="$DEVICE_ID"
-  if [ -f "$CLAIMED_FLAG" ]; then claimed=true; UNLINKED_AT=""; fi
+  if [ -f "$CLAIMED_FLAG" ]; then
+    claimed=true
+    if [ -n "$UNLINKED_AT" ]; then UNLINKED_AT=""; rm -f -- "$RUN_DIR/unlinked" 2>/dev/null || true; fi
+  fi
   {
     printf '{"state":"%s","detail":"%s","deviceId":"%s","name":"%s","origin":"%s","claimed":%s,"unlinked":"%s"}\n' \
       "$(json_escape "$1")" "$(json_escape "${2:-}")" "$id" "${DEVICE_NAME:-}" "$(json_escape "$ACTIVE_ORIGIN")" "$claimed" "$(json_escape "$UNLINKED_AT")" \
@@ -1443,6 +1447,7 @@ confirm_revoke() {
         IDLE_DETAIL="access revoked -- enter a new pairing code"
         boot_id; mono_now
         UNLINKED_AT="$BOOT $NOW"
+        { echo "$UNLINKED_AT" > "$RUN_DIR/unlinked"; } 2>/dev/null || true
         CONFIRM_RESULT=cleared
         return 0
         ;;
@@ -1754,6 +1759,7 @@ supervise() {
 }
 
 main() {
+  { read -r UNLINKED_AT < "$RUN_DIR/unlinked"; } 2>/dev/null || UNLINKED_AT=""
   # Non-pairable until this run has decided (status.json survives
   # restarts, so a stale idle/error must not let /api/pair accept a code
   # before a pending claim is resumed).
