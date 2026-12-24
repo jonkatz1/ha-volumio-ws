@@ -16,7 +16,7 @@
     "architectures": ["armhf", "amd64"],
     "os": ["bookworm"],
     "details": "A beautiful, audiophile-grade alternative UI for Volumio. Provides a polished playback, browse, and queue experience with high-quality album art, audio quality badges, and direct deep links into Volumio system pages.",
-    "changelog": "0.2.0: Remote access: pair your player with your LitGUI account and use it from anywhere through a secure link, with a link to your LitGUI dashboard in Settings. Remote access pauses when a subscription lapses and resumes when it is renewed. Shortcut taps work over HTTPS. The player refreshes itself when your phone or tablet wakes up. Seek within a track from your phone. Uninstalling the plugin ends remote access. Security and reliability hardening. 0.1.x: Initial release"
+    "changelog": "0.2.0: Remote access (Volumio 4): pair your player with your LitGUI account and use it from anywhere through a secure link, with a link to your LitGUI dashboard in Settings. Remote access pauses when a subscription lapses and resumes when it is renewed. Shortcut taps work over HTTPS. The player refreshes itself when your phone or tablet wakes up. Seek within a track from your phone. Uninstalling the plugin ends remote access. Security and reliability hardening. 0.1.x: Initial release"
   },
   "engines": {
     "node": ">=20",
