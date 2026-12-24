@@ -20,7 +20,7 @@ for (const level of ["info", "warn", "error"]) mock.method(console, level, () =>
 const { AppAdapter, createAdapter } = await import("../../frontend/src/adapters/index.js");
 const { AppCache, IdbStore, LAST_MAX_BYTES, PAGE_TTL_MS } = await import("../../frontend/src/utils/app-cache.js");
 const { loadArt } = await import("../../frontend/src/utils/art-loader.js");
-const { playerStatus } = await import("../../frontend/src/components/app-players.js");
+const { playerStatus } = await import("../../frontend/src/utils/player-status.js");
 
 const ME = { id: "uuid-1", name: "Office", address: "192.168.1.20", online: true, plugin: "current", manual: false, lastSeen: 1000 };
 const OPEN = '0{"sid":"s","pingInterval":25000,"pingTimeout":5000}';
@@ -53,13 +53,14 @@ class FakePipe extends EventTarget {
 
 function fakeLitNet() {
   const net = {
-    pipes: [], taps: [], tapPipes: [], rests: [], arts: [], artCleared: 0, watchers: new Set(), players: [ME],
+    pipes: [], looks: 0, taps: [], tapPipes: [], rests: [], arts: [], artCleared: 0, watchers: new Set(), players: [ME],
     onTap: async (body) => ({ status: 200, body: { id: body.id, outcome: "ok", state: null } }),
     openSocket(id) { assert.equal(id, ME.id); const p = new FakePipe(); net.pipes.push(p); return p; },
     tap(id, body, pipe) { assert.equal(id, ME.id); net.taps.push(body); net.tapPipes.push(net.pipes.indexOf(pipe)); return net.onTap(body); },
     async rest(id, endpoint, data) { net.rests.push([id, endpoint, data]); return { status: 200, body: { success: true, data: { success: true, value: "bio" } } }; },
     artBase: (id) => `https://localhost/_litnet/art/${id}`,
     async art(id, ref) { net.arts.push([id, ref]); return new Response("img"); },
+    look() { net.looks++; },
     async clearArt() { net.artCleared++; },
     onPlayers(cb) { net.watchers.add(cb); cb(net.players); return () => net.watchers.delete(cb); },
     get pipe() { return net.pipes.at(-1); },
@@ -371,16 +372,79 @@ test("metadata goes through LitNet's rest operation", async () => {
   assert.deepEqual(net.rests, [[ME.id, "metavolumio", { mode: "storyArtist", artist: "Joe" }]]);
 });
 
-test("picker: this player and the others the app can control; another pick is handed to the shell", async () => {
+test("picker: every player on the list; one that can't be opened says why and can't be picked", async () => {
   const net = fakeLitNet();
-  net.players = [{ ...ME, plugin: "outdated" }, { ...ME, id: "b", name: "Kitchen", online: false }, { ...ME, id: "c", plugin: "none" }];
+  net.players = [
+    { ...ME, plugin: "outdated" },
+    { ...ME, id: "b", name: "Kitchen", address: "192.168.1.21" },
+    { ...ME, id: "c", name: "Bath", plugin: "none" },
+    { ...ME, id: "d", name: "Attic", online: false, lastSeen: 0 },
+    { ...ME, id: "e", name: "Shed", plugin: "outdated" },
+    { ...ME, id: "f", name: "Hall", plugin: "unknown" },
+  ];
   const { a } = await start({ net });
-  assert.deepEqual(a.getDevices().map((d) => [d.config_entry_id, d.available]), [[ME.id, true], ["b", false]]);
+  assert.deepEqual(a.getDevices().map((d) => [d.config_entry_id, d.available, d.disabled, d.note]), [
+    [ME.id, true, false, ""],
+    ["b", true, false, ""],
+    ["c", true, true, "Install LitGUI on this player"],
+    ["d", false, true, "Offline"],
+    ["e", true, true, "Update LitGUI on this player"],
+    ["f", true, true, "Checking…"],
+  ]);
+  for (const cb of net.watchers) cb(net.players, true);
+  assert.equal(a.getDevices()[3].note, "Offline. A VPN is on and may block it.");
   const picked = [];
   a.onPlayerSelect = (id) => picked.push(id);
-  await a.setDevice(ME.id);
-  await a.setDevice("b");
+  for (const id of [ME.id, "c", "d", "e", "f", "gone", "b"]) await a.setDevice(id);
   assert.deepEqual(picked, ["b"]);
+  a.refreshDevices();
+  assert.equal(net.looks, 1, "a menu that opens has them looked for");
+});
+
+test("picker: two players with one name say where each is", async () => {
+  const net = fakeLitNet();
+  net.players = [ME, { ...ME, id: "b", address: "192.168.1.21" }, { ...ME, id: "c", address: "", home: false }, { ...ME, id: "d", address: "192.168.1.22", online: false, lastSeen: 0 }, { ...ME, id: "e", name: "Attic" }];
+  const { a } = await start({ net });
+  assert.deepEqual(a.getDevices().map((d) => d.note), ["192.168.1.20", "192.168.1.21", "Away from home", "192.168.1.22 · Offline", ""]);
+});
+
+test("switching players while a tap is out: it ends with the player it was made on, and never reaches the other", async () => {
+  const log = [];
+  const net = fakeLitNet();
+  net.players = [ME, { ...ME, id: "b", name: "Kitchen" }];
+  net.openSocket = (id) => { const p = new FakePipe(); p.player = id; net.pipes.push(p); return p; };
+  let answer;
+  net.tap = (id, body, pipe) => { log.push([id, pipe.player, body.cmd]); return new Promise((_, reject) => { answer = reject; }); };
+  const cache = new AppCache(new MemoryStore());
+  const open = async (playerId) => {
+    const a = createAdapter("app");
+    adapters.push(a);
+    a.connect({ litnet: net, playerId, cache }).catch(() => {});
+    await flush();
+    net.pipe.accept();
+    net.pipe.event("pushState", { ...taps.actions[0].state });
+    await flush();
+    return a;
+  };
+  const a = await open(ME.id);
+  a._tap("pause");
+  a._tap("next"); // waits for the first
+  await flush();
+  // The shell mounts the other player's panel: this one is taken down (volumio-panel.js disconnectedCallback).
+  await a.disconnect();
+  const old = net.pipes[0];
+  assert.equal(old.readyState, 3, "its connection is closed");
+  const b = await open("b");
+  answer(Object.assign(new Error("not sent"), { code: "not_sent" }));
+  for (let i = 0; i < 20; i++) {
+    mock.timers.tick(1000);
+    await flush();
+  }
+  assert.deepEqual(log, [[ME.id, ME.id, "pause"]], "neither tried again nor followed by the waiting one");
+  assert.equal(net.pipes.filter((p) => p.player === ME.id).length, 1, "nor is it connected to again");
+  b._tap("pause");
+  await flush();
+  assert.deepEqual(log.at(-1), ["b", "b", "pause"]);
 });
 
 // ── Cache and offline ───────────────────────────────────────

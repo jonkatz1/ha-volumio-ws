@@ -1270,6 +1270,9 @@ class VolumioPanel extends LitElement {
           @volumio-search=${this._onSearch}
           @volumio-search-clear=${this._onSearchClear}
           @volumio-device-change=${this._onDeviceChange}
+          ?all-players=${this._mode === "app"}
+          @volumio-device-menu=${() => this._adapter.refreshDevices()}
+          @volumio-all-players=${this._onAllPlayers}
         ></volumio-top-bar>
         ${this._renderAppBar()}
 
@@ -1432,6 +1435,9 @@ class VolumioPanel extends LitElement {
           @volumio-search=${this._onSearch}
           @volumio-search-clear=${this._onSearchClear}
           @volumio-device-change=${this._onDeviceChange}
+          ?all-players=${this._mode === "app"}
+          @volumio-device-menu=${() => this._adapter.refreshDevices()}
+          @volumio-all-players=${this._onAllPlayers}
         ></volumio-top-bar>
         ${this._renderAppBar()}
 
@@ -2156,7 +2162,7 @@ class VolumioPanel extends LitElement {
         <litgui-icon icon="mdi:speaker-multiple"></litgui-icon>
         <div class="message">${name} is offline</div>
         <div class="hint">${this._mode === "app" ? "This phone" : "Home Assistant"} can't reach it right now.</div>
-        ${others.length > 0 ? html`
+        ${others.length > 0 || this._mode === "app" ? html`
           <button class="browse-btn" @click=${this._onOfflineSwitchDevice}>Switch device</button>
         ` : ""}
       </div>
@@ -2170,6 +2176,11 @@ class VolumioPanel extends LitElement {
     // top bar's outside-click handler closes the menu at once.
     const bar = this.shadowRoot?.querySelector("volumio-top-bar");
     if (bar?.openDeviceMenu?.()) e.stopPropagation();
+  }
+
+  /** Phone app: back to the player list (app-panel.js), as from the settings. */
+  _onAllPlayers() {
+    this.dispatchEvent(new CustomEvent("litgui-app-players", { bubbles: true, composed: true }));
   }
 
   async _onDeviceChange(e) {

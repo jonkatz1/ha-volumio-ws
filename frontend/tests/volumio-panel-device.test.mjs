@@ -112,6 +112,7 @@ test("Picking the device already shown: top bar forwards it, the adapter records
   const { h, adapter, p } = await onA();
   const events = [];
   const topBar = bare(TopBar, {
+    devices: [],
     activeDeviceId: "a",
     _deviceMenuOpen: true,
     dispatchEvent: (ev) => events.push(ev),
