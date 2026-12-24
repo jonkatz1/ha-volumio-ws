@@ -17,7 +17,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import math
 from typing import Any, Callable
 
 import aiohttp
@@ -43,7 +42,33 @@ def _timer_ms(value: Any, default: int) -> float:
     the default. These timers run on Home Assistant's shared event loop."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return default
-    return value if math.isfinite(value) and 1000 <= value <= 300_000 else default
+    return value if 1000 <= value <= 300_000 else default
+
+
+async def _refuse_redirect(session: Any, context: Any, params: Any) -> None:
+    params.response.close()
+    raise aiohttp.ClientError("redirects are not followed")
+
+
+async def _open_websocket(
+    hass: HomeAssistant, url: str
+) -> aiohttp.ClientWebSocketResponse:
+    """Open a WebSocket on the configured player, never where it redirects to.
+
+    ws_connect has no switch for that, only a session's tracing sees a
+    redirect before it is followed. The session borrows Home Assistant's
+    connector and isn't needed once the socket is open.
+    """
+    trace = aiohttp.TraceConfig()
+    trace.on_request_redirect.append(_refuse_redirect)
+    async with aiohttp.ClientSession(
+        connector=async_get_clientsession(hass).connector,
+        connector_owner=False,
+        trace_configs=[trace],
+    ) as session:
+        return await session.ws_connect(
+            url, timeout=aiohttp.ClientWSTimeout(ws_close=10.0)
+        )
 
 
 class EIO3Transport:
@@ -154,16 +179,9 @@ class EIO3Transport:
 
         Used by both initial connect() and reconnection loop.
         """
-        session = async_get_clientsession(self._hass)
-        ws_timeout = aiohttp.ClientWSTimeout(ws_close=10.0)
-
         try:
             self._ws = await asyncio.wait_for(
-                session.ws_connect(
-                    self._ws_url,
-                    timeout=ws_timeout,
-                ),
-                timeout=15,
+                _open_websocket(self._hass, self._ws_url), timeout=15
             )
         except asyncio.TimeoutError:
             _LOGGER.warning(
@@ -364,8 +382,8 @@ class EIO3Transport:
             _LOGGER.warning("Failed to parse SIO event JSON: %s", raw[:100])
             return
 
-        if not isinstance(payload, list) or len(payload) < 1:
-            _LOGGER.warning("SIO event payload is not a list: %s", raw[:100])
+        if not isinstance(payload, list) or not payload or not isinstance(payload[0], str):
+            _LOGGER.warning("SIO event has no name: %s", raw[:100])
             return
 
         event_name = payload[0]
@@ -540,14 +558,9 @@ async def async_test_connect(hass: HomeAssistant, host: str, port: int) -> bool:
     Does NOT start background tasks or ping loop.
     """
     url = f"ws://{host}:{port}/socket.io/?EIO=3&transport=websocket"
-    session = async_get_clientsession(hass)
-    ws_timeout = aiohttp.ClientWSTimeout(ws_close=10.0)
 
     try:
-        ws = await asyncio.wait_for(
-            session.ws_connect(url, timeout=ws_timeout),
-            timeout=15,
-        )
+        ws = await asyncio.wait_for(_open_websocket(hass, url), timeout=15)
     except asyncio.TimeoutError:
         _LOGGER.debug("Test connection to %s:%s timed out after 15s", host, port)
         return False

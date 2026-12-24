@@ -46,8 +46,28 @@ const PING_TIMEOUT_DEFAULT_MS = 5000;
 const PING_MARGIN_MS = 2000;
 const HANDSHAKE_TIMEOUT_MS = 15000;
 const RESPONSE_TIMEOUT_MS = 10000;
+const LIST_ANSWER_MS = 60000;     // browse / search: Volumio waits for its slowest source
 const RECONNECT_BASE_MS = 5000;
 const RECONNECT_MAX_MS = 60000;
+
+// Volumio takes connections before its MPD plugin has started, and a request that makes it look up
+// songs in those seconds ends its process ("Cannot read property 'then' of undefined", V3 and V4).
+// These events wait until MPD answers (_awaitStarted). browseLibrary: Volumio looks up the songs of
+// every list it sends, whatever the source.
+const MUSIC_EVENTS = new Set([
+  "browseLibrary",
+  "search",
+  "addToQueue",
+  "replaceAndPlay",
+  "playPlaylist",
+  "enqueue",
+  "addToFavourites",
+  "addToPlaylist",
+]);
+const PLAY_EVENTS = new Set(["replaceAndPlay", "playPlaylist"]); // of those held, only the newest is sent
+const START_ASK_MS = 1000;        // "not yet" -> asked again after this
+const START_SILENT_MS = 21000;    // no answer: this Volumio can't say; requests aren't held any longer
+const START_WAIT_MS = 30000;      // a request waits this long at most; it is then not sent
 
 // T70-W (stale state after idle): page resume. A phone that sleeps drops the socket while the page
 // still thinks it is open; on resume the adapter re-asks for the state and probes the socket.
@@ -324,6 +344,13 @@ export class VolumioAdapter {
     this._pongSeq = 0;
     this._probeSeq = 0;
 
+    // Has Volumio's MPD plugin started? Asked once per connection (_askStarted).
+    this._started = false;
+    this._startTimer = null;
+    this._startSaidNo = false;        // it answered "not yet" on this connection
+    this._startWaiters = new Set();   // (started) => void, requests held meanwhile
+    this._playSeq = 0;                // PLAY_EVENTS so far
+
     // Connect promise — resolved when "40" handshake ack arrives
     this._connectResolve = null;
     this._connectReject = null;
@@ -344,6 +371,11 @@ export class VolumioAdapter {
 
     // FIFO pending response queues (browseLibrary uses :browse / :search keys)
     this._pendingResponses = new Map();
+    this._browseRef = 0;              // see _browse
+    this._refSeen = false;            // this Volumio returns it
+    this._searchSeq = 0;              // see _search
+    this._searchOut = null;           // the search Volumio hasn't answered yet
+    this._ackWaiters = [];            // () => void, called at the next handshake
   }
 
   // ── Lifecycle ────────────────────────────────────────────
@@ -414,14 +446,8 @@ export class VolumioAdapter {
     this._queueListeners.clear();
     this._devicesListeners.clear();
 
-    // Reject any pending responses so callers don't hang
-    for (const [key, entries] of this._pendingResponses) {
-      for (const entry of entries) {
-        if (entry.timer) clearTimeout(entry.timer);
-        entry.resolve(null);
-      }
-    }
-    this._pendingResponses.clear();
+    this._endRequests();
+    for (const resolve of this._ackWaiters.splice(0)) resolve();
   }
 
   // ── State ─────────────────────────────────────────────────
@@ -521,21 +547,12 @@ export class VolumioAdapter {
         return { response: { sources: sources || [] } };
       }
       case "browse": {
-        const payload = data.uri ? { uri: data.uri } : null;
-        const result = await this._emitAndWait(
-          "browseLibrary",
-          payload,
-          "browseLibrary:browse"
-        );
-        return { response: result || {} };
+        const result = await this._browse(data.uri);
+        return result ? { response: result } : { response: {}, missed: true };
       }
       case "search": {
-        const result = await this._emitAndWait(
-          "search",
-          { value: data.query },
-          "browseLibrary:search"
-        );
-        return { response: result || {} };
+        const result = await this._search(data.query);
+        return result ? { response: result } : { response: {}, missed: true };
       }
 
       // ── Queue ──
@@ -587,11 +604,8 @@ export class VolumioAdapter {
       case "favorites_list": {
         // Same approach as coordinator.async_list_favourites: browse the
         // "favourites" URI and flatten navigation.lists[].items.
-        const result = await this._emitAndWait(
-          "browseLibrary",
-          { uri: "favourites" },
-          "browseLibrary:browse"
-        );
+        const result = await this._browse("favourites");
+        if (!result) return { response: { items: [] }, missed: true };
         const lists = result?.navigation?.lists || [];
         const items = [];
         for (const list of lists) {
@@ -617,6 +631,35 @@ export class VolumioAdapter {
         console.warn("[volumio-adapter] Unknown service:", name);
         return { response: { success: false, error: `unknown_service:${name}` } };
     }
+  }
+
+  /** A page, or null when no answer came. Volumio returns `ref`, so answers can come in any order. */
+  _browse(uri) {
+    const ref = String((this._browseRef += 1));
+    return this._emitAndWait("browseLibrary", { uri: uri || "", ref }, "browseLibrary:browse", LIST_ANSWER_MS, ref);
+  }
+
+  /**
+   * Search results, or null when no answer came or a newer search took this one's place. The answers
+   * don't say which search they belong to: one is out at a time, and only the newest waits for it.
+   */
+  async _search(query) {
+    const seq = (this._searchSeq += 1);
+    if (this._searchOut) {
+      while (this._searchOut) await this._searchOut;
+      // That one was given up, and the socket with it: this one goes out on the next.
+      if (!this._handshakeComplete && !this._shuttingDown) {
+        await new Promise((resolve) => {
+          this._ackWaiters.push(resolve);
+          setTimeout(resolve, RESPONSE_TIMEOUT_MS);
+        });
+      }
+    }
+    if (seq !== this._searchSeq) return null;
+    this._searchOut = this._emitAndWait("search", { value: query }, "browseLibrary:search", LIST_ANSWER_MS);
+    const result = await this._searchOut;
+    this._searchOut = null;
+    return result;
   }
 
   /**
@@ -1361,6 +1404,7 @@ export class VolumioAdapter {
 
   _onHandshakeAck() {
     this._handshakeComplete = true;
+    for (const resolve of this._ackWaiters.splice(0)) resolve();
     this._verifyPending = false; // T70-T: a new socket, alive now
     this._reconnectAttempts = 0;
     this._wakeRetries = 0; // T70-L: connected: the wake is over
@@ -1393,6 +1437,9 @@ export class VolumioAdapter {
     this._wt("getState sent");
     this._emit("getState");
     this._emit("getBrowseSources");
+    this._endStart(false); // a new connection may be a Volumio that was just restarted
+    this._startSaidNo = false;
+    this._askStarted();
     // T70-W round 2: after a reconnect the stale mark lifts only with a pushState: bound the wait.
     this._afterCloseDelay = null;
     if (this._stale) this._awaitFresh();
@@ -1426,6 +1473,9 @@ export class VolumioAdapter {
         break;
       case "pushBrowseLibrary":
         this._onPushBrowseLibrary(data);
+        break;
+      case "pushMyCollectionStats":
+        this._onStartAnswer(data);
         break;
       case "pushMethod":
         this._resolvePending("callMethod", data);
@@ -1492,14 +1542,80 @@ export class VolumioAdapter {
   }
 
   /**
-   * Volumio sends pushBrowseLibrary for BOTH browse and search emits with
-   * no correlation id. Route by content: search responses carry
-   * navigation.isSearchResult = true.
+   * Volumio sends pushBrowseLibrary for BOTH browse and search emits.
+   * Route by content: search responses carry navigation.isSearchResult =
+   * true, browse responses the request's ref (see _browse). A list Volumio
+   * can't open gets no answer, only an error message to every client that
+   * doesn't say which list: that request ends at LIST_ANSWER_MS.
    */
   _onPushBrowseLibrary(data) {
-    const isSearch = !!data?.navigation?.isSearchResult;
-    const key = isSearch ? "browseLibrary:search" : "browseLibrary:browse";
-    this._resolvePending(key, data);
+    if (data?.navigation?.isSearchResult) {
+      this._resolvePending("browseLibrary:search", data);
+      return;
+    }
+    const { ref, ...page } = data || {};
+    // Volumio also sends lists nobody asked for (after a favourite or a playlist song was removed).
+    if (ref === undefined && this._refSeen) return;
+    if (ref !== undefined) this._refSeen = true;
+    this._resolvePending("browseLibrary:browse", page, ref);
+  }
+
+  // ── Volumio still starting ────────────────────────────────
+
+  /**
+   * getMyCollectionStats is the one question about MPD that is safe at any time: Volumio answers ""
+   * until its MPD connection is up, then counts. Sent with the first requests of a connection, so on
+   * a running player the answer is there before a list is asked for. No answer means a Volumio that
+   * can't say, unless it already said "".
+   */
+  _askStarted() {
+    this._startTimer = setTimeout(
+      () => (this._startSaidNo ? this._askStarted() : this._endStart(true)), START_SILENT_MS);
+    this._send("getMyCollectionStats");
+  }
+
+  _onStartAnswer(stats) {
+    if (this._started) return;
+    if (stats !== "") {
+      this._endStart(true);
+      return;
+    }
+    this._startSaidNo = true;
+    clearTimeout(this._startTimer);
+    this._startTimer = setTimeout(() => this._askStarted(), START_ASK_MS);
+  }
+
+  /** started: held requests go out. Not started (connection gone): they are refused. */
+  _endStart(started) {
+    clearTimeout(this._startTimer);
+    this._startTimer = null;
+    this._started = started;
+    const waiters = [...this._startWaiters];
+    this._startWaiters.clear();
+    for (const settle of waiters) settle(started);
+  }
+
+  /** The connection is gone: what was asked on it is never answered. */
+  _endRequests() {
+    this._endStart(false);
+    for (const key of [...this._pendingResponses.keys()]) {
+      while (this._pendingResponses.has(key)) this._resolvePending(key, null);
+    }
+  }
+
+  /** Resolves true once MUSIC_EVENTS may be sent, false when the connection ends or it takes too long. */
+  _awaitStarted() {
+    if (this._started) return Promise.resolve(true);
+    if (!this._handshakeComplete) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      const settle = (started) => {
+        clearTimeout(timer);
+        this._startWaiters.delete(settle);
+        resolve(started);
+      };
+      const timer = setTimeout(() => settle(false), START_WAIT_MS);
+      this._startWaiters.add(settle);
+    });
   }
 
   // ── Emit / pending response (FIFO) ────────────────────────
@@ -1509,6 +1625,11 @@ export class VolumioAdapter {
    * callers use this to surface failures via _fireAndAck.
    */
   async _emit(event, data) {
+    if (event === "stop") this._playSeq += 1; // no held song starts after it
+    if (MUSIC_EVENTS.has(event) && !this._started) {
+      const play = PLAY_EVENTS.has(event) ? (this._playSeq += 1) : 0;
+      if (!(await this._awaitStarted()) || (play && play !== this._playSeq)) return false;
+    }
     return this._send(event, data);
   }
 
@@ -1541,13 +1662,14 @@ export class VolumioAdapter {
    * calls sharing `responseKey` are queued FIFO; push handlers resolve the
    * oldest waiter. Returns null on disconnect, send failure, or timeout.
    */
-  async _emitAndWait(event, data, responseKey, timeoutMs = RESPONSE_TIMEOUT_MS) {
+  async _emitAndWait(event, data, responseKey, timeoutMs = RESPONSE_TIMEOUT_MS, ref) {
     if (!this._ws || this._ws.readyState !== WebSocket.OPEN || !this._handshakeComplete) {
       console.warn(
         `[volumio-adapter] Cannot emit ${event} and wait for ${responseKey}: not connected`
       );
       return null;
     }
+    if (MUSIC_EVENTS.has(event) && !(await this._awaitStarted())) return null;
 
     const key = responseKey || event;
 
@@ -1558,7 +1680,7 @@ export class VolumioAdapter {
         this._pendingResponses.set(key, queue);
       }
 
-      const entry = { resolve, timer: null };
+      const entry = { resolve, timer: null, ref };
       queue.push(entry);
 
       entry.timer = setTimeout(() => {
@@ -1571,6 +1693,8 @@ export class VolumioAdapter {
         }
         console.warn(`[volumio-adapter] Timeout waiting for ${event}`);
         resolve(null);
+        // Its answer may still come, and would be taken for the next search's.
+        if (event === "search" && this._handshakeComplete) this._reconnectFresh();
       }, timeoutMs);
 
       const sent = this._sendRaw(
@@ -1598,12 +1722,15 @@ export class VolumioAdapter {
   /**
    * Resolve the oldest pending waiter for `key`. Mirrors
    * coordinator._resolve_pending — skips entries whose timer already fired
-   * and trims the map entry when empty.
+   * and trims the map entry when empty. With a `ref`: the waiter with that
+   * ref, or nobody.
    */
-  _resolvePending(key, value) {
+  _resolvePending(key, value, ref) {
     const queue = this._pendingResponses.get(key);
     if (!queue || queue.length === 0) return;
-    const entry = queue.shift();
+    const index = ref === undefined ? 0 : queue.findIndex((e) => e.ref === ref);
+    if (index === -1) return;
+    const [entry] = queue.splice(index, 1);
     if (entry) {
       if (entry.timer) clearTimeout(entry.timer);
       entry.resolve(value);
@@ -1672,6 +1799,7 @@ export class VolumioAdapter {
     this._wt(`connection lost${reconnectIn === undefined ? "" : ` (reconnect in ${reconnectIn}ms wanted)`}`);
 
     this._handshakeComplete = false;
+    this._endRequests();
     this._stopPingLoop();
     this._clearProbe();
     // T70-W: the last state stays on screen, marked stale until a fresh pushState. T70-T (T7): it
@@ -2047,6 +2175,7 @@ export class VolumioAdapter {
     this._ws = null;
     this._replacedWs = ws; // T70-L round 2: its late session close still counts (_onReplacedClose)
     this._handshakeComplete = false;
+    this._endRequests();
     this._stopPingLoop();
     this._setStale(true);
     this._verifyPending = true; // T70-T (P2): cleared by the new socket's handshake
@@ -2132,6 +2261,7 @@ export class VolumioAdapter {
   }
 
   _clearTimers() {
+    this._endStart(false);
     this._stopPingLoop();
     this._clearProbe();
     if (this._resumeTrailTimer) {

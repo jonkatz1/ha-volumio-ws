@@ -246,6 +246,8 @@ class Sources(unittest.TestCase):
             "http://supervisor/x", "https://homeassistant.local:8123/x", "http://logos.example.com:8080/a.png",
             "https://user@logos.example.com/a.png", f"{PLAYER}@logos.example.com/a.png",
             "http://192.168.1.20:3001/albumart", "https://logos.example.com:99999/x", "https://[bad/x",
+            # other spellings of an address
+            "https://\uff11\uff12\uff17.0.0.1/x", "https://\u2460\u2461\u2466.0.0.1/x", "https://10\u30020.0.1/x",
         ):
             self.assertIsNone(up.picture_source(albumart, PLAYER), albumart)
 
@@ -265,6 +267,11 @@ class PublicOnly(Server):
         for address in ("127.0.0.1", "192.168.1.1", "172.30.32.1", "::1", "::ffff:127.0.0.1"):
             with resolves_to(address):
                 await self.fails(fetch_public_picture(f"http://logos.example.com:{self.port}/a.jpg"), ".")
+        self.assertEqual(self.paths, [])
+
+    async def test_an_address_is_checked_as_it_is_connected_to(self):
+        for host in ("127.0.0.1", "\uff11\uff12\uff17.0.0.1", "127\u30020.0.1"):
+            await self.fails(fetch_public_picture(f"http://{host}:{self.port}/a.jpg"), "not a public address")
         self.assertEqual(self.paths, [])
 
     async def test_only_the_public_addresses_of_a_name_are_used(self):

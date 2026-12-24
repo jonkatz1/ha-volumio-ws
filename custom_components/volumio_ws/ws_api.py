@@ -22,6 +22,7 @@ from typing import Any
 
 import voluptuous as vol
 
+from homeassistant.auth.permissions.const import POLICY_READ
 from homeassistant.components import websocket_api
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST, CONF_PORT
@@ -53,20 +54,27 @@ def _get_coordinator(
     return hass.data.get(DOMAIN, {}).get(config_entry_id)
 
 
-def _entry_to_device_record(
-    entry: ConfigEntry, registry: er.EntityRegistry
-) -> dict[str, Any]:
+def _player_entity_id(hass: HomeAssistant, config_entry_id: str) -> str | None:
+    """The media_player entity of a config entry (it has sensors as well)."""
+    for ent in er.async_entries_for_config_entry(er.async_get(hass), config_entry_id):
+        if ent.domain == "media_player":
+            return ent.entity_id
+    return None
+
+
+def _may_read(connection: websocket_api.ActiveConnection, entity_id: str | None) -> bool:
+    """Whether the user may read this player. One without an entity: only
+    users who may read every entity."""
+    permissions = connection.user.permissions
+    return permissions.access_all_entities(POLICY_READ) or (
+        entity_id is not None and permissions.check_entity(entity_id, POLICY_READ)
+    )
+
+
+def _entry_to_device_record(entry: ConfigEntry, entity_id: str | None) -> dict[str, Any]:
     """Build the panel-facing device record for one config entry."""
     host: str = entry.data.get(CONF_HOST, "")
     port: int = entry.data.get(CONF_PORT, DEFAULT_PORT)
-
-    # Find the media_player entity for this entry. The integration also
-    # creates sensor entities under the same entry, so filter by domain.
-    entity_id: str | None = None
-    for ent in er.async_entries_for_config_entry(registry, entry.entry_id):
-        if ent.domain == "media_player":
-            entity_id = ent.entity_id
-            break
 
     return {
         "config_entry_id": entry.entry_id,
@@ -89,7 +97,7 @@ async def ws_list_devices(
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
 ) -> None:
-    """Return all configured Volumio devices.
+    """Return the configured Volumio devices the user may read.
 
     Each record carries the config_entry_id, entry title (display name),
     host/port, composed volumio_url, and the media_player entity_id.
@@ -97,9 +105,11 @@ async def ws_list_devices(
     devices that are currently offline; service calls against an
     unloaded coordinator will surface their own errors.
     """
-    registry = er.async_get(hass)
-    entries = hass.config_entries.async_entries(DOMAIN)
-    devices = [_entry_to_device_record(entry, registry) for entry in entries]
+    devices = [
+        _entry_to_device_record(entry, entity_id)
+        for entry in hass.config_entries.async_entries(DOMAIN)
+        if _may_read(connection, entity_id := _player_entity_id(hass, entry.entry_id))
+    ]
     connection.send_result(msg["id"], {"devices": devices})
 
 
@@ -134,6 +144,12 @@ async def ws_subscribe_queue(
         return
 
     msg_id = msg["id"]
+
+    if not _may_read(connection, _player_entity_id(hass, config_entry_id)):
+        connection.send_error(
+            msg_id, websocket_api.ERR_UNAUTHORIZED, "No permission to read this player."
+        )
+        return
 
     if (
         coordinator.queue_listener_count() >= MAX_QUEUE_SUBSCRIPTIONS

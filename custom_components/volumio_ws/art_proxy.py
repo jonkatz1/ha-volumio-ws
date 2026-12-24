@@ -31,7 +31,7 @@ _CACHE_MAX_AGE = 86400  # 24 hours
 # SVG: opened on its own, a picture gets no origin and runs no script. <img>
 # is not affected.
 _HEADERS = {
-    "Cache-Control": f"public, max-age={_CACHE_MAX_AGE}",
+    "Cache-Control": f"private, max-age={_CACHE_MAX_AGE}",
     "Content-Security-Policy": (
         "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox"
     ),

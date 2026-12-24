@@ -19,6 +19,7 @@ import types
 import unittest
 from unittest import mock
 
+import aiohttp
 from aiohttp import web
 
 from test_upstream import JPEG, SVG, Server
@@ -33,7 +34,8 @@ def _stand_in_for_home_assistant() -> None:
     ha = {
         name: mock.MagicMock()
         for name in (
-            "homeassistant", "homeassistant.components", "homeassistant.components.frontend",
+            "homeassistant", "homeassistant.auth", "homeassistant.auth.permissions",
+            "homeassistant.auth.permissions.const", "homeassistant.components", "homeassistant.components.frontend",
             "homeassistant.components.http", "homeassistant.components.media_player",
             "homeassistant.components.websocket_api", "homeassistant.config_entries",
             "homeassistant.const", "homeassistant.core", "homeassistant.exceptions",
@@ -52,6 +54,7 @@ def _stand_in_for_home_assistant() -> None:
     api.websocket_command = lambda schema: same
     api.async_response = same
     api.event_message = lambda msg_id, event: {"id": msg_id, "event": event}
+    api.ERR_UNAUTHORIZED = "unauthorized"
     ha["homeassistant.components"].websocket_api = api
     sys.modules.update(ha)
 
@@ -100,7 +103,7 @@ class ArtView(Player):
             self.assertIn("sandbox", policy)
             self.assertIn("default-src 'none'", policy)
             self.assertEqual(resp.headers["X-Content-Type-Options"], "nosniff")
-            self.assertEqual(resp.headers["Cache-Control"], "public, max-age=86400")
+            self.assertEqual(resp.headers["Cache-Control"], "private, max-age=86400")
 
     async def test_what_is_not_a_picture_is_not_passed_on(self):
         self.reply = lambda r: web.Response(text="<html>", content_type="text/html")
@@ -156,6 +159,26 @@ class MediaImage(Player):
 
 
 class PlayerReplies(Player):
+    async def test_the_socket_is_opened_on_the_player_only(self):
+        """A redirect is not followed, by the live connection or by the setup dialog's check."""
+        self.reply = lambda r: web.Response(status=302, headers={"Location": "/elsewhere"})
+        with self.assertRaises(aiohttp.ClientError):
+            await self.player.async_connect()
+        self.assertFalse(await transport.async_test_connect(self.hass, "127.0.0.1", self.port))
+        self.assertEqual(self.paths, ["/socket.io/", "/socket.io/"])
+
+    async def test_sources_that_are_not_sources(self):
+        good = {"name": "Music Library", "plugin_name": "mpd"}
+        for sources in ([7, good, None, {"plugin_name": "x"}, {"name": ["x"]}], [good]):
+            try:
+                self.player._on_push_browse_sources(sources)
+            except Exception:  # the transport logs it and goes on
+                pass
+            self.assertEqual(self.player.browse_source_names, ["Music Library"])
+            self.assertEqual(self.player.source_name_for_service("mpd"), "Music Library")
+        self.player._on_push_browse_sources("x")
+        self.assertEqual(self.player.source_name_for_service("mpd"), "mpd")
+
     async def test_metadata(self):
         async def echo(request):
             return web.json_response({"success": True, "got": await request.json()})
@@ -205,8 +228,13 @@ class Transport(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.timers('0{"sid":"x","pingInterval":20000,"pingTimeout":4000}'), (20000, 4000))
         for value in ("NaN", "Infinity", "-Infinity", "0", "-1", "999", "1e999", "300001", "true", "null", '"9000"', "[]", "{}"):
             self.assertEqual(self.timers(f'0{{"pingInterval":{value},"pingTimeout":{value}}}'), (25000, 5000), value)
+        self.assertEqual(self.timers('0{"pingInterval":1' + "0" * 400 + "}"), (25000, 5000))
         for packet in ("0", "0[]", "0null", "0{", "0" + "[" * 200_000):
             self.assertEqual(self.timers(packet), (25000, 5000), packet[:9])
+
+    async def test_an_event_without_a_name_is_skipped(self):
+        for payload in ("[[1],2]", "[{},2]", "[null]", "[]", "{}"):
+            self.transport._handle_raw_message("42" + payload)
 
     async def test_one_pong_at_a_time_and_none_left_after_disconnect(self):
         sent = []
@@ -244,11 +272,17 @@ class Transport(unittest.IsolatedAsyncioTestCase):
 
 
 class Connection:
-    def __init__(self):
-        self.subscriptions, self.events, self.errors = {}, [], []
+    """`may_read`: the entities the user may read, None = all."""
+
+    def __init__(self, may_read=None):
+        self.subscriptions, self.events, self.errors, self.result = {}, [], [], None
+        self.user = types.SimpleNamespace(permissions=types.SimpleNamespace(
+            access_all_entities=lambda key: may_read is None,
+            check_entity=lambda entity_id, key: may_read is None or entity_id in may_read,
+        ))
 
     def send_result(self, msg_id, result=None):
-        pass
+        self.result = result
 
     def send_error(self, msg_id, code, message):
         self.errors.append((msg_id, code))
@@ -269,6 +303,29 @@ class QueueSubscriptions(unittest.IsolatedAsyncioTestCase):
         msg = {"id": self.next_id, "type": "volumio_ws/subscribe_queue", "config_entry_id": "entry1"}
         await ws_api.ws_subscribe_queue(self.hass, connection, msg)
         return self.next_id
+
+    async def test_only_players_the_user_may_read(self):
+        entities = {"entry1": ["sensor.a", "media_player.a"], "entry2": ["media_player.b"], "entry3": []}
+        self.hass.config_entries = types.SimpleNamespace(async_entries=lambda domain: [
+            types.SimpleNamespace(entry_id=e, title=e, data={}) for e in entities
+        ])
+        registry = types.SimpleNamespace(
+            async_get=lambda hass: None,
+            async_entries_for_config_entry=lambda reg, entry_id: [
+                types.SimpleNamespace(entity_id=e, domain=e.split(".")[0]) for e in entities[entry_id]
+            ],
+        )
+        with mock.patch.object(ws_api, "er", registry):
+            for may_read, listed in ((None, ["entry1", "entry2", "entry3"]), (["media_player.b"], ["entry2"]), ([], [])):
+                user = Connection(may_read)
+                await ws_api.ws_list_devices(self.hass, user, {"id": 1})
+                self.assertEqual([d["config_entry_id"] for d in user.result["devices"]], listed)
+            denied, allowed = Connection(["media_player.b"]), Connection(["media_player.a"])
+            refused = await self.subscribe(denied)
+            self.assertEqual((denied.errors, denied.events), ([(refused, "unauthorized")], []))
+            self.assertEqual(self.player.queue_listener_count(), 0)
+            await self.subscribe(allowed)
+            self.assertEqual(len(allowed.events), 1)
 
     async def test_a_connection_holds_a_few(self):
         tab, other = Connection(), Connection()
