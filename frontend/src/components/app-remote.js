@@ -8,7 +8,7 @@
  *   player: string - only this player, or "" for all of them
  */
 import { LitElement, html, css } from "lit";
-import { NOT_TOLD, STARTED_OVER, linkView, needsRelink, remoteProblem, remoteStatus } from "../utils/remote-access.js";
+import { NOT_STORED, NOT_TOLD, STARTED_OVER, linkView, needsRelink, remoteProblem, remoteStatus } from "../utils/remote-access.js";
 
 const BUTTONS = { link: "Link this phone", code: "Enter code", retry: "Try again", cancel: "Cancel", over: "Forget links…", forget: "Forget links", keep: "Keep them" };
 
@@ -181,10 +181,12 @@ export class LitguiAppRemote extends LitElement {
     }
     this._confirm = "";
     try {
-      const { unlinked } = await this.litnet.unlink(id);
+      const result = this.litnet.unlink(id);
+      this.dispatchEvent(new CustomEvent("litgui-app-unlink", { detail: { result }, bubbles: true, composed: true }));
+      const { unlinked } = await result;
       this._note = unlinked === false ? NOT_TOLD : "";
     } catch {
-      this._note = "This phone couldn't store the change. Try again.";
+      this._note = NOT_STORED;
     }
   }
 }

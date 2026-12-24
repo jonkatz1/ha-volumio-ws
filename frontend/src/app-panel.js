@@ -6,14 +6,16 @@
  * the contract is in adapters/app-adapter.js), plus here:
  *   startDiscovery() / stopDiscovery()   the player list is on screen: look for players, check them
  *   addManual(address)                   the one address the page may pass on; rejects with a `code`
- *   removePlayer(id) -> { unlinked }     its link to this phone goes too, as with unlink()
+ *   removePlayer(id) -> { unlinked }     a row from the home network just goes; one that is only a link is
+ *                                        unlinked, as with unlink()
  * for remote access (components/app-remote.js; P9-DESIGN §2.2), where the codes and tokens never pass here:
  *   link()                               opens LitGUI's site in the browser; onLink tells, also when it can't
  *   typeCode()                           asks for the browser's code in a dialog of the phone's own
  *   retryLink() / cancelLink()
  *   onLink(cb) -> unsubscribe            cb({ phase, error, retry, startOver, players }) now and on every change
  *   startOver() -> { done }              forgets every link, when onLink offers it (startOver)
- *   unlink(id) -> { unlinked }           false: the phone forgot the player, but LitGUI couldn't be told
+ *   unlink(id) -> { unlinked }           false: the phone forgot the player, but LitGUI couldn't be told; rejects
+ *                                        when the phone couldn't store it, and still has the link
  * and `version`, and calls handleBack() for the phone's back button.
  *
  * Build: npm run build:app   (rollup.app.js — output goes to the sibling litgui-app checkout's www/,
@@ -25,7 +27,7 @@ import { keyed } from "lit/directives/keyed.js";
 import { appHistoryKey } from "./volumio-panel.js";
 import "./components/app-players.js";
 import { AppCache } from "./utils/app-cache.js";
-import { NOT_TOLD } from "./utils/remote-access.js";
+import { NOT_STORED, NOT_TOLD } from "./utils/remote-access.js";
 import { safeGet, safeSet, safeRemove } from "./utils/storage-utils.js";
 
 const LAST_PLAYER_KEY = "litgui-app-player";
@@ -59,7 +61,7 @@ export class LitguiApp extends LitElement {
     this.version = "";
     this.cache = new AppCache();
     this._players = [];
-    this._player = null; // { litnet, playerId, cache } of the open player; null = the player list
+    this._player = null; // { litnet, playerId, cache, was } of the open player; null = the player list
     this._last = new Map();
     this._adding = false;
     this._addError = "";
@@ -74,15 +76,30 @@ export class LitguiApp extends LitElement {
     let first = true;
     this.litnet.onPlayers((players) => {
       this._players = players;
-      const open = first ? safeGet(LAST_PLAYER_KEY) : this._player?.playerId;
-      // A linked player is known by a made-up id until it told its own (`was`): that is the same player.
-      const player = players.find((p) => p.id === open) || players.find((p) => open && p.was === open);
       if (first) {
         first = false;
+        const last = safeGet(LAST_PLAYER_KEY);
+        const player = players.find((p) => last && (p.was || p.id) === last);
         if (player?.plugin === "current") this._open(player.id);
         else this._showPlayers();
-      } else if (player && player.id !== open) this._open(player.id);
+      } else if (this._player) this._follow();
     });
+  }
+
+  /**
+   * The open player in the new list. A linked one is known by its link (`was`), which never changes, not by the
+   * Volumio id it gives itself; without its link it is still the same player when it is there at home.
+   */
+  _follow() {
+    const { playerId, was } = this._player;
+    const player =
+      (was && this._players.find((p) => p.was === was)) ||
+      this._players.find((p) => p.id === playerId && !(was && p.was));
+    if (!player) {
+      const note = this._note;
+      this._showPlayers();
+      this._note = note;
+    } else if (player.id !== playerId || player.was !== was) this._open(player.id);
   }
 
   render() {
@@ -94,6 +111,7 @@ export class LitguiApp extends LitElement {
           @litgui-app-player=${this._onOpen}
           @litgui-app-players=${this._showPlayers}
           @litgui-app-link=${this._onLink}
+          @litgui-app-unlink=${this._onUnlink}
         ></volumio-panel>
       `);
     }
@@ -125,9 +143,11 @@ export class LitguiApp extends LitElement {
   }
 
   _open(playerId) {
-    safeSet(LAST_PLAYER_KEY, playerId);
+    const was = this._players.find((p) => p.id === playerId)?.was;
+    safeSet(LAST_PLAYER_KEY, was || playerId);
     this.litnet.stopDiscovery();
-    this._player = { litnet: this.litnet, playerId, cache: this.cache };
+    this._note = "";
+    this._player = { litnet: this.litnet, playerId, cache: this.cache, was };
   }
 
   async _showPlayers() {
@@ -158,12 +178,25 @@ export class LitguiApp extends LitElement {
     this._adding = false;
   }
 
+  /** Unlinked in the panel, which closes when that was the only way to the player: what it can't say then is said here. */
+  async _onUnlink(e) {
+    const done = await e.detail.result.catch(() => null); // the panel stays, and says so
+    if (done?.unlinked === false) this._note = NOT_TOLD;
+  }
+
   async _onRemove(e) {
     const { id } = e.detail;
-    if (safeGet(LAST_PLAYER_KEY) === id) safeRemove(LAST_PLAYER_KEY);
+    const { was } = this._players.find((p) => p.id === id) || {};
+    try {
+      const { unlinked } = await this.litnet.removePlayer(id);
+      this._note = unlinked === false ? NOT_TOLD : "";
+    } catch {
+      this._note = NOT_STORED;
+      return;
+    }
+    if ([id, was].includes(safeGet(LAST_PLAYER_KEY))) safeRemove(LAST_PLAYER_KEY);
     safeRemove(appHistoryKey(id));
-    const [removed] = await Promise.all([this.litnet.removePlayer(id), this.cache.clearPlayer(id)]);
-    this._note = removed?.unlinked === false ? NOT_TOLD : "";
+    await this.cache.clearPlayer(id);
   }
 }
 

@@ -28,10 +28,14 @@ const LINK_ERRORS = {
   unavailable: "Phones can't be linked right now. Try again later.",
   unexpected: "LitGUI's answer didn't look right. Nothing was linked.",
   storage: "This phone couldn't keep the link safely. Restart it, then try again.",
+  not_saved: "Linked, but this phone couldn't store it. Free some space and try again before you close the app.",
+  not_cancelled: "This phone couldn't store that you cancelled. Cancel again.",
   no_browser: "No browser was found on this phone.",
 };
 
 export const NOT_TOLD = "This phone dropped the link, but LitGUI couldn't be told. Remove the phone on your LitGUI dashboard too.";
+
+export const NOT_STORED = "This phone couldn't store the change. Try again.";
 
 const START_OVER = "This phone will forget all its links, and each player has to be linked again. LitGUI can't be told, so remove this phone on your LitGUI dashboard as well.";
 
@@ -70,7 +74,7 @@ export function linkView({ phase, error, retry, startOver, players }, linked, co
       return {
         text: LINK_ERRORS[error] || LINK_ERRORS.unavailable,
         error: true,
-        buttons: [retry ? "retry" : error === "code_shape" || error === "code_invalid" ? "code" : "", "link", startOver ? "over" : ""].filter(Boolean),
+        buttons: [retry ? "retry" : error === "not_cancelled" ? "cancel" : error === "code_shape" || error === "code_invalid" ? "code" : "", "link", startOver ? "over" : ""].filter(Boolean),
       };
     default:
       return linked ? { ...start, text: "Add another player, or link one again." } : start;
