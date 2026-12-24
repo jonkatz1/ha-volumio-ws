@@ -10,8 +10,9 @@
  * LAN and HA (P1/P2): the static card only ("available in the LitGUI cloud player"), linking to
  * {apiBase}/dashboard when the API base is known. No AI call is made.
  *
- * Text is rendered through Lit bindings (escaped). Fires "litgui-ai-close", and "litgui-ai-placed"
- * {added} when an Add pressed here put every track in the queue.
+ * Text is rendered through Lit bindings (escaped). Fires "litgui-ai-close", "litgui-ai-placed"
+ * {added, count} when an Add pressed here put tracks in the queue, and "litgui-ai-missed" {message}
+ * for how it ended otherwise when the sheet was closed meanwhile.
  */
 
 import { LitElement, html, css } from "lit";
@@ -72,7 +73,8 @@ class LitguiAiSheet extends LitElement {
           this._session = new AiSession({
             request: (body) => this.adapter.aiRequest(body),
             onChange: () => { this._tick++; },
-            onPlaced: (added) => this._placed(added),
+            onPlaced: (added, count) => this._tell("litgui-ai-placed", { added, count }),
+            onMissed: (message) => this._tell("litgui-ai-missed", { message }),
             track: this.track,
           });
         }
@@ -93,9 +95,9 @@ class LitguiAiSheet extends LitElement {
     this.dispatchEvent(new CustomEvent("litgui-ai-close", { bubbles: true, composed: true }));
   }
 
-  _placed(added) {
+  _tell(type, detail) {
     this._menu = false;
-    this.dispatchEvent(new CustomEvent("litgui-ai-placed", { detail: { added }, bubbles: true, composed: true }));
+    this.dispatchEvent(new CustomEvent(type, { detail, bubbles: true, composed: true }));
   }
 
   render() {
@@ -140,17 +142,19 @@ class LitguiAiSheet extends LitElement {
   _renderCloud() {
     const s = this._session;
     if (!s) return html``;
-    const msg = s.message ? html`<p class="msg">${s.message}</p>` : "";
+    // one line for every view: a screen reader announces what changes in it
+    return html`<p class="msg" role="status">${s.view === "loading" ? "Loading…" : s.message}</p>${this._renderView(s)}`;
+  }
+
+  _renderView(s) {
     switch (s.view) {
       case "loading":
-        return html`<p class="msg">Loading…</p>`;
       case "unavailable":
-        return msg;
+        return "";
       case "checking":
-        return html`<p class="msg">${s.message}</p><div class="spinner"></div>`;
+        return html`<div class="spinner"></div>`;
       case "disclosure":
         return html`
-          ${msg}
           ${renderConsentSummary(consentDetailsUrl(siteOrigin()))}
           <div class="actions">
             <button class="primary" ?disabled=${s.busy} @click=${() => s.accept()}>Continue</button>
@@ -158,29 +162,28 @@ class LitguiAiSheet extends LitElement {
           </div>`;
       case "progress":
         return html`
-          <p class="msg">${s.message}</p><div class="spinner"></div>
+          <div class="spinner"></div>
           <div class="actions"><button @click=${() => s.cancel()}>Cancel</button></div>`;
       case "ready": {
         const r = s.status.job.ready;
         return html`
-          ${msg}
           <div class="ready">
             <p class="count">${r.count} tracks ready</p>
             <div class="actions">
               <button class="primary" ?disabled=${s.busy} @click=${() => s.place("append")}>Add to queue</button>
-              ${s.canReplace ? html`<button ?disabled=${s.busy} @click=${() => s.place("replace")}>Clear and add</button>` : ""}
+              ${s.canReplace ? html`<button aria-describedby="replace-hint" ?disabled=${s.busy} @click=${() => s.place("replace")}>Clear and add</button>` : ""}
               ${PLAY_NOW_ENABLED ? html`<button ?disabled=${s.busy} @click=${() => s.place("playnow")}>Play now</button>` : ""}
               <button ?disabled=${s.busy} @click=${() => s.place("discard")}>Discard</button>
             </div>
-            ${s.canReplace ? html`<p class="hint">${COPY.replaceHint}</p>` : ""}
+            ${s.canReplace ? html`<p class="hint" id="replace-hint">${COPY.replaceHint}</p>` : ""}
           </div>`;
       }
       default:
-        return this._renderForm(s, msg);
+        return this._renderForm(s);
     }
   }
 
-  _renderForm(s, msg) {
+  _renderForm(s) {
     const t = this.track;
     const hasTrack = !!(t && t.title);
     // P24: the plugin offers no seed projection for the playing item (Webradio, streams)
@@ -188,7 +191,6 @@ class LitguiAiSheet extends LitElement {
     const noSeed = !!(hasTrack && cur && cur.position === t.position && !cur.seed);
     const offered = s.seedOffered(t);
     return html`
-      ${msg}
       <textarea
         placeholder="chill jazz for a dinner party"
         .value=${this._prompt}
@@ -245,6 +247,7 @@ class LitguiAiSheet extends LitElement {
       .lengths button.on { background: var(--primary-color, #3d7eff); color: #fff; }
       .actions { display: flex; gap: 8px; flex-wrap: wrap; }
       .msg { margin: 0; color: var(--secondary-text-color, #bbb); }
+      .msg:empty { margin-bottom: -12px; } /* no gap for it */
       .track { margin: 0; font-size: 13px; color: var(--secondary-text-color, #bbb); }
       .hint { margin: 8px 0 0; font-size: 13px; color: var(--secondary-text-color, #bbb); }
       .count { font-size: 18px; font-weight: 600; margin: 0 0 8px; }

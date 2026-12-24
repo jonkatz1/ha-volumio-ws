@@ -80,7 +80,9 @@ test("68 (UI): build -> progress phases -> Ready; Add to queue appends once; Pla
 async function readySheet(env) {
   const s = await consented(env);
   s.placed = [];
-  s.onPlaced = (n) => s.placed.push(n);
+  s.onPlaced = (n, of) => s.placed.push(n, of);
+  s.missed = [];
+  s.onMissed = (m) => s.missed.push(m);
   await s.build({ prompt: "chill jazz", count: 10, useSeed: false });
   await s.pump(2);
   assert.equal(s.view, "ready");
@@ -100,7 +102,7 @@ test("after the add: only the sheet that pressed Add reports it; another page th
     pages.push(s);
   }
   await a.place("append");
-  assert.deepEqual(a.placed, [10]);
+  assert.deepEqual(a.placed, [10, 10]);
   assert.equal(a.message, "", "the queue and the toast say it");
   await pages[0].refresh();
   await pages[1].place("append");
@@ -112,20 +114,90 @@ test("after the add: only the sheet that pressed Add reports it; another page th
   assert.equal(env.v.added.length, 1);
 }));
 
-test("after the add: a failed or partly failed one is not reported; the sheet keeps its message", withEnv(async (env) => {
+test("after the add: tracks Volumio couldn't load are named in the count; with none of them there the form says so", withEnv(async (env) => {
   const v = await volumioQueue(env);
   env.start();
-  for (const [loads, message] of [[0, errorCopy("queue_failed")], [7, "Added 7 tracks to the queue."]]) {
+  for (const [loads, placed, message] of [[0, [], errorCopy("queue_failed")], [7, [7, 10], ""]]) {
     v.unloadable.clear();
     const s = await readySheet(env);
     env.ai.job.items.slice(loads).forEach((c) => v.unloadable.add(c.uri));
     await settled(env, s.place("append").then(() => true));
-    assert.deepEqual(s.placed, []);
+    assert.deepEqual(s.placed, placed);
+    assert.equal(s.view, "form");
     assert.equal(s.message, message);
+    assert.deepEqual(s.missed, []);
   }
   const s = await readySheet(env);
   await s.place("discard");
   assert.deepEqual(s.placed, [], "a discard adds nothing");
+}));
+
+for (const [choice, first, later, length] of [
+  ["append", errorCopy("queue_failed"), "Added 10 tracks to the queue.", 12],
+  ["replace", COPY.replaceFailed, "Added 10 tracks, but the queue wasn't cleared: the songs from before are still in it.", 12],
+]) {
+  test(`${choice}: tracks that come after the answer was due -> the form says they aren't there yet, then that they came`, withEnv(async (env) => {
+    const v = await volumioQueue(env, { queue: [other, playing], position: 1 });
+    env.start();
+    const s = await readySheet(env);
+    let load;
+    v.hold = new Promise((r) => { load = r; });
+    await settled(env, s.place(choice).then(() => true));
+    assert.deepEqual([s.view, s.message], ["form", first]);
+    await s.pump(2);
+    assert.deepEqual([s.view, s.message, v.uris().length], ["form", first, 2]);
+    load();
+    await flush();
+    await env.advance(250);
+    await s.pump();
+    assert.deepEqual([s.view, s.message, v.uris().length], ["form", later, length]);
+    assert.deepEqual(s.placed, [], "it doesn't open the queue this late");
+    assert.equal(s.timers.length, 0, "no polling left");
+  }));
+}
+
+test("tracks that never come: the open form looks for them for a while and stops; a new Build ends that at once", withEnv(async (env) => {
+  const v = await volumioQueue(env, { queue: [other, playing], position: 1 });
+  env.start();
+  let s = await readySheet(env);
+  v.hold = new Promise(() => {});
+  await settled(env, s.place("append").then(() => true));
+  await s.pump(30);
+  assert.equal(s.timers.length, 0);
+  assert.deepEqual([s.view, s.message], ["form", errorCopy("queue_failed")]);
+  s = await readySheet(env);
+  await settled(env, s.place("append").then(() => true));
+  // a look is on its way when Build is pressed; its answer about the old list comes last
+  const real = s.request;
+  let answer;
+  s.request = (b) => new Promise((r) => { answer = () => r(real(b)); });
+  s.timers.splice(0).forEach((t) => t.fn());
+  s.request = real;
+  await s.build({ prompt: "calm piano", count: 10, useSeed: false });
+  answer();
+  await flush();
+  assert.equal(s.view, "progress");
+  await s.pump();
+  assert.equal(s.view, "ready");
+}));
+
+test("the sheet closed while the add runs: how it ended comes as a message; a full add stays the add it is", withEnv(async (env) => {
+  const v = await volumioQueue(env, { queue: [other, playing], position: 1 });
+  env.start();
+  for (const [loads, missed, placed] of [
+    [3, ["Added 3 tracks, but the queue wasn't cleared: the songs from before are still in it."], []],
+    [0, [COPY.replaceFailed], []],
+    [10, [], [10, 10]],
+  ]) {
+    v.unloadable.clear();
+    const s = await readySheet(env);
+    env.ai.job.items.slice(loads).forEach((c) => v.unloadable.add(c.uri));
+    const p = s.place("replace").then(() => true);
+    s.close();
+    await settled(env, p);
+    assert.deepEqual([s.missed, s.placed], [missed, placed]);
+    assert.equal(s.timers.length, 0);
+  }
 }));
 
 const playing = { uri: "music-library/NAS/now/playing.flac", service: "mpd", title: "Now Playing", artist: "Current Artist", album: "Current Album" };
@@ -136,7 +208,7 @@ test("Clear and add: the queue is the playing song and the new ones, reported li
   env.start();
   const s = await readySheet(env);
   await settled(env, s.place("replace").then(() => true));
-  assert.deepEqual(s.placed, [10]);
+  assert.deepEqual(s.placed, [10, 10]);
   assert.equal(v.uris().length, 11);
   assert.equal(v.uris()[0], "mnt/NAS/now/playing.flac");
 }));
@@ -169,7 +241,8 @@ test("Ready card: Add to queue first, Clear and add beside it with its line; a p
     return flat(el._renderCloud());
   };
   const now = page();
-  assert.match(now, /<button class="primary" [^]*>Add to queue<\/button>[^]*>Clear and add<\/button>/);
+  assert.match(now, /<button class="primary" [^]*>Add to queue<\/button>[^]*<button aria-describedby="replace-hint" [^]*>Clear and add<\/button>[^]*id="replace-hint"/);
+  assert.match(now, /^<p class="msg" role="status"><\/p>/, "there before anything is said in it");
   assert.ok(now.includes(COPY.replaceHint), now);
   // the same plugin, as an older one answers
   const real = s.request;
@@ -187,7 +260,7 @@ test("Ready card: Add to queue first, Clear and add beside it with its line; a p
   await s.place("replace");
   assert.deepEqual(sent, []);
   await s.place("append");
-  assert.deepEqual(s.placed, [10]);
+  assert.deepEqual(s.placed, [10, 10]);
 }));
 
 test("Ready + the queue changed -> 'Your queue changed. Review and choose again.' with a fresh token; Add to queue then works", withEnv(async (env) => {
@@ -454,12 +527,14 @@ test("R3-P14: the prompt input keeps 200 Unicode code points (200 emoji fit; the
 });
 
 test("R3-P16: queue_failed has its own copy", async () => {
-  assert.equal(errorCopy("queue_failed"), "Couldn't add the tracks to the queue. Try again.");
+  assert.equal(errorCopy("queue_failed"), "The tracks aren't in the queue yet. Check the queue before building again.");
   const s = new AiSession({ request: async (b) => (b.op === "status" ? { status: 200, body: { consent: true, uncertain: false, gens: {}, job: { id: "j", token: "t", phase: "ready", ready: { count: 10, stateToken: "0123456789abcdef", rev: 0 } } } } : { status: 502, body: { error: "queue_failed" } }) });
   await s.open();
   assert.equal(s.view, "ready");
   await s.place("append");
-  assert.equal(s.message, "Couldn't add the tracks to the queue. Try again.");
+  assert.equal(s.view, "form", "the card is used up");
+  s.close();
+  assert.equal(s.message, "The tracks aren't in the queue yet. Check the queue before building again.");
 });
 
 test("R3-P18: a Ready card that expired says 'no longer available' instead of returning to the form silently", withEnv(async (env) => {
@@ -634,7 +709,7 @@ test("U-6: a plan or pick the model got wrong -> its line on the form, the promp
     assert.equal(s.view, "form", code);
     assert.equal(s.message, line, code);
     assert.equal(s.busy, false, code);
-    const page = flat(el._renderForm(s, s.message));
+    const page = flat(el._renderCloud());
     assert.ok(page.includes(line) && page.includes("songs >= 120 BPM"), page);
     assert.match(page, /<button class="primary" \?disabled= @click=[^\n]*>Build<\/button>/, "Build can be pressed (?disabled is false)");
   }
@@ -858,7 +933,7 @@ test("P1 lengths: the sheet offers 10 and 25 only; the plugin refuses a count-50
     if (v.strings.join("").includes('role="radio"')) offered.push(v.values[v.values.length - 1]);
     v.values.forEach(walk);
   };
-  walk(el._renderForm(s, ""));
+  walk(el._renderForm(s));
   assert.deepEqual(offered, [10, 25]);
   const g = (await env.status()).gens;
   const r = await env.send("build", env.buildFields(g, { count: 50 }));

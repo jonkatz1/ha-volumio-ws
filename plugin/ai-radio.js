@@ -1851,6 +1851,7 @@ AiRadio.prototype._place = function (op) {
       if (r.confirmed === 0) {
         self._endJob(job, 'failed', 'queue_failed');
         self.log('[LitGUI] ai-build unresolved job=' + job.id + ' n=' + list.length + (r.rejected ? ' (call refused)' : ''));
+        self._watchLate(job, list, before, call, replace);
         fail('queue_failed');
       }
       if (r.confirmed < list.length) self.log('[LitGUI] ai-build unresolved job=' + job.id + ' n=' + (list.length - r.confirmed));
@@ -1933,6 +1934,23 @@ AiRadio.prototype._confirmPlacement = function (list, before, call) {
 };
 
 /**
+ * An add that Volumio finished after its answer was due (slow streaming services): the failed job
+ * becomes the placed one it is, so that the sheet can say so. Nothing is cleared this late.
+ */
+AiRadio.prototype._watchLate = function (job, list, before, call, replace) {
+  var self = this;
+  Promise.resolve(call).then(function () {
+    return self._confirmPlacement(list, before, null);
+  }).then(function (r) {
+    if (!r.confirmed) return;
+    self.log('[LitGUI] ai-build late job=' + job.id + ' n=' + r.confirmed);
+    job.phase = 'placed';
+    job.added = r.confirmed;
+    job.error = replace ? 'not_cleared' : undefined;
+  }).catch(function () {}); // refused: nothing came
+};
+
+/**
  * Clear and add, once the new songs are in the queue: removes the `old` items around the current one,
  * in the same synchronous block as the read that allows it. Waits while that would leave Volumio
  * pointing at a song that is gone:
@@ -1941,6 +1959,9 @@ AiRadio.prototype._confirmPlacement = function (list, before, call) {
  *  - nothing is current, but not for IDLE_MS yet: a skip may be on its way.
  * The first look comes one poll after the add, so that Volumio's two writes of its queue file don't
  * overlap. Resolves whether it cleared before `until` (monotonic); never rejects.
+ * Not covered: another client's "add and play" that is still loading its song when the clear runs.
+ * Volumio (addPlay) notes the song's position before it loads it and plays that position afterwards;
+ * in the shorter queue that is past the end, and the music stops. The queue stays right.
  */
 AiRadio.prototype._clearOld = function (old, until) {
   var self = this;

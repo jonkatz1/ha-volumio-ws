@@ -299,6 +299,23 @@ test("replace: a client that can't be told about the new queue doesn't turn a cl
   assert.deepEqual(v.uris(), [queued(queue)[2], ...v.sent]);
 }));
 
+for (const [name, without] of [
+  ["random order", (v) => { delete v.sm.randomQueue; }],
+  ["save", (v) => { v.sm.playQueue.saveQueue = undefined; }],
+]) {
+  test(`replace: a Volumio without the ${name} parts -> the queue is whole, and the answer says it wasn't cleared`, withEnv(async (env) => {
+    const queue = olds(5);
+    const { v, press } = await card(env, { queue, position: 2 });
+    const p = press("replace");
+    await flush();
+    without(v);
+    const r = await settled(env, p);
+    assert.deepEqual([r.ok?.job.added, r.ok?.job.error], [10, "not_cleared"]);
+    assert.deepEqual(v.uris(), [...queued(queue), ...v.sent]);
+    assert.equal(v.sm.currentPosition, 2);
+  }));
+}
+
 test("replace: pressed twice -> added and cleared once", withEnv(async (env) => {
   const { v, job } = await card(env, { queue: olds(5), position: 2 });
   const fields = { jobId: job.id, jobToken: job.token, choice: "replace", stateToken: (await env.status()).job.ready.stateToken };

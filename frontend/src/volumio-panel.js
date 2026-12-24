@@ -304,6 +304,7 @@ class VolumioPanel extends LitElement {
         .queue-list {
           overflow-y: auto;
           flex: 1;
+          outline: none;
         }
 
         .queue-empty {
@@ -777,7 +778,7 @@ class VolumioPanel extends LitElement {
     // Queue panel state
     this._queueConfirmClear = false;
     this._aiOpen = false;
-    this._queueScroll = null; // {added, queue: the last _queue scrolled} after an AI add
+    this._queueScroll = null; // {added, queue: the last _queue scrolled, focused} after an AI add
     this._queueSaveOpen = false;
     this._queueSaveName = "";
     this._dragIndex = -1;
@@ -1399,6 +1400,7 @@ class VolumioPanel extends LitElement {
         api-base=${(this._cloudStatus && this._cloudStatus.apiBase) || ""}
         @litgui-ai-close=${() => { this._aiOpen = false; }}
         @litgui-ai-placed=${this._onAiPlaced}
+        @litgui-ai-missed=${(e) => this._showToast(e.detail.message)}
       ></litgui-ai-sheet>
     `;
   }
@@ -1408,14 +1410,16 @@ class VolumioPanel extends LitElement {
    * closed while the add ran doesn't open the queue over what they went on to; the toast says it.
    */
   _onAiPlaced(e) {
-    const { added } = e.detail;
-    this._showToast(`Added ${added} song${added === 1 ? "" : "s"} to the queue`);
+    const { added, count } = e.detail;
+    this._showToast(added < count
+      ? `Added ${added} of ${count} songs to the queue`
+      : `Added ${added} song${added === 1 ? "" : "s"} to the queue`);
     if (!this._aiOpen) return;
     this._aiOpen = false;
     this._showQueue = true;
     // The new songs are the last ones. The pushed queue can arrive after the answer, and Clear and
     // add pushes twice: until this expires every queue that comes in is scrolled once.
-    const scroll = { added, queue: null };
+    const scroll = { added, queue: null, focused: false };
     this._queueScroll = scroll;
     setTimeout(() => { if (this._queueScroll === scroll) this._queueScroll = null; }, 3000);
   }
@@ -1424,6 +1428,11 @@ class VolumioPanel extends LitElement {
     const scroll = this._queueScroll;
     if (!scroll || scroll.queue === this._queue || !this._showQueue) return;
     const list = this.renderRoot.querySelector(".queue-list");
+    if (list && !scroll.focused) {
+      // the button that had the focus went with the sheet
+      list.focus({ preventScroll: true });
+      scroll.focused = true;
+    }
     const row = list?.querySelectorAll(".queue-item")[Math.max(0, this._queue.length - scroll.added)];
     if (!row) return;
     scroll.queue = this._queue;
@@ -1480,7 +1489,7 @@ class VolumioPanel extends LitElement {
             <button @click=${this._onQueueSaveConfirm}>Save</button>
           </div>
         ` : ""}
-        <div class="queue-list">
+        <div class="queue-list" tabindex="-1" role="region" aria-label="Queue">
           ${this._queue.length === 0
             ? html`
               <div class="queue-empty-state">

@@ -192,11 +192,18 @@ ControllerLitGUI.prototype._aiVolumio = function () {
      * the same bookkeeping (playQueue.removeQueueItem's splice, the shifted position) for all of them
      * in one synchronous step, so nothing sees a queue in between, followed by Volumio's own save and
      * push. The player itself isn't touched: it holds only the current song. Items that came after
-     * `old` was read, the new list and anyone else's songs, stay.
+     * `old` was read, the new list and anyone else's songs, stay. All or nothing: a Volumio without one
+     * of the parts this uses throws here, with the queue untouched.
      */
     removeOld: function (old) {
       var router = r();
       var sm = router.stateMachine;
+      [
+        [sm.randomQueue, 'modifyQueueLength'], [sm.randomQueue, 'reset'], [sm, 'updateTrackBlock'], [sm, 'pushState'],
+        [sm.playQueue, 'saveQueue'], [router, 'volumioPushQueue']
+      ].forEach(function (p) {
+        if (!p[0] || typeof p[0][p[1]] !== 'function') throw new Error('this Volumio has no ' + p[1]);
+      });
       var cur = currentItem(sm);
       var left = old.slice();
       var position = 0;

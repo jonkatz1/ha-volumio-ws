@@ -11,6 +11,8 @@ const ROW = 52;
 /** A panel with the sheet open; the queue list's rows follow _queue, as rendered. */
 function panel(fields = {}) {
   const list = {
+    focused: 0,
+    focus: () => { list.focused++; },
     scrollTop: 0,
     getBoundingClientRect: () => ({ top: 60 }),
     querySelectorAll: () => p._queue.map((_, i) => ({ getBoundingClientRect: () => ({ top: 60 + i * ROW - list.scrollTop }) })),
@@ -30,7 +32,7 @@ function panel(fields = {}) {
   p.list = list;
   return p;
 }
-const placed = (added) => ({ detail: { added } });
+const placed = (added, count = added) => ({ detail: { added, count } });
 const songs = (n) => Array.from({ length: n }, (_, i) => ({ uri: `u${i}` }));
 
 test("AI add: the sheet closes, the queue opens at the first new song, a toast says how many", () => {
@@ -42,6 +44,14 @@ test("AI add: the sheet closes, the queue opens at the first new song, a toast s
   assert.equal(p._toastMessage, "Added 25 songs to the queue");
   p._scrollToAdded();
   assert.equal(p.list.scrollTop, 15 * ROW);
+  assert.equal(p.list.focused, 1, "the focus goes on in the queue");
+});
+
+test("AI add: some of the tracks couldn't be loaded -> the same, and the toast says how many of how many", () => {
+  const p = panel({ _queue: songs(40) });
+  p._onAiPlaced(placed(24, 25));
+  assert.equal(p._showQueue, true);
+  assert.equal(p._toastMessage, "Added 24 of 25 songs to the queue");
 });
 
 test("AI add: the new queue arrives after the answer -> scrolled again; the user's own scrolling is left alone", () => {
@@ -51,6 +61,7 @@ test("AI add: the new queue arrives after the answer -> scrolled again; the user
   p._queue = songs(25);
   p._scrollToAdded();
   assert.equal(p.list.scrollTop, 15 * ROW);
+  assert.equal(p.list.focused, 1);
   p.list.scrollTop = 3;
   p._scrollToAdded(); // any later render with the same queue
   assert.equal(p.list.scrollTop, 3);
