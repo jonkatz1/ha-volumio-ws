@@ -1552,15 +1552,18 @@ AiRadio.prototype._runJob = function (job) {
       self._gate(job);
       var s = self._readState();
       var queued = queueKeys(s, job.versions);
-      var tracks = new Set();
       all = all.filter(function (c) {
         if (job.versions) c.key = recordingKey(c.full.artist, c.full.title);
+        return !queued.has(itemKey(c));
+      });
+      var borrowed = songYears(all, years); // before any copy is dropped, one track listed twice included
+      var tracks = new Set();
+      all = all.filter(function (c) {
         var k = itemKey(c);
-        if (tracks.has(k) || queued.has(k)) return false;
+        if (tracks.has(k)) return false;
         tracks.add(k);
         return true;
       });
-      var borrowed = songYears(all, years);
       var cands = dedupe(all, queued).slice(0, CANDIDATES_MAX);
       var rows = [];
       var map = new Map();

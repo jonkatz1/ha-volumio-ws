@@ -1025,6 +1025,18 @@ test("years: the kept copy of a song gets the earliest year among its copies; it
   assert.deepEqual(seen, { Local: 1991, Reversed: 1991, Streamed: 1991, Own: 1993, "Twin's own": 1989, None: undefined });
 }));
 
+test("years: a track listed twice keeps the year only its later row leads to; a queued copy gives none", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const bare = songOf("tidal", "Nirvana", "", { title: "Breed" }), own = songOf("tidal", "Nirvana", "", { title: "Polly" }), queued = songOf("tidal", "Nirvana", "Nevermind", { title: "Lithium" });
+  env.v.queue.push(queuedAs(queued));
+  const y = await yearsFor(env, {
+    "jazz one": answer(bare, own, queued, songOf("mpd", "Nirvana", "Mine", { title: "Lithium" })),
+    "jazz two": answer({ ...bare, album: "Nevermind" }, { ...own, year: 1990 }, albumOf("tidal", "Nirvana", "Nevermind", 1991)),
+  });
+  assert.deepEqual([y.Breed, y.Polly, "Lithium" in y], [1991, 1990, false]);
+}));
+
 test("years: without want.versions too, live and other copies of a song don't share a year; other editions do", withEnv(async (env) => {
   env.start();
   await env.consent();
