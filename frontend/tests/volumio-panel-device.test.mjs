@@ -30,6 +30,7 @@ async function onA(queue = ["a0", "a1", "a2"]) {
     _toastOpen: false,
     _toastUndo: null,
     _toastUndoData: null,
+    _playAsks: 0,
     _ctxTarget: null,
     _browseItems: [],
     _browseContext: null,
@@ -37,23 +38,17 @@ async function onA(queue = ["a0", "a1", "a2"]) {
   return { h, adapter, p };
 }
 
-test("Clear Queue: A drops offline mid-command → replace_and_play still goes to A, not the fallback B", async () => {
+test("Clear Queue: one command, to the device the user acted on, also when that drops offline meanwhile", async () => {
   const { h, adapter, p } = await onA();
   const done = p._onQueueClear();
   await flush();
-  const [clear] = h.pending("queue_clear");
-  assert.equal(clear.cei, "a");
-
-  adapter.updateHass(h.hass(A_DOWN)); // live fallback to B while queue_clear is in flight
-  assert.equal(adapter.getActiveDeviceId(), "b");
-  clear.reply({});
-  await flush();
-
   const [replay] = h.pending("replace_and_play");
-  assert.equal(replay.cei, "a");
-  assert.equal(replay.data.uri, "a-uri");
+  assert.deepEqual([replay.cei, replay.data.uri], ["a", "a-uri"]);
+  adapter.updateHass(h.hass(A_DOWN)); // live fallback to B
+  assert.equal(adapter.getActiveDeviceId(), "b");
   replay.reply({});
   await done;
+  assert.deepEqual([h.pending("queue_clear").length, h.pending("replace_and_play").length], [0, 1]);
 });
 
 test("Play next: queue_add then queue_move both go to the device the user acted on", async () => {

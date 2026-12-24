@@ -48,7 +48,7 @@ class FakePipe extends EventTarget {
   frame(data) { this.dispatchEvent(new MessageEvent("message", { data })); }
   event(name, data) { this.frame(`42${JSON.stringify([name, data])}`); }
   open() { this.readyState = 1; this.dispatchEvent(new Event("open")); }
-  accept() { this.open(); this.frame(OPEN); this.frame("40"); }
+  accept(started = { songs: 1 }) { this.open(); this.frame(OPEN); this.frame("40"); this.event("pushMyCollectionStats", started); }
   asked(name) { return this.sent.filter((s) => s.startsWith(`42["${name}"`)).length; }
 }
 
@@ -633,14 +633,16 @@ test("a page is asked for once, then shown from the cache and refreshed behind i
   assert.equal(refreshed.length, 1, "nothing changed: nothing reported");
 });
 
-test("two pages asked for together: one request at a time, each page cached under its own uri", async () => {
+/** The marks of the lists asked for on this connection, oldest first. */
+const refs = (net) => net.pipe.sent.filter((m) => m.startsWith('42["browseLibrary"')).map((m) => JSON.parse(m.slice(2))[1].ref);
+
+test("two pages asked for together go out together; each answer reaches its own, whichever comes first", async () => {
   const { a, net, cache } = await connected();
   const [x, y] = [a.call("browse", { uri: "x" }), a.call("browse", { uri: "y" })];
   await flush();
-  assert.equal(net.pipe.asked("browseLibrary"), 1);
-  net.pipe.event("pushBrowseLibrary", page("X"));
-  await flush();
-  net.pipe.event("pushBrowseLibrary", page("Y"));
+  const [rx, ry] = refs(net);
+  net.pipe.event("pushBrowseLibrary", { ...page("Y"), ref: ry });
+  net.pipe.event("pushBrowseLibrary", { ...page("X"), ref: rx });
   assert.deepEqual([titleOf(await x), titleOf(await y)], ["X", "Y"]);
   await flush();
   assert.equal(titleOf((await cache.page(ME.id, "browse:x")).value), "X");
@@ -656,29 +658,45 @@ test("the same page asked for again before its answer is one request", async () 
   assert.equal(net.pipe.asked("browseLibrary"), 1);
 });
 
-test("an answer that comes too late is never shown or cached as the next page's", async () => {
+test("a page that never comes holds up no other and leaves the socket; its late answer is nobody's", async () => {
   const { a, net, cache } = await connected();
-  const first = net.pipe;
   const slow = a.call("browse", { uri: "slow" });
   const next = a.call("browse", { uri: "next" });
   await flush();
-  mock.timers.tick(10_000);
+  const [late, now] = refs(net);
+  net.pipe.event("pushBrowseLibrary", { ...page("next"), ref: now });
+  assert.equal(titleOf(await next), "next");
+  for (let s = 0; s < 60; s++) { mock.timers.tick(1000); net.pipe.frame("3"); await flush(); }
+  assert.equal((await slow).missed, true);
+  net.pipe.event("pushBrowseLibrary", { ...page("slow, late"), ref: late });
   await flush();
-  first.event("pushBrowseLibrary", page("slow, late"));
-  assert.equal(titleOf(await slow), undefined);
-  assert.equal(titleOf(await next), undefined);
-  assert.equal(await cache.page(ME.id, "browse:next"), null);
-
-  assert.notEqual(net.pipe, first, "a new socket: the old one's answers can't come any more");
-  assert.equal(a.wentUnanswered({ service: "browse", data: { uri: "slow" } }), true);
-  assert.equal(a.wentUnanswered({ service: "browse", data: { uri: "next" } }), false);
-  net.pipe.accept();
-  const again = a.call("browse", { uri: "next" });
-  await flush();
-  net.pipe.event("pushBrowseLibrary", page("next"));
-  assert.equal(titleOf(await again), "next");
-  await flush();
+  assert.equal(net.pipes.length, 1);
+  assert.equal(await cache.page(ME.id, "browse:slow"), null);
   assert.equal(titleOf((await cache.page(ME.id, "browse:next")).value), "next");
+});
+
+test("a search that never comes: a new socket, and it isn't asked for again unprompted", async () => {
+  const { a, net, cache } = await connected();
+  const slow = a.call("search", { query: "slow" });
+  await flush();
+  for (let s = 0; s < 60; s++) { mock.timers.tick(1000); net.pipe.frame("3"); await flush(); }
+  assert.equal((await slow).missed, true);
+  assert.equal(net.pipes.length, 2, "its answer can't come any more, for this search or the next");
+  assert.equal(a.wentUnanswered({ service: "search", data: { query: "slow" } }), true);
+  assert.equal(a.wentUnanswered({ service: "search", data: { query: "next" } }), false);
+  net.pipe.accept();
+  const next = a.call("search", { query: "next" });
+  await flush();
+  net.pipe.event("pushBrowseLibrary", { navigation: { ...page("found").navigation, isSearchResult: true } });
+  assert.equal(titleOf(await next), "found");
+  await flush();
+  assert.ok(await cache.page(ME.id, "search:next"));
+  // A connection that ends says nothing about the search that was out on it.
+  const cut = a.call("search", { query: "cut" });
+  await flush();
+  net.pipe.drop();
+  assert.equal((await cut).missed, true);
+  assert.equal(a.wentUnanswered({ service: "search", data: { query: "cut" } }), false);
 });
 
 test("playlists that come too late are never shown or stored as a later answer", async () => {
@@ -811,6 +829,54 @@ test("a queue of very many small entries is too large as well, live and from the
   await flush();
   later.a.onQueueChange((q) => { queue = q; });
   assert.deepEqual([later.a.queueTooLarge, queue.length], [true, 0]);
+});
+
+// ── A player that restarts while the app is open ────────────
+
+const songs = (net) => net.pipe.sent.filter((s) => /^42\["(browseLibrary|search|addToQueue|replaceAndPlay|playPlaylist|enqueue|addToFavourites|addToPlaylist)"/.test(s)).map((s) => JSON.parse(s.slice(2)).map((v) => v.uri || v.value || v.name || v));
+
+test("the player restarts while the app is open: nothing that needs its music is sent until that has started", async () => {
+  const { a, net } = await connected();
+  const before = a.call("browse", { uri: "before" });
+  await flush();
+  net.pipe.drop();
+  assert.equal((await before).missed, true, "ended at once, not after a minute");
+
+  // By itself, after the first attempts found nobody.
+  mock.timers.tick(5_000);
+  await flush();
+  net.pipe.drop();
+  mock.timers.tick(10_000);
+  await flush();
+  assert.equal(net.pipes.length, 3);
+  net.pipe.accept(""); // the port is open, the music isn't there yet
+  net.pipe.event("pushState", { status: "stop", title: "Blues Deluxe" });
+  await flush();
+  assert.deepEqual([a.offline, a.getState().title], [false, "Blues Deluxe"]);
+  const page1 = a.call("browse", { uri: "albums://" });
+  const favourites = a.call("favorites_list");
+  await flush(); // the cache is looked at first
+  const added = a.call("queue_add", { uri: "a" });
+  const older = a.call("replace_and_play", { uri: "b" });
+  const newer = a.call("replace_and_play", { uri: "c" });
+  await flush();
+  for (let s = 0; s < 8; s++) {
+    mock.timers.tick(1000);
+    await flush();
+    net.pipe.event("pushMyCollectionStats", "");
+    assert.deepEqual(songs(net), [], `${s} s`);
+  }
+  mock.timers.tick(1000);
+  net.pipe.event("pushMyCollectionStats", { songs: 1 });
+  await flush();
+  assert.deepEqual(songs(net), [["browseLibrary", "albums://"], ["browseLibrary", "favourites"], ["addToQueue", "a"], ["replaceAndPlay", "c"]]);
+  assert.deepEqual([await added, await older, await newer].map((r) => r.response.success), [true, false, true]);
+  const refs = net.pipe.sent.filter((s) => s.startsWith('42["browseLibrary"')).map((s) => JSON.parse(s.slice(2))[1].ref);
+  net.pipe.event("pushBrowseLibrary", { ...page("Favourites"), ref: refs[1] });
+  net.pipe.event("pushBrowseLibrary", { ...page("Albums"), ref: refs[0] });
+  assert.equal(titleOf(await page1), "Albums");
+  assert.equal((await favourites).response.items[0].title, "Favourites");
+  assert.equal(net.pipes.length, 3);
 });
 
 test("a page over the app's limit is answered at once and not cached", async () => {

@@ -122,6 +122,21 @@ function pump() {
   }
 }
 
+// Picture types that can't carry script.
+const RASTER = /^image\/(jpeg|png|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon)$/;
+
+/**
+ * An <img> URL for downloaded art. A blob: URL belongs to this page's origin and, opened on its own,
+ * is read as its type, and that type is whatever the server said. So only raster types keep theirs;
+ * an SVG becomes a data: URL, which has no origin; anything else loses its type (an <img> still
+ * recognises a picture by its bytes).
+ */
+async function toImageUrl(blob) {
+  const type = blob.type.split(";")[0].trim().toLowerCase();
+  if (type === "image/svg+xml") return `data:image/svg+xml,${encodeURIComponent(await blob.text())}`;
+  return URL.createObjectURL(RASTER.test(type) ? blob : blob.slice(0, blob.size, "application/octet-stream"));
+}
+
 async function fetchToBlobUrl(url, timeoutMs) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -135,8 +150,7 @@ async function fetchToBlobUrl(url, timeoutMs) {
       }
       throw new Error("loadArt: HTTP " + resp.status + " for " + url);
     }
-    const blob = await resp.blob();
-    return URL.createObjectURL(blob);
+    return await toImageUrl(await resp.blob());
   } finally {
     clearTimeout(timer);
   }

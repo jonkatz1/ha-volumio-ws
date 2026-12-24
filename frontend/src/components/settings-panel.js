@@ -16,8 +16,12 @@
 import { LitElement, html, css } from "lit";
 import { unsafeHTML } from "lit/directives/unsafe-html.js";
 import { iconDark } from "../assets/branding/index.js";
-import { cloudState, cloudStateLabel, cloudDotClass, cloudSummary, dashboardLink, haAccountLink, playerPageUrl, pairAllowed, pairBlockedMessage, STALE_PAIR_MESSAGE } from "../utils/cloud-labels.js";
+import { cloudState, cloudStateLabel, cloudDotClass, cloudSummary, dashboardLink, haAccountLink, isLinked, playerPageUrl, pairAllowed, pairBlockedMessage, STALE_PAIR_MESSAGE } from "../utils/cloud-labels.js";
 import { PairDraft } from "../utils/pair-draft.js";
+
+// Volumio serves only the active interface: while that is LitGUI, no address leads to Volumio's own settings.
+const VOLUMIO_HINT =
+  'If that opens LitGUI again, first choose another interface under "Switch active interface" above, and switch back afterwards.';
 
 class VolumioSettingsPanel extends LitElement {
   static get properties() {
@@ -515,10 +519,15 @@ class VolumioSettingsPanel extends LitElement {
             <div class="setting-info">
               <div class="setting-label"><span class="status-dot ${this._cloudDotClass()}"></span>Remote access</div>
               <div class="setting-desc">${this._cloudStateLabel()}</div>
+              ${isLinked(this.cloudStatus) ? this._renderLinked() : ""}
             </div>
           </div>
           ${this._renderAccountRow()}
-          ${this._cloudState() === "idle" || this._cloudState() === "error" ? html`
+          ${this._waitsForCode() && this._framed() ? html`
+            <div class="setting-desc pair-framed">Pairing is off while LitGUI is shown inside another page. <a class="cloud-link" href=${window.location.href} target="_blank" rel="noopener noreferrer">Open LitGUI in its own tab</a> to enter the code.</div>
+          ` : this._waitsForCode() && this.cloudStatus.linkOpen === false ? html`
+            <div class="setting-desc link-closed">Linking is off. To link this player to your account, open <a class="cloud-link" href="${this.aboutInfo.volumioUrl || ""}/plugin/user_interface-litgui" target="_blank" rel="noopener noreferrer">LitGUI's settings in Volumio</a>, choose "Allow linking for 10 minutes" and come back here with the pairing code from your dashboard. ${VOLUMIO_HINT}</div>
+          ` : this._waitsForCode() ? html`
             <div class="setting-row">
               <input
                 class="pair-input"
@@ -670,6 +679,27 @@ class VolumioSettingsPanel extends LitElement {
 
   _cloudDotClass() {
     return cloudDotClass(this.cloudStatus);
+  }
+
+  // The player doesn't know whose account it is linked to; the dashboard does. So the page shows what
+  // the dashboard calls it, and what to do when it isn't there.
+  _renderLinked() {
+    const { name, deviceId } = this.cloudStatus;
+    return html`
+      <div class="setting-desc linked-as">On the dashboard: ${name ? html`"${name}", ` : ""}ID ${deviceId}</div>
+      <div class="setting-desc linked-hint">Not on your dashboard? Then this player is linked to someone else's account: uninstall LitGUI in Volumio → Plugins, install it again and link it to yours. ${VOLUMIO_HINT} To end your own link, remove the player on the dashboard.</div>
+    `;
+  }
+
+  _waitsForCode() {
+    return !isLinked(this.cloudStatus) && (this._cloudState() === "idle" || this._cloudState() === "error");
+  }
+
+  // A page around this one can hide it and take the user's clicks and typing, so no code is entered
+  // in a frame. The plugin's own server forbids framing by header; Volumio's :3000, which serves the
+  // same files, does not.
+  _framed() {
+    return window.top !== window.self;
   }
 
   // The account site's dashboard, { href, host } or null. LAN (T59 PC-8): the dashboard of the server
