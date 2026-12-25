@@ -1,7 +1,7 @@
 /**
  * T73 P1: the AI sheet's session logic (no Lit, no DOM: tested under node).
  *
- * Talks to the device-host Worker's POST /__litgui/ai through `request(body)` (CloudAdapter
+ * Talks to the device-host Worker's POST /__litgui/ai through `request(body)` (CloudAdapter, AppAdapter
  * #aiRequest), which resolves {status, body} or rejects on a network failure. The Worker
  * forwards to the LitGUI plugin's litgui-ai endpoint (T73-DESIGN.md §3.1, §22.14):
  *   status -> {enabled, reason, consent, uncertain, job, radio:{on, current}, gens}
@@ -81,7 +81,6 @@ export const COPY = {
   cleared: "AI history cleared.",
   off: "AI is off on this player.",
   unavailableHere: "AI playlists aren't available on this player right now.",
-  lanCard: "AI playlists and AI Radio are available in the LitGUI cloud player.",
 };
 
 const NOT_BUILT_COPY = "Couldn't build this playlist. Try rewording your request.";
@@ -111,9 +110,28 @@ const ERROR_COPY = {
   pick_invalid: NOT_BUILT_COPY,
   too_large: "This request is too large for AI playlists. Try a shorter or more specific prompt.",
   device_error: "Something went wrong on the player. Try again.",
+  device_unreachable: "LitGUI can't reach this player over the internet right now. Try again in a minute.",
   consent_withdrawn: COPY.off,
   cleared: COPY.cleared,
 };
+/**
+ * The phone app's own lines. Google Play: nothing there names a price or a plan, or leads to a place to buy one
+ * (remote-access.js).
+ */
+const ACCOUNT_OFF = "AI playlists aren't active for this player on your LitGUI account.";
+const LINK_ENDED = "This phone isn't linked to this player any more. Link it again to use AI playlists.";
+const APP_COPY = {
+  subscription_required: ACCOUNT_OFF,
+  payment_grace: ACCOUNT_OFF,
+  device_limit: ACCOUNT_OFF,
+  not_linked: LINK_ENDED,
+  token_revoked: LINK_ENDED,
+  token_expired: LINK_ENDED,
+  token_invalid: LINK_ENDED,
+  app_upgrade_required: "Update the LitGUI app to use AI playlists.",
+  no_internet: "This phone can't reach LitGUI. AI playlists need the internet, also at home.",
+};
+
 const NETWORK_COPY = "Couldn't reach LitGUI. Try again in a moment.";
 
 /**
@@ -226,8 +244,9 @@ export function uncertainApplied(op, expect, gens) {
  * must confirm again. Nothing is substituted.
  */
 export class AiSession {
-  constructor({ request, setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (t) => clearTimeout(t), onChange = () => {}, onPlaced = () => {}, onMissed = () => {}, track = null }) {
+  constructor({ request, setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (t) => clearTimeout(t), onChange = () => {}, onPlaced = () => {}, onMissed = () => {}, track = null, inApp = false }) {
     this.request = request;
+    this.inApp = inApp;
     this.setTimer = setTimer;
     this.clearTimer = clearTimer;
     this.onChange = onChange;
@@ -270,19 +289,19 @@ export class AiSession {
     const seq = ++this.seedSeq;
     this.seed = null;
     this.seedPending = track && track.title && typeof track.uri === "string" && track.uri ? { ...track } : null;
-    if (!this.seedPending) return this._set({ message: errorCopy("seed_changed") });
+    if (!this.seedPending) return this._set({ message: this._copy("seed_changed") });
     const f = await this._fresh();
     if (seq !== this.seedSeq) return; // unchecked, re-confirmed or the shown track changed meanwhile
     const cur = f.ok && f.data.radio && f.data.radio.current;
     // P24: no seed projection -> this source can't seed a build (Webradio, streams)
-    if (cur && cur.position === track.position && cur.seed === undefined) return this._set({ seedPending: null, message: errorCopy("seed_unavailable") });
+    if (cur && cur.position === track.position && cur.seed === undefined) return this._set({ seedPending: null, message: this._copy("seed_unavailable") });
     // the URI never leaves the player: the displayed URI is checked against the status marker
     const ok = !!cur && cur.position === track.position && typeof cur.salt === "string" && !!cur.seed &&
       (await markerOf(cur.salt, track.uri)) === cur.marker;
     // P24: the seed is status's projection, displayed and hashed as given (not the playback record)
     const marker = ok ? await seedMarkerOf(cur.salt, cur.position, track.uri, cur.seed) : null;
     if (seq !== this.seedSeq) return;
-    if (!ok) return this._set({ seedPending: null, message: errorCopy("seed_changed") });
+    if (!ok) return this._set({ seedPending: null, message: this._copy("seed_changed") });
     this._set({ seedPending: null, seed: { ...cur.seed, uri: track.uri, marker, position: cur.position }, message: "" });
   }
 
@@ -295,7 +314,7 @@ export class AiSession {
   dropSeed() {
     if (!this.seed && !this.seedPending) return;
     this.seedSeq++;
-    this._set({ seed: null, seedPending: null, message: errorCopy("seed_changed") });
+    this._set({ seed: null, seedPending: null, message: this._copy("seed_changed") });
   }
 
   /**
@@ -373,6 +392,11 @@ export class AiSession {
     this.onChange();
   }
 
+  /** The line for an error code, in the phone app's own words where it has them. */
+  _copy(code) {
+    return (this.inApp && APP_COPY[code]) || errorCopy(code);
+  }
+
   /** {ok, data} | {error, status, gens?}; a network failure -> error "network". */
   async _call(body) {
     let r;
@@ -426,7 +450,7 @@ export class AiSession {
     if (!r.ok) {
       this._stopPoll();
       if (this.view === "checking") return this._poll(); // keep checking through a blip
-      this._set({ view: "unavailable", message: r.error === "ai_not_ready" ? COPY.unavailableHere : errorCopy(r.error) });
+      this._set({ view: "unavailable", message: r.error === "ai_not_ready" ? COPY.unavailableHere : this._copy(r.error) });
       return;
     }
     const s = r.data;
@@ -435,7 +459,7 @@ export class AiSession {
       return this._poll();
     }
     if (this.view === "checking" && this.pending) return this._settleUncertain(s);
-    this._fromStatus(s, r.dropped ? errorCopy("seed_changed") : undefined);
+    this._fromStatus(s, r.dropped ? this._copy("seed_changed") : undefined);
   }
 
   _fromStatus(s, message) {
@@ -443,7 +467,7 @@ export class AiSession {
     const mine = j && this.job && j.id === this.job.id;
     // this sheet's job ended by another tab: history cleared (-> the form) or AI turned off (-> the
     // disclosure), each with its line
-    const ended = mine && j.phase === "cancelled" && (j.error === "cleared" || j.error === "consent_withdrawn") ? errorCopy(j.error) : null;
+    const ended = mine && j.phase === "cancelled" && (j.error === "cleared" || j.error === "consent_withdrawn") ? this._copy(j.error) : null;
     if (ended) this.job = null;
     if (!s.consent) {
       this._stopPoll();
@@ -471,7 +495,7 @@ export class AiSession {
     if (mine && j.phase === "failed") {
       this.job = null;
       if (j.error === "seed_changed") this.seed = null;
-      this._set({ view: "form", message: errorCopy(j.error) });
+      this._set({ view: "form", message: this._copy(j.error) });
       return;
     }
     if (mine && j.phase === "expired") {
@@ -524,7 +548,7 @@ export class AiSession {
 
   async _fresh() {
     const r = await this._readStatus();
-    if (r.dropped) this._set({ message: errorCopy("seed_changed") });
+    if (r.dropped) this._set({ message: this._copy("seed_changed") });
     return r;
   }
 
@@ -534,14 +558,14 @@ export class AiSession {
     this._set({ busy: true, message: "" });
     try {
       const f = await this._fresh();
-      if (!f.ok) return this._set({ view: "unavailable", message: errorCopy(f.error) });
+      if (!f.ok) return this._set({ view: "unavailable", message: this._copy(f.error) });
       const g = f.data.gens;
       const expect = { epoch: g.epoch, consentGen: g.consentGen };
       const r = await this._send({ op: "consent", version: CONSENT_VERSION, expect });
       if (r.ok) return this.refresh();
       if (await this._refused(r, "consent", expect)) return;
       if (r.error === "stale_gen") return this.refresh();
-      this._set({ message: errorCopy(r.error) });
+      this._set({ message: this._copy(r.error) });
     } finally {
       this._set({ busy: false });
     }
@@ -556,10 +580,10 @@ export class AiSession {
     this._set({ busy: true, message: "" });
     try {
       const f = await this._fresh();
-      if (!f.ok) return this._set({ message: errorCopy(f.error) });
+      if (!f.ok) return this._set({ message: this._copy(f.error) });
       const s = f.data;
       // (an uncertain device still gets the request: it answers ai_uncertain itself, G3)
-      if (useSeed && !this.seed) return this._set({ message: errorCopy("seed_changed") });
+      if (useSeed && !this.seed) return this._set({ message: this._copy("seed_changed") });
       const seedMarker = useSeed ? this.seed.marker : null; // the confirmed seed marker, unchanged (P3, P22)
       const fields = buildFields({ prompt, count, seedMarker }, s.gens);
       const r = await this._send({ op: "build", ...fields });
@@ -568,7 +592,7 @@ export class AiSession {
         this.job = { id: j.id, token: j.token };
         if (j.phase === "failed") {
           if (j.error === "seed_changed") this.seed = null;
-          return this._set({ view: "form", message: errorCopy(j.error) });
+          return this._set({ view: "form", message: this._copy(j.error) });
         }
         this._set({ view: "progress", message: PHASE_COPY[j.phase] || PHASE_COPY.planning });
         return this._poll();
@@ -578,7 +602,7 @@ export class AiSession {
         await this.refresh();
         return this._set({ message: COPY.stale });
       }
-      this._set({ message: errorCopy(r.error) });
+      this._set({ message: this._copy(r.error) });
     } finally {
       this._set({ busy: false });
     }
@@ -612,7 +636,7 @@ export class AiSession {
       }
       if (r.error === "queue_failed") {
         // the card is used up: the form, and a look whether the tracks came late
-        this._set({ view: "form", message: choice === "replace" ? COPY.replaceFailed : errorCopy(r.error) });
+        this._set({ view: "form", message: choice === "replace" ? COPY.replaceFailed : this._copy(r.error) });
         this.latePolls = LATE_POLLS;
         return this._poll();
       }
@@ -632,7 +656,7 @@ export class AiSession {
         return this._set({ view: "form", message: COPY.gone });
       }
       if (await this._refused(r, "place", null)) return;
-      this._set({ message: errorCopy(r.error) });
+      this._set({ message: this._copy(r.error) });
     } finally {
       this._set({ busy: false });
       if (this.closed && this.message) this.onMissed(this.message);
@@ -644,7 +668,7 @@ export class AiSession {
     const r = await this._send({ op: "cancel", jobId: this.job.id, jobToken: this.job.token });
     this.job = null;
     if (r.ok || r.error === "job_not_found") return this.refresh();
-    this._set({ message: errorCopy(r.error) });
+    this._set({ message: this._copy(r.error) });
   }
 
   /** The unambiguous ops: after stale_gen, re-read status once and re-send (§22.14). */
@@ -654,7 +678,7 @@ export class AiSession {
     try {
       for (let attempt = 0; attempt < 2; attempt++) {
         const f = await this._fresh();
-        if (!f.ok) return this._set({ message: errorCopy(f.error) });
+        if (!f.ok) return this._set({ message: this._copy(f.error) });
         const body = mk(f.data.gens);
         const r = await this._send(body);
         if (r.ok) {
@@ -664,7 +688,7 @@ export class AiSession {
         }
         if (r.error === "stale_gen") continue;
         if (await this._refused(r, op, body.expect)) return;
-        return this._set({ message: errorCopy(r.error) });
+        return this._set({ message: this._copy(r.error) });
       }
       this._set({ message: COPY.stale });
     } finally {

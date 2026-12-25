@@ -1326,3 +1326,40 @@ test("cache: removing a player leaves the others", async () => {
   assert.equal(await cache.last("a", "state"), null);
   assert.equal((await cache.page("b", "browse:x")).value, "b");
 });
+
+// ── AI playlists ────────────────────────────────────────────
+
+test("AI: goes out for this player beside the socket; what can't be asked is said, and no answer isn't asked again", async () => {
+  const { a, net } = await connected();
+  const asked = [];
+  net.ai = async (...args) => { asked.push(args); return { status: 403, body: { error: "consent_required" }, site: "https://preview.litgui.com" }; };
+  const sent = net.pipe.sent.length;
+  assert.deepEqual(await a.aiRequest({ op: "status" }), { status: 403, body: { error: "consent_required" } });
+  assert.deepEqual(asked, [[ME.id, { op: "status" }]]);
+  assert.equal(a.aiSite, "https://preview.litgui.com");
+  assert.equal(net.pipe.sent.length, sent, "nothing to the player itself");
+  assert.deepEqual([net.taps, net.rests], [[], []]);
+  for (const [code, error] of [["not_sent", "no_internet"], ["not_linked", "not_linked"]]) {
+    net.ai = async () => { throw Object.assign(new Error(), { code }); };
+    assert.deepEqual(await a.aiRequest({ op: "status" }), { status: 0, body: { error } });
+  }
+  let calls = 0;
+  net.ai = async () => { calls++; throw Object.assign(new Error(), { code: "no_answer" }); };
+  await assert.rejects(a.aiRequest({ op: "status" }));
+  assert.equal(calls, 1);
+});
+
+test("AI: needs a link that works, at home too; the queue it fills arrives over the connection in use", async () => {
+  const { a, net } = await connected();
+  assert.match(a.aiNeedsLink.text, /linked to this phone/);
+  const now = (remote) => { net.players = [{ ...ME, remote }]; for (const cb of net.watchers) cb(net.players); };
+  now({ state: "removed", ends: null });
+  assert.equal(a.aiNeedsLink.button, "Re-link");
+  for (const state of ["ok", "inactive", "old_app"]) {
+    now({ state, ends: null });
+    assert.equal(a.aiNeedsLink, null, state);
+  }
+  net.pipe.event("pushQueue", [{ name: "new", uri: "u" }]);
+  await flush();
+  assert.equal(a._queue.length, 1);
+});

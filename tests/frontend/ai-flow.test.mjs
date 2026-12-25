@@ -978,3 +978,25 @@ test("P1 lengths: the sheet offers 10 and 25 only; the plugin refuses a count-50
     await env.ai.job.done;
   }
 }));
+
+test("phone app: refusals in its own words, without a price, a plan or a place to pay; a lost answer isn't sent again", async () => {
+  const say = async (reply) => {
+    let calls = 0;
+    const s = new AiSession({ inApp: true, request: async () => { calls++; return reply(); }, setTimer: () => 0, clearTimer: () => {} });
+    await s.open();
+    s.close();
+    assert.equal(calls, 1);
+    return s.message;
+  };
+  const said = {};
+  for (const error of ["subscription_required", "payment_grace", "device_limit", "token_revoked", "token_expired", "token_invalid", "not_linked", "app_upgrade_required", "no_internet", "device_unreachable"]) {
+    said[error] = await say(() => ({ status: 403, body: { error } }));
+    assert.doesNotMatch(said[error], /subscri|plan\b|pay|price|dashboard|litgui\.com/i, error);
+  }
+  assert.match(said.subscription_required, /aren't active/);
+  assert.match(said.token_revoked, /Link it again/);
+  assert.match(said.no_internet, /need the internet/);
+  assert.equal(new Set(["subscription_required", "token_revoked", "app_upgrade_required", "no_internet", "device_unreachable"].map((e) => said[e])).size, 5);
+  assert.equal(await say(() => ({ status: 503, body: { error: "ai_not_ready" } })), COPY.unavailableHere);
+  assert.equal(await say(() => { throw new Error("no answer"); }), errorCopy("network"));
+});

@@ -26,6 +26,9 @@
  *                                names the player: another one's plugin answers 403 wrong_player.
  *                                `cloud`: the answer is LitGUI's server's, as in cloud-adapter.js
  *   rest(id, endpoint, data)  -> { status, body } of Volumio's pluginEndpoint
+ *   ai(id, body)              -> { status, body, site } of LitGUI's AI route for this player, over the internet;
+ *                                `site`: this app's account site. Rejects with "not_linked", "not_sent" as above, or
+ *                                anything else when no answer came
  *   artBase(id)               -> URL prefix the native layer serves this player's /albumart under
  *   art(id, ref, { signal })  -> Response for a player-relative art ref ("/albumart?…")
  *   clearArt()                -> forget every cached picture
@@ -94,6 +97,8 @@ const TOO_LARGE = '42["litgui:tooLarge",';
 // The native layer's close code for a socket whose way to the player has to be chosen anew.
 const MOVED = 4900;
 
+const NOT_LINKED = { text: "AI playlists need this player linked to this phone, also at home.", button: "Link this phone" };
+
 // Every entry is a row on screen, however short it is.
 export const QUEUE_MAX_ENTRIES = 5000;
 
@@ -108,6 +113,7 @@ export class AppAdapter extends VolumioAdapter {
     this._vpn = false;
     this._offPlayers = null;
     this._offline = false;
+    this.aiSite = "";               // LitGUI's account site, as of the last AI answer
     this._wrongPlayer = false;      // the last tap reached another player, which refused it
     this._tapByCloud = false;       // the last tap's answer came from LitGUI's server
     this._lastSeen = 0;             // Date.now() of the player's last frame in this session
@@ -242,6 +248,29 @@ export class AppAdapter extends VolumioAdapter {
   async _rest(endpoint, data) {
     const { status, body } = await this._litnet.rest(this._playerId, endpoint, data);
     return { ok: status >= 200 && status < 300, status, json: async () => body };
+  }
+
+  /**
+   * One AI request, as in cloud-adapter.js: { status, body }. The native layer sends it through LitGUI with this
+   * phone's link, over the internet also at home, once; it never goes to the player's own address.
+   */
+  async aiRequest(body) {
+    try {
+      const { status, body: answer, site } = await this._litnet.ai(this._playerId, body);
+      this.aiSite = site;
+      return { status, body: answer };
+    } catch (err) {
+      const error = { not_linked: "not_linked", not_sent: "no_internet" }[err?.code];
+      if (!error) throw err; // no answer
+      return { status: 0, body: { error } };
+    }
+  }
+
+  /** Why AI playlists can't be used before this player is linked to the phone (again): { text, button }, or null. */
+  get aiNeedsLink() {
+    if (!this._me?.remote) return NOT_LINKED;
+    if (!needsRelink(this._me)) return null;
+    return { text: `${remoteProblem(this._me)} AI playlists need the link.`, button: "Re-link" };
   }
 
   /** Pairing the player with the cloud is done on the player's own page. */

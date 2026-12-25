@@ -16,7 +16,7 @@ import { detectQuality } from "./utils/quality-utils.js";
 import { formatClock, resolveArt, resolvePlayerArt } from "./utils/format-utils.js";
 import { HISTORY_KEY, appHistoryKey, safeGet, safeSet, safeRemove } from "./utils/storage-utils.js";
 import { createAdapter } from "./adapters/index.js";
-import { pairErrorMessage } from "./utils/cloud-labels.js";
+import { AI_PARAM, aiCard, pairErrorMessage } from "./utils/cloud-labels.js";
 import { COPY, siteOrigin } from "./utils/ai-flow.js";
 import { attachPullToRefresh } from "./utils/pull-refresh.js";
 import { APP_VERSION } from "./version.js";
@@ -836,6 +836,7 @@ class VolumioPanel extends LitElement {
     // Queue panel state
     this._queueConfirmClear = false;
     this._aiOpen = false;
+    this._aiWanted = this._mode === "cloud" && this._takeAiParam(); // opened for its AI sheet (cloud-labels.js aiCard)
     this._queueScroll = null; // {added, at, queue: the last _queue scrolled, focused} after an AI add
     this._queueSaveOpen = false;
     this._queueSaveName = "";
@@ -1098,6 +1099,7 @@ class VolumioPanel extends LitElement {
     if (this._ctxOpen) this._ctxOpen = false;
     else if ([...children].some((c) => c.closeOpen())) return true;
     else if (this._showNavFlyout) this._showNavFlyout = false;
+    else if (this._aiOpen) this._aiOpen = false;
     else if (this._isMobile && this._showQueue) this._showQueue = false;
     else if (this._canGoBack) this._onBack();
     else if (this._activeView !== "now-playing") this._activeView = "now-playing";
@@ -1220,6 +1222,7 @@ class VolumioPanel extends LitElement {
     // the WebSocket adapter being connected.
     this._syncCloudPolling();
     this._scrollToAdded();
+    this._openWantedAi();
 
     // Side effects gate on adapter readiness rather than hass/panel
     // changes. Works for both modes:
@@ -1675,8 +1678,7 @@ class VolumioPanel extends LitElement {
   }
 
   /**
-   * T73 P1: the AI sheet. Cloud: the full sheet over /__litgui/ai. LAN / HA: the static card
-   * (AI is cloud-only in P1/P2), linking to the dashboard from root's api-base when known.
+   * T73 P1: the AI sheet. Cloud and phone app: the full sheet over /__litgui/ai. LAN / HA: the way to it.
    */
   _renderAiSheet() {
     const s = this._adapter.getState();
@@ -1686,7 +1688,8 @@ class VolumioPanel extends LitElement {
         mode=${this._mode}
         .adapter=${this._adapter}
         .track=${{ title: s.title, artist: s.artist, uri: s.uri, position: s.queuePosition }}
-        api-base=${(this._cloudStatus && this._cloudStatus.apiBase) || ""}
+        .card=${this._aiCard()}
+        .needsLink=${this._adapter.aiNeedsLink || null}
         @litgui-ai-close=${() => { this._aiOpen = false; }}
         @litgui-ai-placed=${this._onAiPlaced}
         @litgui-ai-missed=${(e) => this._showToast(e.detail.message)}
@@ -1734,7 +1737,33 @@ class VolumioPanel extends LitElement {
     // a phone shows one of them at a time; beside the player the queue stays
     if (this._isMobile) this._showQueue = false;
     this._aiOpen = true;
-    if (this._mode === "volumio" && !this._cloudStatus) this._fetchCloudStatus();
+    if (this._mode === "volumio") this._fetchCloudStatus();
+    else if (this._haCloudAllowed()) this._fetchHaCloud();
+  }
+
+  /** Was this page opened for AI playlists? The address is cleaned: a reload doesn't open them again. */
+  _takeAiParam() {
+    const url = new URL(window.location.href);
+    if (url.searchParams.get(AI_PARAM) !== "1") return false;
+    url.searchParams.delete(AI_PARAM);
+    history.replaceState(history.state, "", url.pathname + url.search);
+    return true;
+  }
+
+  /** Once the song shown is known: the sheet offers it as a starting track. */
+  _openWantedAi() {
+    if (!this._aiWanted || !this._adapter.ready) return;
+    this._aiWanted = false;
+    this._onAiOpen();
+  }
+
+  /** LAN and HA: what the AI sheet says and links to for the player shown. */
+  _aiCard() {
+    if (this._mode === "volumio") return aiCard(this._cloudStatus);
+    if (this._mode !== "ha") return null;
+    if (!this._haCloudAllowed()) return { text: "AI playlists open in the LitGUI cloud player. A Home Assistant administrator can open it from here." };
+    const { result, name = "" } = this._haCloudPlayers().find((p) => p.id === this._activeDeviceId) || {};
+    return aiCard(result && (result.status || null), name);
   }
 
   _renderQueuePanel() {
@@ -1748,9 +1777,9 @@ class VolumioPanel extends LitElement {
           <span class="queue-title">Queue</span>
           <span class="queue-count">${this._adapter.queueTooLarge ? "" : `${this._queue.length} track${this._queue.length !== 1 ? "s" : ""}`}</span>
           <div class="queue-actions">
-            ${this._mode === "app" ? "" : html`<button class="queue-clear-btn queue-ai-btn" @click=${this._onAiOpen} title="AI playlists">
+            <button class="queue-clear-btn queue-ai-btn" @click=${this._onAiOpen} title="AI playlists">
               <litgui-icon icon="mdi:creation"></litgui-icon><span>AI</span>
-            </button>`}
+            </button>
             <button class="queue-clear-btn" @click=${this._onQueueSaveStart} title="Save as playlist">
               <litgui-icon icon="mdi:content-save-outline"></litgui-icon>
             </button>
