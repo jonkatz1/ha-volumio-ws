@@ -4,13 +4,14 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { HAAdapter } from "../src/adapters/ha-adapter.js";
 
+globalThis.window ??= { location: { hostname: "ha", port: "8123", search: "" }, innerWidth: 1200, addEventListener() {}, removeEventListener() {} };
 globalThis.localStorage ??= { getItem: () => null, setItem() {}, removeItem() {} };
 const flush = () => new Promise((r) => setImmediate(r));
 
 /** Home Assistant with two players; it answers when the test says so. */
 function home() {
   const subs = [], gets = [];
-  const later = (list, entry) => new Promise((resolve) => list.push({ ...entry, answer: resolve }));
+  const later = (list, entry) => new Promise((resolve, reject) => list.push({ ...entry, answer: resolve, refuse: reject }));
   const connection = {
     sendMessagePromise: (m) => (m.type === "volumio_ws/list_devices"
       ? Promise.resolve({ devices: ["a", "b"].map((id) => ({ config_entry_id: id, name: id, entity_id: `media_player.${id}`, volumio_url: "" })) })
@@ -61,4 +62,44 @@ test("switched before the first subscription was confirmed: it is ended, the sec
   assert.deepEqual(shown, ["b"]);
   adapter.disconnect();
   assert.deepEqual(ended, ["a", "b"]);
+});
+
+test("subscribed for twice at once: one subscription, and it stays", async () => {
+  const { adapter, subs, shown } = await opened();
+  adapter._subscribeQueue();
+  subs[1]?.refuse(new Error("busy"));
+  await flush();
+  subs[0].answer(() => {});
+  await flush();
+  subs[0].push(queue("a"));
+  assert.deepEqual([subs.length, ...shown], [1, "a"]);
+});
+
+test("the panel's own reload of the queue: an answer for the player before the switch is dropped, also after switching back", async () => {
+  await import("../src/volumio-panel.js");
+  const { adapter, gets, subs } = await opened();
+  adapter._hass.states = new Proxy({}, { get: () => ({ state: "playing", attributes: {} }) }); // the players and their sensors
+  subs[0].answer(() => {});
+  await flush();
+  const panel = new (customElements.get("volumio-panel"))();
+  panel._adapter = adapter;
+  assert.equal(adapter.ready, true);
+  const asked = gets.length;
+  const late = panel._refreshQueue();
+  adapter.setDevice("b");
+  panel._queue = [{ uri: "b" }];
+  gets[asked].answer({ response: queue("a") });
+  await late;
+  assert.deepEqual(panel._queue, [{ uri: "b" }]);
+  const now = panel._refreshQueue();
+  gets.at(-1).answer({ response: { queue: [{ uri: "b2" }] } });
+  await now;
+  assert.deepEqual(panel._queue, [{ uri: "b2" }]);
+  const old = gets.length;
+  const before = panel._refreshQueue();
+  adapter.setDevice("a");
+  adapter.setDevice("b");
+  gets[old].answer({ response: queue("old") });
+  await before;
+  assert.deepEqual(panel._queue, [{ uri: "b2" }]);
 });

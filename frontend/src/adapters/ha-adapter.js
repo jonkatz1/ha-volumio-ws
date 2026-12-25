@@ -160,6 +160,7 @@ export class HAAdapter {
     // Bumped on every queue (un)subscribe: pushes, subscription handles and
     // queue_get responses from a superseded subscription are dropped.
     this._queueGen = 0;
+    this._queueSubscribing = null; // the current subscription's _startQueue
   }
 
   // ── Lifecycle ──────────────────────────────────────────────
@@ -267,6 +268,11 @@ export class HAAdapter {
    */
   getActiveDevice() {
     return this._activeDevice;
+  }
+
+  /** Changes with every device switch: an answer asked for under another one belongs to a player no longer shown. */
+  get deviceGeneration() {
+    return this._queueGen;
   }
 
   /**
@@ -652,7 +658,17 @@ export class HAAdapter {
     this._fireDevices();
   }
 
-  async _subscribeQueue() {
+  /** One at a time: a second one would supersede the first, and could itself fail. */
+  _subscribeQueue() {
+    if (this._queueSubscribing) return this._queueSubscribing;
+    const run = this._startQueue().finally(() => {
+      if (this._queueSubscribing === run) this._queueSubscribing = null;
+    });
+    this._queueSubscribing = run;
+    return run;
+  }
+
+  async _startQueue() {
     if (this._queueUnsub || !this._hass || !this._configEntryId) return;
     const gen = ++this._queueGen;
     const live = () => gen === this._queueGen;
@@ -691,6 +707,7 @@ export class HAAdapter {
 
   _unsubscribeQueue() {
     this._queueGen++;
+    this._queueSubscribing = null;
     if (this._queueUnsub) {
       if (typeof this._queueUnsub === "function") {
         this._queueUnsub();

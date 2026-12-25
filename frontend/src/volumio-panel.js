@@ -2966,8 +2966,11 @@ class VolumioPanel extends LitElement {
   /** Fetch queue via service call and force Lit re-render with new reference. */
   async _refreshQueue() {
     if (!this._adapter.ready) return;
+    const generation = this._adapter.deviceGeneration;
     try {
       const result = await this._adapter.call("queue_get");
+      // Another player was chosen meanwhile (even back to this one).
+      if (this._adapter.deviceGeneration !== generation) return;
       if (result?.response?.queue) {
         this._queue = result.response.queue.filter(Boolean);
       }
