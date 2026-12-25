@@ -549,10 +549,12 @@ export class AiSession {
   _settleUncertain(s) {
     const { op, expect, lost } = this.pending;
     this.pending = null;
-    if (lost !== undefined && s.gens.epoch === expect.epoch && s.gens.jobSeq > expect.jobSeq) {
-      // It arrived: its job has the next number. It is shown as it is now, or is over already.
-      this.job = { id: `${expect.epoch}:${expect.jobSeq + 1}` };
-      return this._fromStatus(s, COPY.gone);
+    if (lost !== undefined) {
+      const arrived = s.gens.epoch === expect.epoch && s.gens.jobSeq > expect.jobSeq;
+      // Its job has the next number. It is shown as it is now, or is over already.
+      if (arrived) this.job = { id: `${expect.epoch}:${expect.jobSeq + 1}` };
+      const ready = s.job && s.job.phase === "ready";
+      return this._fromStatus(s, ready ? "" : arrived ? COPY.gone : COPY.buildUnconfirmed);
     }
     const applied = uncertainApplied(op, expect, s.gens);
     let msg;

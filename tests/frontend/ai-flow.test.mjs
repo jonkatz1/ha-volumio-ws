@@ -1070,7 +1070,7 @@ test("a Build whose answer is lost is looked for, not sent again: running, then 
   release();
   await flush();
   await s.pump();
-  assert.equal(s.view, "ready");
+  assert.deepEqual([s.view, s.message], ["ready", ""]);
   assert.equal(builds(s), 1);
 }));
 
@@ -1081,7 +1081,7 @@ test("a lost Build that is ready by the time the player answers again is shown",
   assert.equal(s.view, "checking");
   s.request = s.real;
   await s.pump();
-  assert.equal(s.view, "ready");
+  assert.deepEqual([s.view, s.message], ["ready", ""]);
   assert.equal(builds(s), 1);
 }));
 
@@ -1102,7 +1102,7 @@ test("a lost Build nobody can ask about: no form while that is unclear; the shee
   s.close();
   s.request = s.real;
   await s.open();
-  assert.equal(s.view, "ready");
+  assert.deepEqual([s.view, s.message], ["ready", ""]);
   assert.equal(builds(s), 1);
 }));
 
@@ -1127,3 +1127,13 @@ test("a definite refusal ends the wait at once with its own line, while building
     }
   }
 });
+
+test("a lost Build that arrived and is over by the time the player answers: said on the form", withEnv(async (env) => {
+  const s = await lostBuild(env, { arrives: true });
+  await flush();
+  const { job } = await env.status();
+  await s.real({ op: "place", jobId: job.id, jobToken: job.token, choice: "discard", stateToken: job.ready.stateToken });
+  s.request = async (body) => { const r = await s.real(body); return { ...r, body: { ...r.body, job: null } }; };
+  await s.pump();
+  assert.deepEqual([s.view, s.message, s.timers.length], ["form", COPY.gone, 0]);
+}));

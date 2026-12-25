@@ -17,7 +17,7 @@
 import { LitElement, html, css } from "lit";
 import { unsafeHTML } from "lit/directives/unsafe-html.js";
 import { iconDark } from "../assets/branding/index.js";
-import { cloudState, cloudStateLabel, cloudDotClass, cloudSummary, dashboardLink, haAccountLink, isLinked, playerPageUrl, pairAllowed, pairBlockedMessage, STALE_PAIR_MESSAGE } from "../utils/cloud-labels.js";
+import { cloudState, cloudStateLabel, cloudDotClass, cloudSummary, dashboardLink, accountLink, isLinked, playerPageUrl, pairAllowed, pairBlockedMessage, STALE_PAIR_MESSAGE } from "../utils/cloud-labels.js";
 import { PairDraft } from "../utils/pair-draft.js";
 
 // Volumio serves only the active interface: while that is LitGUI, no address leads to Volumio's own settings.
@@ -712,13 +712,13 @@ class VolumioSettingsPanel extends LitElement {
 
   // The account site's dashboard, { href, host } or null. LAN (T59 PC-8): the dashboard of the server
   // this device is set up for, in every state; the origin is the plugin's `apiBase` (root's api-base
-  // file), never the status's service-written `origin`; nothing without a valid https apiBase (older
-  // plugin, service unavailable). Cloud: the account site the Worker injected (`siteOrigin`); nothing
+  // file), never the status's service-written `origin`; nothing unless it is one of LitGUI's own
+  // sites (the status comes over plain http). Cloud: the account site the Worker injected (`siteOrigin`); nothing
   // without it. HA has neither (siteOrigin ""): each player's card carries its own link.
   _accountLink() {
-    return this.standalone
-      ? dashboardLink(this.cloudStatus && this.cloudStatus.apiBase)
-      : dashboardLink(this.siteOrigin);
+    if (!this.standalone) return dashboardLink(this.siteOrigin);
+    const link = accountLink(this.cloudStatus && this.cloudStatus.apiBase);
+    return link && link.trusted ? link : null;
   }
 
   // The one "LitGUI account" row: the only dashboard link on the settings screen.
@@ -761,7 +761,7 @@ class VolumioSettingsPanel extends LitElement {
       desc = "Couldn't reach this player's LitGUI service";
     }
     // The apiBase comes from the player's unauthenticated LAN reply: a button only for a LitGUI site.
-    const link = status ? haAccountLink(status.apiBase) : null;
+    const link = status ? accountLink(status.apiBase) : null;
     const page = playerPageUrl(p.host);
     return html`
       <div class="setting-row ha-cloud-player" data-player=${p.id}>

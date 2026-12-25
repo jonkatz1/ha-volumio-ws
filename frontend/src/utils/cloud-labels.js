@@ -185,17 +185,16 @@ export function playerPageUrl(host) {
 }
 
 /**
- * HA only: the LitGUI account sites a "Manage account" button may open. In HA the apiBase comes
- * from the player's unauthenticated LAN reply, so any other https origin is shown as text only.
- * (LAN and cloud take the origin from the player page itself or from the Worker.)
+ * The LitGUI account sites a page may link to from a player's apiBase, which comes over plain http: another https
+ * origin is at most shown as text. (The cloud panel has its site from the Worker.)
  */
 export const LITGUI_ACCOUNT_ORIGINS = new Set(["https://litgui.com", "https://preview.litgui.com"]);
 
 /**
- * The HA card's account line from the player's apiBase: { href, host, trusted } where trusted means
+ * The account site in a player's apiBase: { href, host, trusted } where trusted means
  * the origin is one of LITGUI_ACCOUNT_ORIGINS; null without a valid https apiBase (dashboardLink).
  */
-export function haAccountLink(apiBase) {
+export function accountLink(apiBase) {
   const link = dashboardLink(apiBase);
   if (!link) return null;
   return { ...link, trusted: LITGUI_ACCOUNT_ORIGINS.has(new URL(link.href).origin) };
@@ -233,7 +232,7 @@ export function aiCard(status, haName) {
         : "This player isn't linked to a LitGUI account. Link it under Settings, Remote access, first.",
     };
   }
-  const site = haAccountLink(status.apiBase);
+  const site = accountLink(status.apiBase);
   const pick = `On your LitGUI dashboard, open ${ha ? `“${haName}”` : "this player"}, then AI in its queue.`;
   if (!site?.trusted) return { text: pick };
   if (ha || !DEVICE_ID.test(status.deviceId || "")) return { text: pick, href: site.href, label: "Open LitGUI dashboard" };

@@ -57,8 +57,9 @@ test("account row, LAN: one Manage account link to {apiBase}/dashboard, new tab,
   assert.doesNotMatch(out, /Open your LitGUI dashboard/);
 });
 
-test("account row, LAN: no row without a valid https apiBase (dashboardLink rules kept)", () => {
-  for (const apiBase of [undefined, null, "", "http://preview.litgui.com", "https://preview.litgui.com/x", "https://u@litgui.com", "javascript:alert(1)"]) {
+test("account row, LAN: only for LitGUI's own sites, by their exact origin", () => {
+  for (const apiBase of [undefined, null, "", "http://preview.litgui.com", "https://preview.litgui.com/x", "https://u@litgui.com", "javascript:alert(1)",
+    "https://litgui.com.evil.example", "https://preview-litgui.com", "https://litgui.co", "https://www.litgui.com", "https://litgui.com:8443"]) {
     const out = render(settings({ standalone: true, cloudStatus: { state: "running", deviceId: "d", apiBase } }));
     assert.match(out, /Remote access/, String(apiBase));
     assert.doesNotMatch(out, /LitGUI account|Manage account|\/dashboard/, String(apiBase));
