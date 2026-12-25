@@ -28,6 +28,23 @@ test("LAN page: a player that isn't linked, can't say or has odd values gets a l
   assert.equal(aiCard({ ...linked, deviceId: "x&path=//evil.example" }).href, "https://preview.litgui.com/dashboard");
 });
 
+test("LAN page: only a player that says so isn't linked; one that is starting or in trouble isn't ready; before the first answer it is checked", () => {
+  for (const state of ["idle", "revoked"]) assert.match(aiCard({ state }).text, /isn't linked/, state);
+  for (const s of [{ state: "starting" }, { state: "error", detail: "tunnel process exited" }, { state: "claiming" }]) {
+    for (const card of [aiCard({ ...linked, ...s }), aiCard(s, "Den")]) assert.match(card.text, /isn't ready/, s.state);
+  }
+  assert.match(bare(Panel, { _mode: "volumio", _cloudStatus: null })._aiCard().text, /Checking/);
+  assert.match(bare(Panel, { _mode: "volumio", _cloudStatus: { state: "unavailable" } })._aiCard().text, /isn't running/);
+});
+
+test("app: a link the server refuses is said with the button to link again", async () => {
+  const s = sheet({ mode: "app", adapter: { aiRequest: async () => ({ status: 401, body: { error: "token_invalid" } }) } });
+  s.updated(new Map([["open", false]]));
+  await new Promise((r) => setImmediate(r));
+  assert.match(spell(s.render()), /Link it again.*Re-link/s);
+  s.disconnectedCallback();
+});
+
 test("Home Assistant: the dashboard, naming the player to open there; only on LitGUI's own sites", () => {
   const p = (fields) => bare(Panel, { _mode: "ha", hass: { user: { is_admin: true } }, _activeDeviceId: "b", _devices: [{ config_entry_id: "a", name: "Office" }, { config_entry_id: "b", name: "Den" }], ...fields });
   const { deviceId, ...status } = linked;

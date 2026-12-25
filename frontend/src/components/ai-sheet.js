@@ -140,8 +140,12 @@ class LitguiAiSheet extends LitElement {
     const { text, button } = this.needsLink;
     return html`
       <p class="card">${text}</p>
-      <div class="actions"><button class="primary" @click=${() => { this._close(); this._tell("litgui-app-link"); }}>${button}</button></div>
+      ${this._renderLinkButton(button)}
     `;
+  }
+
+  _renderLinkButton(label) {
+    return html`<div class="actions"><button class="primary" @click=${() => { this._close(); this._tell("litgui-app-link"); }}>${label}</button></div>`;
   }
 
   _renderMenu() {
@@ -160,7 +164,7 @@ class LitguiAiSheet extends LitElement {
     const s = this._session;
     if (!s) return html``;
     // one line for every view: a screen reader announces what changes in it
-    return html`<p class="msg" role="status">${s.view === "loading" ? "Loading…" : s.message}</p>${this._renderView(s)}`;
+    return html`<p class="msg" role="status">${s.view === "loading" ? "Loading…" : s.message}</p>${s.linkEnded ? this._renderLinkButton("Re-link") : ""}${this._renderView(s)}`;
   }
 
   _renderView(s) {
@@ -172,7 +176,7 @@ class LitguiAiSheet extends LitElement {
         return html`<div class="spinner"></div>`;
       case "disclosure":
         return html`
-          ${renderConsentSummary(consentDetailsUrl(this.mode === "app" ? this.adapter.aiSite : siteOrigin()))}
+          ${renderConsentSummary(this.mode === "app" ? consentDetailsUrl(this.adapter.aiSite, true) : consentDetailsUrl(siteOrigin()))}
           <div class="actions">
             <button class="primary" ?disabled=${s.busy} @click=${() => s.accept()}>Continue</button>
             <button ?disabled=${s.busy} @click=${this._close}>Not now</button>

@@ -1000,3 +1000,44 @@ test("phone app: refusals in its own words, without a price, a plan or a place t
   assert.equal(await say(() => ({ status: 503, body: { error: "ai_not_ready" } })), COPY.unavailableHere);
   assert.equal(await say(() => { throw new Error("no answer"); }), errorCopy("network"));
 });
+
+test("a build goes on through a few missed status reads; a refusal, or too many in a row, ends the wait", withEnv(async (env) => {
+  env.start();
+  const s = await consented(env);
+  const real = s.request;
+  let release;
+  env.stepScript.pick = (body) => new Promise((r) => { release = () => r({ status: 200, body: { picks: body.candidates.slice(0, body.count).map((c) => c.id) } }); });
+  await s.build({ prompt: "chill jazz", count: 10, useSeed: false });
+  await flush();
+  const misses = [() => { throw new Error("no network"); }, () => ({ status: 0, body: { error: "no_internet" } }), () => ({ status: 502, body: { error: "device_unreachable" } })];
+  for (const miss of misses) {
+    s.request = async () => miss();
+    await s.pump();
+    assert.equal(s.view, "progress");
+  }
+  s.request = real;
+  await s.pump();
+  s.request = async () => misses[0]();
+  await s.pump(5);
+  assert.equal(s.view, "progress", "counted anew after an answer");
+  await s.pump();
+  assert.equal(s.view, "unavailable");
+  assert.equal(s.timers.length, 0);
+  s.request = real;
+  await s.refresh();
+  assert.equal(s.view, "progress");
+  s.request = async () => ({ status: 403, body: { error: "subscription_required" } });
+  await s.pump();
+  assert.equal(s.view, "unavailable", "a refusal is said at once");
+  s.request = real;
+  release();
+  await flush();
+  await s.refresh();
+  assert.equal(s.view, "ready");
+}));
+
+test("Full details: from the phone app the page is asked for without its header", async () => {
+  const { consentDetailsUrl } = await import("../../frontend/src/utils/ai-flow.js");
+  assert.equal(consentDetailsUrl("https://preview.litgui.com", true), "https://preview.litgui.com/ai#app");
+  assert.equal(consentDetailsUrl("", true), null);
+});

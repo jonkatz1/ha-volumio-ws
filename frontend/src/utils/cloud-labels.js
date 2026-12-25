@@ -223,7 +223,9 @@ export function aiCard(status, haName) {
   if (!status || !state || state === "unavailable" || state === "unsupported") {
     return { text: "AI playlists open in the LitGUI cloud player. This player's connection to it isn't running." };
   }
-  if (!isLinked(status) && cloudPairingLabel(status) !== "Paired") {
+  const pairing = cloudPairingLabel(status);
+  if (!isLinked(status) && pairing !== "Paired") {
+    if (pairing !== "Not paired") return { text: "This player's connection to LitGUI isn't ready. Try again in a minute." };
     return {
       text: ha
         ? "This player isn't linked to a LitGUI account. Link it on the player's own LitGUI page first, under Settings."

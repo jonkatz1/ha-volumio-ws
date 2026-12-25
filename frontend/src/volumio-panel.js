@@ -1759,7 +1759,7 @@ class VolumioPanel extends LitElement {
 
   /** LAN and HA: what the AI sheet says and links to for the player shown. */
   _aiCard() {
-    if (this._mode === "volumio") return aiCard(this._cloudStatus);
+    if (this._mode === "volumio") return aiCard(this._cloudStatus || undefined); // null until the first answer
     if (this._mode !== "ha") return null;
     if (!this._haCloudAllowed()) return { text: "AI playlists open in the LitGUI cloud player. A Home Assistant administrator can open it from here." };
     const { result, name = "" } = this._haCloudPlayers().find((p) => p.id === this._activeDeviceId) || {};

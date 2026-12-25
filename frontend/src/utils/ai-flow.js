@@ -30,6 +30,7 @@ export const PROMPT_MAX = 200;
 export const LENGTHS = [10, 25]; // P1: 10 or 25 tracks (50 returns in P2 as two merged 25-track picks)
 export const DEFAULT_LENGTH = 25;
 export const POLL_MS = 1500;
+const MISSED_POLLS = 5; // status reads that may fail in a row while a playlist is being built
 const LATE_POLLS = 20; // how long the open sheet looks for tracks that come after "aren't in the queue yet"
 
 /**
@@ -56,9 +57,12 @@ export function siteOrigin(doc = globalThis.document) {
   return SITE_ORIGIN_RE.test(v) ? v : "";
 }
 
-/** The full consent text's URL on that site, or null (the summary is then shown without the link). */
-export function consentDetailsUrl(origin) {
-  return SITE_ORIGIN_RE.test(origin || "") ? `${origin}/ai` : null;
+/**
+ * The full consent text's URL on that site, or null (the summary is then shown without the link). From the phone
+ * app the page comes without its header, which leads to the dashboard and its plans (site.css, #app).
+ */
+export function consentDetailsUrl(origin, inApp = false) {
+  return SITE_ORIGIN_RE.test(origin || "") ? `${origin}/ai${inApp ? "#app" : ""}` : null;
 }
 
 export const PHASE_COPY = {
@@ -131,6 +135,9 @@ const APP_COPY = {
   app_upgrade_required: "Update the LitGUI app to use AI playlists.",
   no_internet: "This phone can't reach LitGUI. AI playlists need the internet, also at home.",
 };
+
+/** A failure that can pass by itself: the phone changes networks, the server or the player is busy. */
+const canPass = (r) => r.error === "network" || r.error === "no_internet" || r.status === 429 || r.status >= 500;
 
 const NETWORK_COPY = "Couldn't reach LitGUI. Try again in a moment.";
 
@@ -253,6 +260,7 @@ export class AiSession {
     this.onPlaced = onPlaced;
     this.onMissed = onMissed;
     this.latePolls = 0;
+    this.missedPolls = 0;
     this.pollGen = 0; // bumped when polling stops or is set again: a poll still under way is then void
     this.view = "loading";
     this.status = null;
@@ -397,6 +405,11 @@ export class AiSession {
     return (this.inApp && APP_COPY[code]) || errorCopy(code);
   }
 
+  /** The phone app: the message shown says that the phone has to be linked again. */
+  get linkEnded() {
+    return this.message === LINK_ENDED;
+  }
+
   /** {ok, data} | {error, status, gens?}; a network failure -> error "network". */
   async _call(body) {
     let r;
@@ -433,14 +446,14 @@ export class AiSession {
     this.pollGen++;
   }
 
-  _poll() {
+  _poll(ms = POLL_MS) {
     this._stopPoll();
     if (this.closed) return;
     const gen = this.pollGen;
     this.timer = this.setTimer(() => {
       this.timer = null;
       return this.refresh(gen); // (returned so a test can await the real refresh)
-    }, POLL_MS);
+    }, ms);
   }
 
   /** Read status and derive the view. */
@@ -450,9 +463,15 @@ export class AiSession {
     if (!r.ok) {
       this._stopPoll();
       if (this.view === "checking") return this._poll(); // keep checking through a blip
+      if (this.view === "progress" && canPass(r) && this.missedPolls < MISSED_POLLS) {
+        this.missedPolls++;
+        return this._poll(POLL_MS * (this.missedPolls + 1));
+      }
+      this.missedPolls = 0;
       this._set({ view: "unavailable", message: r.error === "ai_not_ready" ? COPY.unavailableHere : this._copy(r.error) });
       return;
     }
+    this.missedPolls = 0;
     const s = r.data;
     if (s.uncertain) {
       this._set({ view: "checking", message: COPY.checking });
