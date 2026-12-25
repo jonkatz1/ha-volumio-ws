@@ -157,6 +157,9 @@ export class HAAdapter {
     this._queueListeners = new Set();
     this._devicesListeners = new Set();
     this._initInFlight = null;
+    // Bumped on every queue (un)subscribe: pushes, subscription handles and
+    // queue_get responses from a superseded subscription are dropped.
+    this._queueGen = 0;
   }
 
   // ── Lifecycle ──────────────────────────────────────────────
@@ -651,25 +654,34 @@ export class HAAdapter {
 
   async _subscribeQueue() {
     if (this._queueUnsub || !this._hass || !this._configEntryId) return;
+    const gen = ++this._queueGen;
+    const live = () => gen === this._queueGen;
     const cei = this._configEntryId;
     try {
-      this._queueUnsub = await this._hass.connection.subscribeMessage(
+      const unsub = await this._hass.connection.subscribeMessage(
         (msg) => {
-          if (msg.queue) {
+          if (live() && msg.queue) {
             this._notifyQueue([...msg.queue]);
           }
         },
         { type: "volumio_ws/subscribe_queue", config_entry_id: cei }
       );
+      // Superseded while subscribing (device switch, disconnect): drop it.
+      if (!live()) {
+        if (typeof unsub === "function") unsub();
+        return;
+      }
+      this._queueUnsub = unsub;
     } catch (err) {
       console.warn("[ha-adapter] Queue subscription failed:", err);
     }
+    if (!live()) return;
 
     // Belt-and-suspenders: also fetch queue via service call so the
     // panel has data immediately even if the push hasn't fired yet.
     try {
       const result = await this.call("queue_get");
-      if (result?.response?.queue) {
+      if (live() && result?.response?.queue) {
         this._notifyQueue([...result.response.queue]);
       }
     } catch {
@@ -678,6 +690,7 @@ export class HAAdapter {
   }
 
   _unsubscribeQueue() {
+    this._queueGen++;
     if (this._queueUnsub) {
       if (typeof this._queueUnsub === "function") {
         this._queueUnsub();
