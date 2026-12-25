@@ -43,6 +43,9 @@ import { sealCode } from "../utils/seal-code.js";
 
 const PING_INTERVAL_DEFAULT_MS = 25000;
 const PING_TIMEOUT_DEFAULT_MS = 5000;
+// Volumio 4 announces 60 s, longer than the time to the next ping, so that wait never ran out. Shorter than that, but
+// a busy player or a long queue on the line can hold a pong up for some seconds. Volumio 3's own 5 s stay.
+const PONG_WAIT_MS = 15000;
 const PING_MARGIN_MS = 2000;
 const HANDSHAKE_TIMEOUT_MS = 15000;
 const RESPONSE_TIMEOUT_MS = 10000;
@@ -1767,6 +1770,7 @@ export class VolumioAdapter {
   _startPingLoop() {
     this._stopPingLoop();
     const intervalMs = Math.max(this._pingIntervalMs - PING_MARGIN_MS, 1000);
+    const pongMs = Math.min(this._pingTimeoutMs, PONG_WAIT_MS);
 
     this._pingTimer = setInterval(() => {
       if (!this._ws || this._ws.readyState !== WebSocket.OPEN) {
@@ -1787,10 +1791,10 @@ export class VolumioAdapter {
         if (this._ws && this._ws.readyState >= WS_CLOSING) return;
         if (this._awaitsQueue()) return; // the next ping looks again
         console.warn(
-          `[volumio-adapter] PONG timeout (${this._pingTimeoutMs}ms) — connection lost`
+          `[volumio-adapter] PONG timeout (${pongMs}ms) — connection lost`
         );
         this._handleConnectionLost();
-      }, this._pingTimeoutMs);
+      }, pongMs);
     }, intervalMs);
   }
 
@@ -2100,7 +2104,6 @@ export class VolumioAdapter {
       return;
     }
     this._probeSeq = this._pingSeq;
-    if (!this._queueKnown) this._send("getQueue");
     this._verifyArmedAt = Date.now();
     this._probeTimer = setTimeout(() => {
       this._probeTimer = null;
