@@ -14,10 +14,10 @@ import { showPresses } from "./utils/press-feedback.js";
 import { sharedStyles } from "./styles/shared-styles.js";
 import { detectQuality } from "./utils/quality-utils.js";
 import { formatClock, resolveArt, resolvePlayerArt } from "./utils/format-utils.js";
-import { safeGet, safeSet, safeRemove } from "./utils/storage-utils.js";
+import { HISTORY_KEY, appHistoryKey, safeGet, safeSet, safeRemove } from "./utils/storage-utils.js";
 import { createAdapter } from "./adapters/index.js";
 import { pairErrorMessage } from "./utils/cloud-labels.js";
-import { siteOrigin } from "./utils/ai-flow.js";
+import { COPY, siteOrigin } from "./utils/ai-flow.js";
 import { attachPullToRefresh } from "./utils/pull-refresh.js";
 import { APP_VERSION } from "./version.js";
 import "./components/litgui-icon.js";
@@ -64,11 +64,6 @@ function serviceLabel(service) {
   if (!service) return "";
   return SERVICE_DISPLAY[service] || service.charAt(0).toUpperCase() + service.slice(1);
 }
-
-const HISTORY_KEY = "volumio-ws-history";
-
-/** The phone app keeps a history per player: an entry is replayed on the player it was heard on. */
-export const appHistoryKey = (playerId) => `${HISTORY_KEY}:${playerId}`;
 
 /** Corrupt-data resilient (issue #40). */
 function readHistory(key) {
@@ -339,6 +334,7 @@ class VolumioPanel extends LitElement {
         .queue-list {
           overflow-y: auto;
           flex: 1;
+          outline: none;
         }
 
         .queue-empty {
@@ -840,6 +836,7 @@ class VolumioPanel extends LitElement {
     // Queue panel state
     this._queueConfirmClear = false;
     this._aiOpen = false;
+    this._queueScroll = null; // {added, at, queue: the last _queue scrolled, focused} after an AI add
     this._queueSaveOpen = false;
     this._queueSaveName = "";
     this._dragIndex = -1;
@@ -1222,6 +1219,7 @@ class VolumioPanel extends LitElement {
     // gate: the poll is a plain same-origin fetch and must not depend on
     // the WebSocket adapter being connected.
     this._syncCloudPolling();
+    this._scrollToAdded();
 
     // Side effects gate on adapter readiness rather than hass/panel
     // changes. Works for both modes:
@@ -1690,12 +1688,51 @@ class VolumioPanel extends LitElement {
         .track=${{ title: s.title, artist: s.artist, uri: s.uri, position: s.queuePosition }}
         api-base=${(this._cloudStatus && this._cloudStatus.apiBase) || ""}
         @litgui-ai-close=${() => { this._aiOpen = false; }}
+        @litgui-ai-placed=${this._onAiPlaced}
+        @litgui-ai-missed=${(e) => this._showToast(e.detail.message)}
       ></litgui-ai-sheet>
     `;
   }
 
+  /**
+   * An Add pressed in this page's AI sheet put its songs in the queue: show them. A sheet the user
+   * closed while the add ran doesn't open the queue over what they went on to; the toast says it.
+   */
+  _onAiPlaced(e) {
+    const { added, count, at } = e.detail;
+    this._showToast(!added
+      ? COPY.alreadyQueued
+      : added < count
+      ? `Added ${added} of ${count} songs to the queue`
+      : `Added ${added} song${added === 1 ? "" : "s"} to the queue`);
+    if (!this._aiOpen) return;
+    this._aiOpen = false;
+    this._showQueue = true;
+    // The plugin says where the first new song is (an older one doesn't: then they are the last ones).
+    // The pushed queue can arrive after the answer, and Clear and add pushes twice: until this expires every queue that comes in is scrolled once.
+    const scroll = { added, at, queue: null, focused: false };
+    this._queueScroll = scroll;
+    setTimeout(() => { if (this._queueScroll === scroll) this._queueScroll = null; }, 3000);
+  }
+
+  _scrollToAdded() {
+    const scroll = this._queueScroll;
+    if (!scroll || scroll.queue === this._queue || !this._showQueue) return;
+    const list = this.renderRoot.querySelector(".queue-list");
+    if (list && !scroll.focused) {
+      // the button that had the focus went with the sheet
+      list.focus({ preventScroll: true });
+      scroll.focused = true;
+    }
+    const row = list?.querySelectorAll(".queue-item")[scroll.at ?? Math.max(0, this._queue.length - scroll.added)];
+    if (!row) return;
+    scroll.queue = this._queue;
+    list.scrollTop += row.getBoundingClientRect().top - list.getBoundingClientRect().top;
+  }
+
   _onAiOpen() {
-    this._showQueue = false;
+    // a phone shows one of them at a time; beside the player the queue stays
+    if (this._isMobile) this._showQueue = false;
     this._aiOpen = true;
     if (this._mode === "volumio" && !this._cloudStatus) this._fetchCloudStatus();
   }
@@ -1743,7 +1780,7 @@ class VolumioPanel extends LitElement {
             <button @click=${this._onQueueSaveConfirm}>Save</button>
           </div>
         ` : ""}
-        <div class="queue-list">
+        <div class="queue-list" tabindex="-1" role="region" aria-label="Queue">
           ${this._adapter.queueTooLarge
             ? html`<div class="queue-empty-state" role="status">Queue too large to show</div>`
             : this._queue.length === 0

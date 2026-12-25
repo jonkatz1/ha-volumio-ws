@@ -15,6 +15,14 @@
 #   5. creates the pairing drop dir + hardened systemd unit
 #      (T73: plus the optional AI runtime dir, tmpfiles; never fatal)
 #
+# T73: the tunnel service is stopped AND disabled first and enabled again
+# only as the last step, so an install that fails or is interrupted (a
+# reboot included) leaves it off rather than running the old version.
+# With it stopped, every AI token and pairing-code entry an earlier
+# version left is removed (older versions kept them in files Volumio's
+# web server hands to any LAN caller); if one can't be, the install fails.
+# LITGUI_NO_START=1 leaves the service stopped and disabled at the end.
+#
 # T72 privilege rule: the state dir (/var/lib/litgui-tunnel) and the
 # pairing dir are writable by unprivileged users once created. On every
 # (re)install root therefore NEVER writes, truncates, chowns or chmods
@@ -56,6 +64,8 @@ PAIR_DIR="/var/lib/litgui-pair"
 WRAPPER_DST="/usr/local/sbin/litgui-tunnel-wrapper"
 UNIT_FILE="/etc/systemd/system/litgui-tunnel.service"
 AI_TMPFILES="/etc/tmpfiles.d/litgui-ai.conf"
+AI_DIR="/run/litgui-ai"
+STATUS_FILE="/run/litgui-tunnel/status.json"
 PLUGIN_DIR=""
 
 die() {
@@ -100,6 +110,27 @@ read_small_file() {
 script_dir() {  # <path>
   if [ -L "$1" ] || [ ! -f "$1" ]; then return 1; fi
   (cd -P -- "$(dirname -- "$1")" && pwd -P)
+}
+
+# -- 0. Stop the old service, remove what it left (T73) ------------
+stop_service() {
+  [ -e "$UNIT_FILE" ] || return 0
+  systemctl disable --now litgui-tunnel.service || die "could not stop litgui-tunnel"
+  if systemctl is-active --quiet litgui-tunnel.service; then die "litgui-tunnel is still running"; fi
+}
+
+# Without status.json the plugin's /api/pair refuses codes (409), so
+# nothing is dropped while the service is stopped. Only directory entries
+# are removed, never followed; both directories' parents are root-owned.
+purge_secrets() {
+  rm -f -- "$STATUS_FILE"
+  for d in "$AI_DIR" "$PAIR_DIR"; do
+    if [ -L "$d" ]; then die "$d is a symlink -- refusing"; fi
+  done
+  for p in "$AI_DIR/token" "$AI_DIR"/.token.* "$PAIR_DIR/code" "$PAIR_DIR"/.code.*; do
+    rm -f -- "$p" || true
+    if [ -e "$p" ] || [ -L "$p" ]; then die "could not remove $p -- it may hold a key or a pairing code readable on the LAN"; fi
+  done
 }
 
 # -- 1. Unprivileged tunnel user --------------------------------
@@ -195,8 +226,8 @@ setup_wrapper() {
 }
 
 # -- 4b. Pairing drop dir -----------------------------------------
-# volumio's /api/pair writes the code file here (atomically, mode 0640);
-# the SERVICE consumes and deletes it (claim is signed in service
+# volumio's /api/pair drops the code here (as a symlink's target text,
+# renamed in); the SERVICE consumes and deletes it (claim is signed in service
 # context -- volumio never touches the key). Owner volumio (writes),
 # group litgui-tunnel (reads + deletes); setgid so new files inherit
 # the litgui-tunnel group; no access for anyone else (2770).
@@ -205,8 +236,10 @@ setup_pair_dir() {
 }
 
 # -- 4c. AI runtime dir (T73 P1, design §4.2) ----------------------
-# /run/litgui-ai holds the service's AI token file for the plugin:
-# owner litgui-tunnel (writes), group volumio (reads), setgid so the file
+# /run/litgui-ai holds the service's AI token link for the plugin (the
+# keys are its target text; a link's own mode is always 0777, so this
+# directory's mode is what keeps other users out):
+# owner litgui-tunnel (writes), group volumio (reads), setgid so the link
 # inherits the group, nobody else (2750). tmpfs: recreated at every boot
 # by systemd-tmpfiles from this root-owned rule. Optional to the tunnel:
 # a failure only disables AI and never aborts the install (the unit's
@@ -228,8 +261,8 @@ setup_ai_runtime() {
 # exits (T72 D-1): the wrapper kills the tunnel, confirms the 401 and
 # returns to idle, waiting for a new pairing code.
 # T73: the AI runtime dir is writable but optional ("-": ignored when
-# missing), and the AI token never outlives the service (ExecStopPost;
-# "-": a failed rm never marks the unit failed).
+# missing), and the AI token never outlives the service (ExecStopPost; a
+# failed removal marks the unit failed).
 setup_unit() {
   cat > "$UNIT_FILE" << 'UNIT'
 [Unit]
@@ -249,7 +282,7 @@ PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
 ReadWritePaths=/var/lib/litgui-tunnel /var/lib/litgui-pair -/run/litgui-ai
-ExecStopPost=-/bin/rm -f /run/litgui-ai/token
+ExecStopPost=/bin/sh -c 'rm -f /run/litgui-ai/token /run/litgui-ai/.token.*'
 RuntimeDirectory=litgui-tunnel
 RuntimeDirectoryMode=0755
 RuntimeDirectoryPreserve=yes
@@ -264,8 +297,15 @@ WantedBy=multi-user.target
 UNIT
   chmod 0644 "$UNIT_FILE"
   systemctl daemon-reload
+}
+
+start_service() {
+  if [ "${LITGUI_NO_START:-}" = 1 ]; then
+    echo "litgui-tunnel service left stopped and disabled (LITGUI_NO_START)"
+    return 0
+  fi
   systemctl enable litgui-tunnel.service
-  systemctl restart litgui-tunnel.service
+  systemctl start litgui-tunnel.service
   echo "litgui-tunnel service enabled + started"
 }
 
@@ -274,6 +314,8 @@ main() {
   PLUGIN_DIR="$(script_dir "$0")" ||
     die "cannot find install.sh's own directory -- run it by its path, not from stdin or a symlink"
   cd "$PLUGIN_DIR" || exit 1
+  stop_service
+  purge_secrets
   setup_user
   setup_key
   setup_api_base
@@ -281,6 +323,7 @@ main() {
   setup_pair_dir
   setup_ai_runtime
   setup_unit
+  start_service
   # -- 6. Completion marker -----------------------------------------
   echo "plugininstallend"
 }

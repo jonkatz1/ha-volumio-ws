@@ -24,13 +24,13 @@
 
 import { LitElement, html, css } from "lit";
 import { keyed } from "lit/directives/keyed.js";
-import { appHistoryKey } from "./volumio-panel.js";
+import "./volumio-panel.js";
 import { listRefsKey } from "./adapters/volumio-adapter.js";
 import { isOnlyLink } from "./components/app-players.js";
 import { AppCache } from "./utils/app-cache.js";
 import { showPresses } from "./utils/press-feedback.js";
 import { NOT_STORED, unlinkNote } from "./utils/remote-access.js";
-import { safeGet, safeSet, safeRemove } from "./utils/storage-utils.js";
+import { appHistoryKey, safeGet, safeSet, safeRemove } from "./utils/storage-utils.js";
 
 const LAST_PLAYER_KEY = "litgui-app-player";
 

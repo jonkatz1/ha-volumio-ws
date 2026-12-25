@@ -49,9 +49,6 @@ var STATUS_FILE = '/run/litgui-tunnel/status.json';
 // A queued code is tagged with it so the service never sends a code to
 // a different API origin than the one it was entered for.
 var API_BASE_FILE = '/etc/litgui-tunnel/api-base';
-// Pairing drop file mode: owner volumio (writer) + group litgui-tunnel
-// (reader, via the setgid PAIR_DIR install.sh creates); nobody else.
-var PAIR_CODE_MODE = 416; // 0640
 
 module.exports = ControllerLitGUI;
 
@@ -90,24 +87,19 @@ function hostAllowed(hostHeader) {
     (self !== '' && (name === self || name === self + '.local'));
 }
 
-// T72: hand the code to the tunnel service atomically and privately: a
-// fresh O_EXCL temp file (never follows or reuses an existing path),
-// mode forced to 0640 regardless of umask, then rename over "code" so
-// the service never reads a partial write.
-// Any failure after the temp file exists (write, fchmod, close, rename)
-// removes it, so a full volume can't accumulate .code.* files.
-// Content: "origin <api-base>\n<code>\n" (the service discards a code
-// whose tag differs from its api-base, and any untagged drop).
+// T72: hand the code to the tunnel service atomically and privately.
+// T73: the drop is the target text of a dangling symlink, not a file:
+// Volumio's web server (same user as this process) serves any file this
+// process can read to any LAN caller, and whoever reads a code first can
+// claim it for a device of their own. Only readlink returns the text, and
+// only group litgui-tunnel reaches PAIR_DIR (2770, install.sh). A fresh
+// temp name, then rename over "code"; a failed rename removes the temp.
+// Text: "origin <api-base>\n<code>" (the service discards a code whose
+// tag differs from its api-base, and any untagged drop).
 function writePairCode(dir, origin, code) {
   var tmp = path.join(dir, '.code.' + process.pid + '.' + crypto.randomBytes(6).toString('hex'));
-  var fd = fs.openSync(tmp, 'wx', PAIR_CODE_MODE);
+  fs.symlinkSync('origin ' + origin + '\n' + code, tmp);
   try {
-    try {
-      fs.writeSync(fd, 'origin ' + origin + '\n' + code + '\n');
-      fs.fchmodSync(fd, PAIR_CODE_MODE);
-    } finally {
-      fs.closeSync(fd);
-    }
     fs.renameSync(tmp, path.join(dir, 'code'));
   } catch (e) {
     try { fs.unlinkSync(tmp); } catch (e2) {}
@@ -125,6 +117,18 @@ function readApiBase(file) {
     return null;
   }
   return /^https:\/\/[A-Za-z0-9.-]+(:[0-9]{1,5})?$/.test(v) ? v : null;
+}
+
+/**
+ * The queue item that is playing, paused or being started: its index, or -1. Volumio says "stop"
+ * while it loads a track, with the playback timer already running (statemachine.js play() ->
+ * startPlaybackTimer). A volatile source (AirPlay, Spotify Connect) or a UPnP sender plays outside
+ * the queue.
+ */
+function currentItem(sm) {
+  if (sm.isVolatile || sm.isUpnp) return -1;
+  if (sm.currentStatus !== 'play' && sm.currentStatus !== 'pause' && sm.runPlaybackTimer !== true) return -1;
+  return sm.playQueue.arrayQueue[sm.currentPosition] ? Number(sm.currentPosition) : -1;
 }
 
 function ControllerLitGUI(context) {
@@ -162,7 +166,19 @@ function ControllerLitGUI(context) {
 ControllerLitGUI.prototype._aiVolumio = function () {
   var self = this;
   var r = function () { return self.commandRouter; };
+  /** The queue's items that aren't `old`'s, by object: [{uri, service, at: queue position}]. */
+  var newItems = function (old) {
+    var left = old.slice();
+    var out = [];
+    r().stateMachine.playQueue.arrayQueue.forEach(function (q, i) {
+      var o = left.indexOf(q);
+      if (o !== -1) left.splice(o, 1);
+      else if (q) out.push({ uri: q.uri, service: q.service, at: i });
+    });
+    return out;
+  };
   return {
+    newItems: newItems,
     readState: function () {
       var sm = r().stateMachine;
       if (!sm || !sm.playQueue || !Array.isArray(sm.playQueue.arrayQueue)) throw new Error('state machine unavailable');
@@ -172,9 +188,62 @@ ControllerLitGUI.prototype._aiVolumio = function () {
       });
       var pos = sm.currentPosition;
       var cur = queue[pos];
-      return { queue: queue, position: pos, status: sm.currentStatus, service: cur ? cur.service : undefined, volatile: !!sm.isVolatile };
+      return {
+        queue: queue, position: pos, status: sm.currentStatus, service: cur ? cur.service : undefined, volatile: !!sm.isVolatile,
+        current: currentItem(sm),
+        prefetched: sm.prefetchDone === true
+      };
     },
     addQueueItems: function (items) { return r().addQueueItems(items); },
+    // The queue's own item objects, for newItems and removeOld.
+    queueItems: function () { return r().stateMachine.playQueue.arrayQueue.slice(); },
+    /**
+     * Clear and add: takes the `old` items out of the queue, except the current one. Not through
+     * stateMachine.removeQueueItem: that shows a "removed from queue" toast, writes the queue file and
+     * sends the whole queue to every client once per song, and clearQueue() stops the music. This is
+     * the same bookkeeping (playQueue.removeQueueItem's splice, the shifted position) for all of them
+     * in one synchronous step, so nothing sees a queue in between, followed by Volumio's own save and
+     * push. The player itself isn't touched: it holds only the current song. Items that came after
+     * `old` was read, the new list and anyone else's songs, stay. All or nothing: a Volumio without one
+     * of the parts this uses throws here, with the queue untouched.
+     */
+    removeOld: function (old) {
+      var router = r();
+      var sm = router.stateMachine;
+      [
+        [sm.randomQueue, 'modifyQueueLength'], [sm.randomQueue, 'reset'], [sm, 'updateTrackBlock'], [sm, 'pushState'],
+        [sm.playQueue, 'saveQueue'], [router, 'volumioPushQueue']
+      ].forEach(function (p) {
+        if (!p[0] || typeof p[0][p[1]] !== 'function') throw new Error('this Volumio has no ' + p[1]);
+      });
+      var cur = currentItem(sm);
+      var stays = new Set(newItems(old).map(function (n) { return n.at; }));
+      var position = 0;
+      var queue = [];
+      sm.playQueue.arrayQueue.forEach(function (q, i) {
+        if (i !== cur && !stays.has(i)) return;
+        if (i === cur) position = queue.length;
+        queue.push(q);
+      });
+      if (queue.length === sm.playQueue.arrayQueue.length) return;
+      sm.playQueue.arrayQueue = queue;
+      sm.currentPosition = position;
+      // Random play keeps indexes into the old queue; the next one past the end would stop the music.
+      // A new order that starts at the current song (randomqueue.js next()).
+      sm.nextRandomIndex = undefined;
+      sm.randomQueue.queueMap = [];
+      sm.randomQueue.modifyQueueLength(position);
+      sm.randomQueue.reset();
+      sm.updateTrackBlock();
+      // the queue is cleared by now: a client that can't be told doesn't change that
+      try {
+        sm.playQueue.saveQueue();
+        router.volumioPushQueue(queue);
+        sm.pushState();
+      } catch (e) {
+        self.logger.warn('[LitGUI] queue push failed: ' + (e && e.message ? e.message : e));
+      }
+    },
     replaceAndPlay: function (arg) { return r().replaceAndPlay(arg); },
     search: function (q) { return aiRadio.localGet('/api/v1/search?query=' + encodeURIComponent(q)); },
     browse: function (uri) {
@@ -472,9 +541,8 @@ ControllerLitGUI.prototype._startExpress = function () {
     try {
       writePairCode(self.pairDir, status.origin, code);
     } catch (e) {
-      self.logger.warn(
-        '[LitGUI] Could not write pairing code: ' + (e && e.message ? e.message : e)
-      );
+      // Never the exception text: a symlink error quotes the link's target, which is the code.
+      self.logger.warn('[LitGUI] Could not write pairing code (' + ((e && e.code) || 'unknown error') + ')');
       return res.status(500).json({ error: 'could not write pairing code' });
     }
     res.status(200).json({ accepted: true });
@@ -483,10 +551,19 @@ ControllerLitGUI.prototype._startExpress = function () {
   // T70-T round 5: a player tap from the LAN page (same handler as the pluginEndpoint path).
   // JSON only, like /api/pair (a cross-site form can't send it without a preflight); the P-1
   // Host allowlist and the same-host CORS rule above apply.
+  // P9: the phone app remembers addresses, and another player can take one over. It names the
+  // player it means in X-LitGUI-Player (the uuid Volumio gives in pushDeviceInfo); anything but
+  // this player's own id is refused before the tap is looked at. A header, not a body field:
+  // plugins from before this refuse unknown body fields but ignore the header. Without it (LAN
+  // page, older apps) nothing is compared.
   app.post('/api/tap', function (req, res) {
     var mediaType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
     if (mediaType !== 'application/json') {
       return res.status(415).json({ error: 'content-type must be application/json' });
+    }
+    var player = req.headers['x-litgui-player'];
+    if (player !== undefined && player !== self.commandRouter.sharedVars.get('system.uuid')) {
+      return res.status(403).json({ error: 'wrong_player' });
     }
     self.taps.handle(req.body).then(function (r) {
       res.status(r.status).json(r.body);

@@ -6,7 +6,7 @@
  * Volumio's POST /api/v1/pluginEndpoint {endpoint: "litgui-ai", data} reaches aiEndpoint(data)
  * in index.js, which calls AiRadio#handle(data). Only the device-host Worker can mint a request:
  * data = {auth: {ts, nonce, mac}, owner, op, ...op fields}, MACed under the day's route key that
- * the tunnel wrapper writes to /run/litgui-ai/token (§3.2, §4.2-4.3, §22.1). The answer resolves
+ * the tunnel wrapper publishes at /run/litgui-ai/token (§3.2, §4.2-4.3, §22.1). The answer resolves
  * with the minimal status / op answer, or rejects with a code string (Volumio answers
  * {success:false, error:<code>}); stale_gen rejects with {code:"stale_gen", gens} (agreed with
  * the site side, so the Worker's 409 carries the generations).
@@ -14,8 +14,8 @@
  * Checks, in order, before any state is read or changed (§3.2, §22.1):
  *   1. data is a plain object                          else unauthorized
  *   2. serialised data <= 2048 bytes                   else bad_request
- *   3. the token file is valid (O_NOFOLLOW, regular, litgui-tunnel:volumio, 0640, <= 4096 B)
- *                                                      else ai_not_ready
+ *   3. the token file is valid (a symlink owned litgui-tunnel:volumio; the record is its target
+ *      text, see _readTokenFile)                      else ai_not_ready
  *   4. auth: |localNow - skew - ts| <= 120 s; the MAC under today's / tomorrow's key of the current
  *      token file (or the previous file's keys for 10 min, same pairing only), constant time;
  *      owner == aiOwner; then the best-effort nonce journal (ts > horizon else replay_horizon,
@@ -38,6 +38,11 @@
  * allowlisted URIs only) -> pick (AI Worker, ids only) -> Ready {count, stateToken, rev}. place is
  * single-use and token-bound; Add to queue is the default; Play now ships only when B-2 and B-16
  * establish the mutation boundary (opts.playNow, default off).
+ *
+ * Clear and add (choice "replace") leaves the song that is playing and the new list. Order: the new
+ * songs are added first; only when they are in the queue do the old ones go, in one synchronous step
+ * (index.js removeOld). A failed add therefore clears nothing, and an add whose clear could not run
+ * ends as placed with error "not_cleared".
  */
 
 var fs = require('fs');
@@ -52,7 +57,6 @@ var STATE_NAME = 'ai-history.json';
 var JOURNAL_NAME = 'ai-nonces.log';
 var CONSENT_VERSION = 5; // v5: the two-sentence summary and the exact /ai file-location sentence (2026-12-21). Any change to the summary or /ai bumps it; older versions are refused.
 var DATA_MAX = 2048;
-var TOKEN_MAX = 4096;
 var STATE_MAX = 2 * 1024 * 1024;
 var JOURNAL_READ_MAX = 4 * 1024 * 1024;
 var FRESH_S = 120;
@@ -64,18 +68,33 @@ var JOURNAL_MAX = 16384;
 var READY_TTL_MS = 10 * 60 * 1000;
 var CONFIRM_MS = 5000;
 var CONFIRM_POLL_MS = 250;
+// Clear and add: the whole placement answers within this (the Worker gives up on the device at 8 s).
+var CLEAR_MS = 6500;
+// An add Volumio hasn't finished holds back the next placement for at most this long. (Volumio 4 never
+// finishes one with a track it can't load.)
+var WRITE_MS = 60000;
+// Clear and add: nothing playing counts only after this long. Volumio is "stop" for a moment in every
+// skip (previous() waits 500 ms), with the position it goes to next still pending.
+var IDLE_MS = 1000;
+// What a Ready card can be placed as, told to the sheet: an older plugin names nothing (append only).
+var CHOICES = ['append', 'replace'];
 // P17: a "current track" salt lives as long as a Ready (a seed confirmed minutes before Build must
 // not read as "the starting track changed"); while the same item plays, the same salt is reused, so
 // status polling doesn't churn the table.
 var SALT_TTL_MS = READY_TTL_MS;
 var SALT_MAX = 32;
 var MIN_PICKS = 5;
-var WANT_MAX = 5; // artists a plan can name
+var WANT_MAX = 5; // artists a plan can name, to hear and to compare to
 var PER_QUERY_MAX = 25;
 var CANDIDATES_MAX = 200;
 var ALBUM_SONGS_MAX = 15;
+var ARTIST_SHARE = 100; // candidates the artist queries of a plan share before the other queries get theirs
+var YEARS_MAX = 2000; // album years one Build remembers
+var COPY_ALBUMS_MAX = 8; // albums one song's year can come from
 var PICK_BYTES_MAX = 20480 - 1024; // build pick byte cap (§7.2) less a margin for the server template
+var YEAR_BYTES = ',"y":1998'.length; // what a year adds to a candidate
 var SEARCH_CONCURRENCY = 3;
+var PLAYER_READ_MS = 20000; // one search or browse, however it answers
 var MAX_SAFE = 9007199254740991;
 
 var HEX32 = /^[0-9a-f]{32}$/;
@@ -96,7 +115,11 @@ var SONG_URI = {
   tidal: /^tidal:\/\/song\/[0-9]{1,20}$/
 };
 var SERVICE_RANK = { mpd: 0, qobuz: 1, tidal: 2 };
-var ALBUM_URI = [/^albums:\/\/[^\0]{1,512}$/, /^qobuz:\/\/album\/[A-Za-z0-9]{1,40}$/, /^tidal:\/\/album\/[0-9]{1,20}$/];
+var ALBUM_URI = {
+  mpd: /^albums:\/\/[^\0]{1,512}$/,
+  qobuz: /^qobuz:\/\/album\/[A-Za-z0-9]{1,40}$/,
+  tidal: /^tidal:\/\/album\/[0-9]{1,20}$/
+};
 // §6.4, re-validated on the device (§11.4).
 var QUERY_RE = /^(?!\p{M})[\p{L}\p{M}\p{N} '&.,:!?()/-]{1,60}$/u;
 
@@ -234,6 +257,40 @@ function normArtist(artist) {
   return finish(a);
 }
 
+// What stands between the names of a credit ("X & Y", "X feat. Y", "Y, X", "X (Y)").
+var CREDIT_SPLIT = /[([]\s*(?:feat\.?|ft\.?|featuring|with)\s|[&+,;\/|()[\]]|\s(?:and|x|vs\.?|with|feat\.?|ft\.?|featuring)\s/;
+// What a name keeps or loses from one release to the next: "Bill Evans Trio", "The Jimi Hendrix Experience".
+var ENSEMBLE = /(\S)\s+(?:(?:big|jazz)\s+)?(?:trio|quartet|quintet|sextet|septet|octet|band|orchestra|ensemble|experience|group)$/;
+
+/**
+ * The names of a credit in order, normalised and without spaces, each {bare, full}: full keeps a leading
+ * "the", which counts inside a name only ("Tyler, The Creator").
+ */
+function creditNames(artist) {
+  return fold(artist).split(CREDIT_SPLIT).map(function (p) {
+    var full = finish(p).replace(ENSEMBLE, '$1');
+    return { bare: full.replace(/^the\s+/, '').replace(/\s/g, ''), full: full.replace(/\s/g, '') };
+  }).filter(function (n) { return n.full; });
+}
+
+/** The names from the i-th on as one, up to `length` characters or a little more. */
+function joinNames(names, i, length) {
+  var run = names.length > i ? names[i].bare : '';
+  for (var j = i + 1; j < names.length && run.length < length; j++) run += names[j].full;
+  return run;
+}
+
+/** Whether a credit has the name (all of its creditNames as one): one or more of its whole names, never a word inside one. */
+function isCredited(credit, name) {
+  var names = creditNames(credit);
+  return !!name && names.some(function (_, i) { return joinNames(names, i, name.length) === name; });
+}
+
+/** Whether a title marks a live recording, in a part normTitle takes off: "(Live at Reading)", "- Live". */
+function isLive(title) {
+  return fold(title).split(/[()[\]]|\s+-\s+/).slice(1).some(function (p) { return /^live\b/.test(p.trim()) && isQualifier(p); });
+}
+
 function songKey(artist, title) {
   return normArtist(artist) + '|' + normTitle(title);
 }
@@ -262,6 +319,8 @@ var realIo = {
   },
   fdatasync: function (fd) { fs.fdatasyncSync(fd); },
   close: function (fd) { fs.closeSync(fd); },
+  lstat: function (p) { return fs.lstatSync(p); },
+  readlink: function (p) { return fs.readlinkSync(p); },
   rename: function (a, b) { fs.renameSync(a, b); },
   unlink: function (p) { fs.unlinkSync(p); },
   fsyncDir: function (dir) {
@@ -289,12 +348,12 @@ function lookupId(file, name) {
 // ── token file (§4.3) ─────────────────────────────────────────────────────────
 
 /**
- * Parse "<exp> <aiToken> <aiRouteKey> <aiRouteKeyNext> <aiOwner> <aiPairEpoch> <aiIat>\n".
+ * Parse "<exp> <aiToken> <aiRouteKey> <aiRouteKeyNext> <aiOwner> <aiPairEpoch> <aiIat>".
  * Returns the fields plus the JWT's sub (signature not checked here), or null.
  */
 function parseToken(text) {
-  if (typeof text !== 'string' || !/^[^\n]+\n?$/.test(text)) return null;
-  var f = text.replace(/\n$/, '').split(' ');
+  if (typeof text !== 'string') return null;
+  var f = text.split(' ');
   if (f.length !== 7) return null;
   if (!INT_RE.test(f[0]) || !INT_RE.test(f[5]) || !INT_RE.test(f[6])) return null;
   var segs = f[1].split('.');
@@ -394,7 +453,7 @@ function parseOp(data) {
       if (!k(['jobId', 'jobToken', 'choice', 'stateToken'], ['expect'])) return null;
       if (typeof data.jobId !== 'string' || !JOB_ID_RE.test(data.jobId)) return null;
       if (typeof data.jobToken !== 'string' || !HEX32.test(data.jobToken)) return null;
-      if (['append', 'playnow', 'discard'].indexOf(data.choice) === -1) return null;
+      if (['append', 'replace', 'playnow', 'discard'].indexOf(data.choice) === -1) return null;
       if (typeof data.stateToken !== 'string' || !HEX16.test(data.stateToken)) return null;
       if (own(data, 'expect') && !expectOk(data.expect, ['epoch', 'rev'])) return null;
       if (data.choice === 'playnow' && !own(data, 'expect')) return null; // §22.14: Play now needs expect.rev
@@ -431,8 +490,11 @@ function parseOp(data) {
 
 /**
  * @param {object} opts
- *   volumio   {readState(), addQueueItems(items), replaceAndPlay(arg), search(q), browse(uri),
- *              transitionPending?()}  (index.js wires Volumio; tests inject a fake)
+ *   volumio   {readState(), addQueueItems(items), queueItems(), newItems(old), removeOld(old),
+ *              replaceAndPlay(arg), search(q), browse(uri),
+ *              transitionPending?()}  (index.js wires Volumio; tests inject a fake). readState() also
+ *              says which item is `current` (-1: none) and whether Volumio has already handed the song
+ *              after it to the player (`prefetched`)
  *   postStep  (body, bearer, origin) -> Promise<{status, body}>  the AI Worker call to the token's
  *             issuer, already checked equal to apiBase() (default: HTTPS to {origin}/api/ai/step)
  *   apiBase   () -> https origin or null (root's /etc/litgui-tunnel/api-base)
@@ -470,6 +532,7 @@ function AiRadio(opts) {
   this.salts = []; // [{salt, at, position, uri, service}] issued in status (radio.current)
   this.reason = null; // sticky availability reason from the AI Worker (§10)
   this.commitChain = Promise.resolve();
+  this.write = null; // the last placement's Volumio call: {open, until (monotonic ms)}
   this.journal = { horizon: 0, nonces: new Set(), maxTs: 0, lastCompact: 0, ok: false };
   this.refusals = { windowStart: 0, n: 0, loggedAt: -Infinity };
   this.timers = { poll: null, uncertain: null, ready: null };
@@ -509,28 +572,31 @@ AiRadio.prototype._poll = function () {
 
 // ── token file ────────────────────────────────────────────────────────────────
 
+/**
+ * The record is the target text of a dangling symlink, never file content: Volumio's web server
+ * (same user as this process) serves any file this process can open, /proc/<pid>/fd included, to
+ * any LAN caller. Nothing here opens the path, so there is no descriptor to read either. An
+ * ordinary file (an older wrapper) is refused.
+ */
 AiRadio.prototype._readTokenFile = function () {
   var io = this.io;
-  var fd;
+  var p = this.tokenFile;
+  var text;
+  var st;
+  if (this.tunnelUid === null || this.volumioGid === null) return null;
   try {
-    fd = io.open(this.tokenFile, C.O_RDONLY | O_NOFOLLOW);
+    // the text and the mtime must belong to the same link (the wrapper replaces it by rename)
+    do {
+      text = io.readlink(p);
+      st = io.lstat(p);
+    } while (io.readlink(p) !== text);
   } catch (e) {
     return null;
   }
-  try {
-    var st = io.fstat(fd);
-    if (!st.isFile() || st.size > TOKEN_MAX) return null;
-    if (this.tunnelUid === null || this.volumioGid === null) return null;
-    if (st.uid !== this.tunnelUid || st.gid !== this.volumioGid || (st.mode & 4095) !== 416) return null; // 0640
-    var t = parseToken(io.read(fd, TOKEN_MAX + 1).toString('utf8'));
-    if (!t) return null;
-    t.mtime = Math.floor(st.mtimeMs / 1000);
-    return t;
-  } catch (e) {
-    return null;
-  } finally {
-    try { io.close(fd); } catch (e) {}
-  }
+  if (st.uid !== this.tunnelUid || st.gid !== this.volumioGid) return null;
+  var t = parseToken(text);
+  if (t) t.mtime = Math.floor(st.mtimeMs / 1000);
+  return t;
 };
 
 /**
@@ -1061,9 +1127,12 @@ AiRadio.prototype._publicJob = function (job) {
   if (!job) return undefined;
   var out = { id: job.id, phase: job.phase };
   if (LIVE[job.phase] || job.phase === 'ready' || job.phase === 'placing') out.token = job.token;
-  if (job.phase === 'placed') out.added = job.added;
+  if (job.phase === 'placed') {
+    out.added = job.added;
+    if (job.at !== undefined) out.at = job.at; // the first new song's queue position
+  }
   if (job.error) out.error = job.error;
-  if (job.phase === 'ready' && job.ready) out.ready = { count: job.ready.count, stateToken: job.ready.stateToken, rev: job.ready.rev };
+  if (job.phase === 'ready' && job.ready) out.ready = { count: job.ready.count, stateToken: job.ready.stateToken, rev: job.ready.rev, choices: CHOICES };
   return out;
 };
 
@@ -1257,6 +1326,39 @@ function keyText(s) {
   return typeof s === 'string' ? stripControls(s).slice(0, 1024) : '';
 }
 
+/** The year of a song or album as Volumio gives it (1998, "1998-02-21"), or null. */
+function yearOf(v) {
+  var y = typeof v === 'number' ? v : (typeof v === 'string' && /^[0-9]{4}/.test(v) ? Number(v.slice(0, 4)) : null);
+  return Number.isInteger(y) && y >= 1000 && y <= 2999 ? y : null;
+}
+
+/** The service whose album a URI is, or null. */
+function albumService(uri) {
+  return (typeof uri === 'string' && Object.keys(ALBUM_URI).find(function (s) { return ALBUM_URI[s].test(uri); })) || null;
+}
+
+/**
+ * One album of one artist on one service, by its full title: a live or remastered edition is another
+ * album. A name of symbols only ("÷") has no normalised form and stands for itself; '' = no album.
+ */
+function albumKey(service, artist, album) {
+  var a = normArtist(artist) || fold(artist).trim();
+  var t = finish(fold(album)) || fold(album).trim();
+  return a && t ? [service, a, t].join('\u0000') : '';
+}
+
+/** Keeps the earliest year of a key. */
+function keepEarliest(years, key, y) {
+  if (!(years.get(key) <= y)) years.set(key, y);
+}
+
+/** Notes an album's year; of two different ones the earliest stays (a reissue under the same title). */
+function noteYear(years, service, artist, album, year) {
+  var key = albumKey(service, keyText(artist), keyText(album));
+  var y = yearOf(year);
+  if (key && y !== null && (years.has(key) || years.size < YEARS_MAX)) keepEarliest(years, key, y);
+}
+
 /** §5.2 step 2: a validated candidate or null. */
 function validSong(it) {
   if (!plainObject(it) || it.type !== 'song') return null;
@@ -1271,72 +1373,198 @@ function validSong(it) {
   var c = { uri: it.uri, service: service, title: title, artist: artist, album: clip(it.album, 60) };
   c.full = { title: keyText(it.title).trim(), artist: keyText(it.artist).trim(), album: keyText(it.album).trim() };
   if (typeof it.albumart === 'string' && it.albumart.length <= 2048) c.albumart = it.albumart;
-  var y = typeof it.year === 'number' ? it.year : (typeof it.year === 'string' && /^[0-9]{4}/.test(it.year) ? Number(it.year.slice(0, 4)) : null);
-  if (Number.isInteger(y) && y >= 1000 && y <= 2999) c.year = y;
+  var y = yearOf(it.year);
+  if (y !== null) c.year = y;
   if (typeof it.duration === 'number' && it.duration > 0 && it.duration < 86400) c.duration = Math.round(it.duration);
   c.key = songKey(keyText(it.artist), keyText(it.title));
   return c;
 }
 
-function resultItems(res) {
+function eachItem(res, fn) {
   var lists = res && res.navigation && Array.isArray(res.navigation.lists) ? res.navigation.lists : [];
-  var out = [];
-  lists.forEach(function (l) { if (l && Array.isArray(l.items)) out = out.concat(l.items); });
-  return out;
+  lists.forEach(function (l) { if (l && Array.isArray(l.items)) l.items.forEach(fn); });
 }
 
-AiRadio.prototype._gatherQuery = function (job, q) {
+/**
+ * What a Build's searches found, in bounded memory: for each query up to PER_QUERY_MAX different songs, and as
+ * many others: what a search for an artist found by someone else. No song that is queued. A song is one entry
+ * {c, copies, names} wherever it was found: c = its best copy (local -> Qobuz -> Tidal) of those that credit every
+ * artist whose list it is in (names), copies = where its year can come from.
+ */
+function SongPool(queries, queued) {
+  this.queries = queries;
+  this.queued = queued;
+  this.lists = queries.map(function () { return []; });
+  this.others = queries.map(function () { return []; });
+  this.songs = new Map(); // song key -> entry
+  this.tracks = new Map(); // service + URI of a best copy -> entry: one track can be listed under two titles
+}
+
+/** Whether a copy credits all of these names: "Jay-Z feat. Beyoncé" and "Jay-Z" are one song, but not both hers. */
+function creditsAll(c, names) {
+  return names.every(function (n) { return isCredited(c.full.artist, n); });
+}
+
+/** Puts a song into a list of at most PER_QUERY_MAX, as one by `name` if given. A copy of a song in the pool always counts. */
+SongPool.prototype.add = function (list, c, name) {
+  if (isQueued(c, this.queued)) return;
+  var track = itemKey(c);
+  var e = this.songs.get(c.key) || this.tracks.get(track);
+  if (!e) {
+    if (list.length >= PER_QUERY_MAX) return;
+    e = { c: c, copies: {}, names: [] };
+    this.songs.set(c.key, e);
+    this.tracks.set(track, e);
+  }
+  var names = name && e.names.indexOf(name) === -1 && list.length < PER_QUERY_MAX ? e.names.concat(name) : e.names;
+  if (e.c.key === c.key) {
+    noteCopy(e, c);
+    var better = SERVICE_RANK[c.service] < SERVICE_RANK[e.c.service] || !creditsAll(e.c, names);
+    if (better && !this.tracks.has(track) && creditsAll(c, names)) {
+      e.c = c;
+      this.tracks.set(track, e);
+    }
+  }
+  if (list.length >= PER_QUERY_MAX || list.indexOf(e) !== -1 || !creditsAll(e.c, names)) return;
+  e.names = names;
+  list.push(e);
+};
+
+/** Live recordings and other copies of a song don't share a year (one key covers both without want.versions). */
+function copyKind(c) {
+  return isLive(c.full.title) ? 'live' : 'other';
+}
+
+function noteCopy(e, c) {
+  var k = copyKind(c);
+  var from = e.copies[k] || (e.copies[k] = { year: null, albums: [] });
+  if (c.year !== undefined) {
+    if (from.year === null || c.year < from.year) from.year = c.year;
+    return;
+  }
+  var album = albumKey(c.service, c.full.artist, c.full.album);
+  if (album && from.albums.length < COPY_ALBUMS_MAX && from.albums.indexOf(album) === -1) from.albums.push(album);
+}
+
+/** The earliest year among the copies like the kept one, each copy's own or else its album's; or null. */
+function songYear(e, years) {
+  var from = e.copies[copyKind(e.c)];
+  return from.albums.reduce(function (y, album) {
+    var a = years.get(album);
+    return a === undefined || (y !== null && y <= a) ? y : a;
+  }, from.year);
+}
+
+/**
+ * The songs of one search and of one album it found; the years of the albums seen go into `years`. The search
+ * is a plain word search, so a query for an artist keeps that artist's songs, wherever they stand in the
+ * answer, and the others apart. The album is the first one found, or the artist's when the
+ * search alone has enough of their songs for a Build (none then, when it found none of theirs).
+ */
+AiRadio.prototype._gatherQuery = function (job, pool, n, years) {
   var self = this;
+  var query = pool.queries[n];
+  var list = pool.lists[n];
+  var name = query.kind === 'artist' ? joinNames(creditNames(query.q), 0, Infinity) : '';
+  var byArtist = function (artist) {
+    return name ? isCredited(keyText(artist), name) : query.kind === 'artist' && fold(keyText(artist)).trim() === fold(query.q).trim(); // "!!!"
+  };
+  /** Whether the item is a song at all. */
+  var take = function (it) {
+    var c = validSong(it);
+    if (!c) return false;
+    if (job.versions) c.key = recordingKey(c.full.artist, c.full.title);
+    if (query.kind !== 'artist') pool.add(list, c);
+    else if (byArtist(c.full.artist)) pool.add(list, c, name);
+    else pool.add(pool.others[n], c);
+    return true;
+  };
   return Promise.resolve()
     .then(function () {
       self._gate(job); // right before this search, not when it was queued (P4)
-      return self.volumio.search(q);
+      return self.volumio.search(query.q);
     })
     .then(function (res) {
       self._gate(job);
-      var items = resultItems(res);
-      var songs = [];
-      var album = null;
-      items.forEach(function (it) {
-        var c = validSong(it);
-        if (c && songs.length < PER_QUERY_MAX) songs.push(c);
-        if (!album && it && typeof it.uri === 'string' && it.type !== 'song' && ALBUM_URI.some(function (re) { return re.test(it.uri); })) album = it.uri;
+      var first = null;
+      var own = null;
+      eachItem(res, function (it) {
+        take(it);
+        var service = it && it.type !== 'song' ? albumService(it.uri) : null;
+        if (!service) return;
+        if (!first) first = { service: service, uri: it.uri };
+        if (!own && byArtist(it.artist)) own = { service: service, uri: it.uri };
+        noteYear(years, service, it.artist, it.title, it.year);
       });
-      if (!album) return songs;
+      var album = query.kind === 'artist' && list.length >= MIN_PICKS ? own : first;
+      if (!album) return;
       return Promise.resolve()
         .then(function () {
           self._gate(job);
-          return self.volumio.browse(album);
+          return self.volumio.browse(album.uri);
         })
         .then(function (b) {
           self._gate(job);
-          var n = 0;
-          resultItems(b).forEach(function (it) {
-            if (n >= ALBUM_SONGS_MAX) return;
-            var c = validSong(it);
-            if (c) { n++; if (songs.length < PER_QUERY_MAX) songs.push(c); }
-          });
-          return songs;
-        }, function (e) { if (e instanceof JobStop) throw e; return songs; });
-    }, function (e) { if (e instanceof JobStop) throw e; return []; });
+          var info = b && b.navigation && b.navigation.info;
+          if (info) noteYear(years, album.service, info.artist, info.album, info.year);
+          var songs = 0;
+          eachItem(b, function (it) { if (songs < ALBUM_SONGS_MAX && take(it)) songs++; });
+        }, function (e) { if (e instanceof JobStop) throw e; });
+    }, function (e) { if (e instanceof JobStop) throw e; });
 };
 
-/** D1 pool dedup (preference local -> qobuz -> tidal) and the queue part of D2. */
-function dedupe(cands, queuedKeys) {
-  var best = new Map();
-  cands.forEach(function (c) {
-    if (queuedKeys.has(c.key)) return;
-    var prev = best.get(c.key);
-    if (!prev || SERVICE_RANK[c.service] < SERVICE_RANK[prev.service]) best.set(c.key, c);
+/**
+ * Fills `body.candidates`, up to CANDIDATES_MAX and PICK_BYTES_MAX, and returns id -> song. First a song of each
+ * query in turn, so that none is cut off, up to the artists' share; then more of the other queries. A search with
+ * fewer than MIN_PICKS songs of its artist counts as one of those, and what it found by others follows its own: the
+ * player may write the name differently. No candidate is left out for a year. What is left of the cap goes to more
+ * songs of the artists, with their years. `queued` = the queue now.
+ */
+SongPool.prototype.fill = function (body, years, queued) {
+  var rows = body.candidates;
+  var map = new Map();
+  var size = Buffer.byteLength(JSON.stringify(body), 'utf8');
+  var done = new Set();
+  var others = this.others;
+  var artists = [];
+  var rest = [];
+  var asked = 0; // artist queries
+  this.lists.forEach(function (l, i) {
+    if (this.queries[i].kind !== 'artist') { rest.push(l); return; }
+    asked++;
+    var own = l.filter(function (e) { return !isQueued(e.c, queued); });
+    if (own.length < MIN_PICKS) rest.push(own.concat(others[i]));
+    else artists.push(l);
+  }, this);
+  var admit = function (e, dated) {
+    if (!e || done.has(e) || rows.length >= CANDIDATES_MAX || isQueued(e.c, queued)) return;
+    var c = e.c;
+    var row = { id: 'c' + (rows.length + 1), t: c.title, a: c.artist, al: c.album };
+    var y = c.year !== undefined ? c.year : (dated ? songYear(e, years) : null);
+    if (y !== null) row.y = y;
+    if (c.duration !== undefined) row.d = c.duration;
+    var bytes = Buffer.byteLength(JSON.stringify(row), 'utf8') + (rows.length ? 1 : 0);
+    if (size + bytes > PICK_BYTES_MAX) return;
+    size += bytes;
+    done.add(e);
+    rows.push(row);
+    map.set(row.id, e);
+  };
+  var inTurn = function (lists, from, to, dated) {
+    for (var k = from; k < to; k++) lists.forEach(function (l) { admit(l[k], dated); });
+  };
+  var share = Math.min(PER_QUERY_MAX, Math.floor(ARTIST_SHARE / Math.max(1, asked)));
+  inTurn(artists.concat(rest), 0, share, false);
+  inTurn(rest, share, PER_QUERY_MAX + MIN_PICKS, false);
+  rows.forEach(function (row) {
+    if (row.y !== undefined || size + YEAR_BYTES > PICK_BYTES_MAX) return;
+    var y = songYear(map.get(row.id), years);
+    if (y !== null) { row.y = y; size += YEAR_BYTES; }
   });
-  var seen = new Set();
-  var out = [];
-  cands.forEach(function (c) {
-    var b = best.get(c.key);
-    if (b && !seen.has(c.key)) { seen.add(c.key); out.push(b); }
-  });
-  return out;
-}
+  inTurn(artists, share, PER_QUERY_MAX, true);
+  map.forEach(function (e, id) { map.set(id, e.c); });
+  return map;
+};
 
 /**
  * What is queued, by service + URI (one track can carry two titles) and by song; versions = by
@@ -1356,6 +1584,85 @@ function isQueued(c, keys) {
   return keys.has(c.key) || keys.has(itemKey(c));
 }
 
+/** The candidates that `s`'s queue doesn't hold. */
+function notQueued(items, s, versions) {
+  var keys = queueKeys(s, versions);
+  return items.filter(function (c) { return !isQueued(c, keys); });
+}
+
+/** Where `s`'s queue holds the candidates, one entry each (the last one), in queue order; never at `except`. */
+function entriesOf(items, s, except, versions) {
+  var keys = s.queue.map(function (q) { return queueKeys({ queue: [q] }, versions); });
+  var at = [];
+  items.forEach(function (c) {
+    for (var i = keys.length - 1; i >= 0; i--) {
+      if (i === except || at.indexOf(i) !== -1 || !isQueued(c, keys[i])) continue;
+      at.push(i);
+      return;
+    }
+  });
+  return at.sort(function (a, b) { return a - b; });
+}
+
+/**
+ * What putting `key` next leads to, with `left` rows after it and `counts` (rows per key, this one
+ * included): how many neighbours must share a key from here on, and how long one key's run gets.
+ */
+function spreadCost(counts, left, prev, run, key) {
+  var same = key !== '' && key === prev;
+  var runNow = same ? run + 1 : 1;
+  var pairs = 0;
+  var longest = runNow;
+  counts.forEach(function (n, k) {
+    var mine = k === key;
+    if (mine) n--;
+    var others = left - n;
+    pairs = Math.max(pairs, n - others - (mine ? 0 : 1));
+    longest = Math.max(longest, Math.ceil((n + (mine ? runNow : 0)) / (others + 1)));
+  });
+  return { pairs: pairs + (same ? 1 : 0), run: longest, runNow: runNow };
+}
+
+/**
+ * The picks in the order they are placed: as few neighbours by one artist as the list allows, then as
+ * few from one album of that artist (two artists' "Greatest Hits" are two albums), then the shortest
+ * runs. The first pick stays first and otherwise the earliest pick that fits goes next, so a list that
+ * is already spread keeps its order.
+ */
+function spread(items) {
+  var rows = items.map(function (c) {
+    // a name of symbols only ("!!!", "÷") has no normalised form; '' = no album tag, like no other
+    var artist = normArtist(c.full.artist) || fold(c.full.artist);
+    var album = normTitle(c.full.album) || fold(c.full.album);
+    return { c: c, keys: [artist, album && artist + '\u0000' + album] };
+  });
+  var counts = [0, 1].map(function (i) {
+    var m = new Map();
+    rows.forEach(function (r) { if (r.keys[i] !== '') m.set(r.keys[i], (m.get(r.keys[i]) || 0) + 1); });
+    return m;
+  });
+  var prev = ['', ''];
+  var runs = [0, 0];
+  var out = [];
+  while (rows.length) {
+    var best = null;
+    for (var at = 0; at < (out.length ? rows.length : 1); at++) {
+      var cost = [0, 1].map(function (i) { return spreadCost(counts[i], rows.length - 1, prev[i], runs[i], rows[at].keys[i]); });
+      var rank = [cost[0].pairs, cost[1].pairs, cost[0].run, cost[1].run];
+      var d = 0;
+      for (var j = 0; best && !d && j < rank.length; j++) d = rank[j] - best.rank[j];
+      if (!best || d < 0) best = { at: at, rank: rank, runs: [cost[0].runNow, cost[1].runNow] };
+    }
+    var row = rows.splice(best.at, 1)[0];
+    out.push(row.c);
+    prev = row.keys;
+    runs = best.runs;
+    counts.forEach(function (m, i) { if (row.keys[i] !== '') m.set(row.keys[i], m.get(row.keys[i]) - 1); });
+  }
+  return out;
+}
+
+/** The plan's usable queries, {q, kind}, or null. */
 function validPlan(b) {
   if (!plainObject(b) || !Array.isArray(b.queries)) return null;
   var seen = new Set();
@@ -1366,21 +1673,27 @@ function validPlan(b) {
     var k = q.toLowerCase();
     if (seen.has(k) || qs.length >= 10) return;
     seen.add(k);
-    qs.push(q);
+    qs.push({ q: q, kind: x.kind });
   });
   return qs.length ? qs : null;
 }
 
 /**
- * Who and what the request asks for, as the plan answered it (want {artists, versions}); goes back
- * with the pick step, which refuses any other shape. null = the server doesn't return it.
+ * Who and what the request asks for, as the plan answered it (want {artists, versions, like}; like =
+ * the artists it only compares to); goes back with the pick step, which refuses any other shape.
+ * null = the server doesn't return it. A server that returns no like refuses one.
  */
 function validWant(b) {
   if (!plainObject(b) || !plainObject(b.want)) return null;
-  var names = (Array.isArray(b.want.artists) ? b.want.artists : [])
-    .map(function (a) { return clip(a, 60); })
-    .filter(function (a) { return a && !/\p{Cs}/u.test(a); }); // no half characters: the server refuses them
-  return { artists: names.slice(0, WANT_MAX), versions: b.want.versions === true };
+  var names = function (list) {
+    return (Array.isArray(list) ? list : [])
+      .map(function (a) { return clip(a, 60); })
+      .filter(function (a) { return a && !/\p{Cs}/u.test(a); }) // no half characters: the server refuses them
+      .slice(0, WANT_MAX);
+  };
+  var want = { artists: names(b.want.artists), versions: b.want.versions === true };
+  if (Array.isArray(b.want.like)) want.like = names(b.want.like);
+  return want;
 }
 
 AiRadio.prototype._runJob = function (job) {
@@ -1388,6 +1701,7 @@ AiRadio.prototype._runJob = function (job) {
   var base = { prompt: job.prompt };
   if (job.seed) base.seed = job.seed;
   var want = null;
+  var years = new Map(); // albumKey -> the album's year: Volumio's song items have none
   return this._services(job)
     .then(function (services) {
       return self._step(job, Object.assign({ stage: 'plan' }, base, { services: services }));
@@ -1398,42 +1712,21 @@ AiRadio.prototype._runJob = function (job) {
       want = validWant(plan);
       job.versions = !!want && want.versions;
       job.phase = 'searching';
-      var all = [];
+      var songs = new SongPool(qs, queueKeys(self._readState(), job.versions));
       var i = 0;
       var worker = function () {
         if (i >= qs.length) return Promise.resolve();
-        var q = qs[i++];
-        return self._gatherQuery(job, q).then(function (songs) { all = all.concat(songs); return worker(); });
+        return self._gatherQuery(job, songs, i++, years).then(worker);
       };
       var pool = [];
       for (var w = 0; w < SEARCH_CONCURRENCY; w++) pool.push(worker());
-      return Promise.all(pool).then(function () { return all; });
+      return Promise.all(pool).then(function () { return songs; });
     })
-    .then(function (all) {
+    .then(function (songs) {
       self._gate(job);
-      var s = self._readState();
-      var queued = queueKeys(s, job.versions);
-      var tracks = new Set();
-      all = all.filter(function (c) {
-        if (job.versions) c.key = recordingKey(c.full.artist, c.full.title);
-        var k = itemKey(c);
-        if (tracks.has(k) || queued.has(k)) return false;
-        tracks.add(k);
-        return true;
-      });
-      var cands = dedupe(all, queued).slice(0, CANDIDATES_MAX);
       var rows = [];
-      var map = new Map();
       var body = Object.assign({ stage: 'pick' }, base, want ? { want: want } : {}, { count: job.count, candidates: rows });
-      for (var k = 0; k < cands.length; k++) {
-        var c = cands[k];
-        var row = { id: 'c' + (k + 1), t: c.title, a: c.artist, al: c.album };
-        if (c.year !== undefined) row.y = c.year;
-        if (c.duration !== undefined) row.d = c.duration;
-        rows.push(row);
-        if (Buffer.byteLength(JSON.stringify(body), 'utf8') > PICK_BYTES_MAX) { rows.pop(); break; }
-        map.set(row.id, c);
-      }
+      var map = songs.fill(body, years, queueKeys(self._readState(), job.versions));
       if (rows.length < MIN_PICKS) throw new JobStop('not_enough_matches');
       job.phase = 'choosing';
       return self._step(job, body).then(function (r) { return { r: r, map: map }; });
@@ -1455,10 +1748,9 @@ AiRadio.prototype._runJob = function (job) {
       });
       self._gate(job);
       var s = self._readState();
-      var qk = queueKeys(s, job.versions);
-      items = items.filter(function (c) { return !isQueued(c, qk); });
+      items = notQueued(items, s, job.versions);
       if (items.length < MIN_PICKS) throw new JobStop('not_enough_matches');
-      job.items = items;
+      job.items = items; // in the model's order; _place spreads what is left of them
       // P1: the Ready's stateToken is a fresh random confirmation id; the state it was issued for
       // is kept beside it (readyHash) and compared at placement.
       job.ready = { count: items.length, stateToken: hex(8), rev: self.rev };
@@ -1535,6 +1827,13 @@ AiRadio.prototype._place = function (op) {
       job.phase = 'ready';
       fail('ai_uncertain');
     }
+    if (self.write && self.write.open && self.mono() < self.write.until) {
+      // An earlier add is still loading: its songs would land behind these, repeats included. The card
+      // stays (with a new id, as above); once the add is done the queue differs, so it is read again.
+      job.ready = { count: job.ready.count, stateToken: hex(8), rev: job.ready.rev };
+      job.phase = 'ready';
+      fail('busy');
+    }
     var s = self._readState();
     var hashNow = stateToken(s);
     var changed = hashNow !== job.readyHash;
@@ -1545,14 +1844,32 @@ AiRadio.prototype._place = function (op) {
     if (changed) {
       // the decision is not consumed: the card refreshes with a NEW confirmation id (§9.5, P1);
       // the old id is dead for good, and the expiry still counts from the first Ready
-      job.ready = { count: job.items.length, stateToken: hex(8), rev: self.rev };
+      job.ready = { count: notQueued(job.items, s, job.versions).length, stateToken: hex(8), rev: self.rev };
       job.readyHash = hashNow;
       job.phase = 'ready';
       fail('state_changed');
     }
-    // D4 (queue part): drop picks whose key is queued now
-    var qk = queueKeys(s, job.versions);
-    var items = job.items.filter(function (c) { return !isQueued(c, qk); });
+    // D4 (queue part): drop picks whose key is queued now; of a queue that is cleared only the song
+    // that stays counts
+    var replace = op.choice === 'replace';
+    var stays = replace ? { queue: s.current === -1 ? [] : [s.queue[s.current]] } : s;
+    var items = spread(notQueued(job.items, stays, job.versions));
+    var clearBy = self.mono() + CLEAR_MS;
+    // Every song of the card is queued (an earlier slow add landed): those entries are the list.
+    // Volumio wouldn't add them again either when they are the end of the queue.
+    if (op.choice !== 'playnow' && !notQueued(job.items, s, job.versions).length) {
+      var kept = entriesOf(replace ? items : job.items, s, replace ? s.current : -1, job.versions);
+      if (!replace) {
+        job.added = 0;
+        job.at = kept[0];
+        self._endJob(job, 'placed');
+        self.log('[LitGUI] ai-build already queued job=' + job.id);
+        return { job: self._publicJob(job) };
+      }
+      self.rev++;
+      return self._clearAndEnd(job, kept.map(function (i) { return s.queue[i]; }),
+        self.volumio.queueItems().filter(function (q, i) { return kept.indexOf(i) === -1; }), clearBy, true);
+    }
     // P13: the queue gets the bounded full metadata (only the model saw clipped text), so later
     // queue comparisons key the same way the candidates did
     var list = items.map(function (c) {
@@ -1563,6 +1880,7 @@ AiRadio.prototype._place = function (op) {
     });
     // P11: additions are counted against the queue as it was before the call (Play now replaces it)
     var before = op.choice === 'playnow' ? [] : s.queue;
+    var old = op.choice === 'playnow' ? null : self.volumio.queueItems(); // the queue the user saw: nothing added later
     self.rev++;
     var call;
     try {
@@ -1572,17 +1890,23 @@ AiRadio.prototype._place = function (op) {
     } catch (e) {
       call = Promise.reject(e); // P5: a synchronous throw is a rejection, never a stuck "placing"
     }
+    var write = self.write = { open: true, until: self.mono() + WRITE_MS };
+    var written = function () { write.open = false; };
+    Promise.resolve(call).then(written, written);
     return self._confirmPlacement(list, before, call).then(function (r) {
       self.lastSnapshot = null;
       if (r.confirmed === 0) {
         self._endJob(job, 'failed', 'queue_failed');
         self.log('[LitGUI] ai-build unresolved job=' + job.id + ' n=' + list.length + (r.rejected ? ' (call refused)' : ''));
+        self._watchLate(job, list, before, call, replace);
         fail('queue_failed');
       }
       if (r.confirmed < list.length) self.log('[LitGUI] ai-build unresolved job=' + job.id + ' n=' + (list.length - r.confirmed));
+      if (replace) return self._clearAndEnd(job, list, old, clearBy, false);
+      try { if (old) job.at = newPicks(list, self.volumio.newItems(old)).at; } catch (e) {}
       job.added = r.confirmed; // only what the authoritative queue shows (§5.4)
       self._endJob(job, 'placed');
-      self.log('[LitGUI] ai-build placed job=' + job.id + ' n=' + r.confirmed + ' choice=' + op.choice);
+      self.log('[LitGUI] ai-build placed job=' + job.id + ' n=' + job.added + ' choice=' + op.choice);
       return { job: self._publicJob(job) };
     });
   };
@@ -1592,14 +1916,36 @@ AiRadio.prototype._place = function (op) {
   return p;
 };
 
+/**
+ * One track, by service + URI. Volumio's search and browse name a local file
+ * music-library/<path in MPD's /mnt>, and its queue mostly names the same file mnt/<path> (mpd plugin:
+ * explodeUri -> scanFolder -> fromPathToUri); NAS, USB and INTERNAL are folders of that path. Only that
+ * one leading prefix is equated, and only when neither text occurs again in the path: Volumio's
+ * sanitizeUri removes the first of each wherever it is, so those can name different files.
+ */
 function itemKey(q) {
-  return String(q && q.service) + '\u0000' + String(q && q.uri);
+  var uri = String(q && q.uri);
+  if (q && q.service === 'mpd') uri = uri.replace(/^music-library\/(?![^]*(?:music-library|mnt)\/)/, 'mnt/');
+  return String(q && q.service) + '\u0000' + uri;
 }
 
 function multiset(items) {
   var m = new Map();
   items.forEach(function (q) { var k = itemKey(q); m.set(k, (m.get(k) || 0) + 1); });
   return m;
+}
+
+/** How many of `list` are among `items` (newItems), and where the first one is. */
+function newPicks(list, items) {
+  var want = multiset(list);
+  var out = { n: 0, at: undefined };
+  items.forEach(function (q) {
+    var k = itemKey(q);
+    if (!want.get(k)) return;
+    want.set(k, want.get(k) - 1);
+    if (!out.n++) out.at = q.at;
+  });
+  return out;
 }
 
 /**
@@ -1641,6 +1987,81 @@ AiRadio.prototype._confirmPlacement = function (list, before, call) {
     };
     Promise.resolve(call).then(function () { settled = true; check(); }, function () { settled = true; rejected = true; check(); });
     self.setTimer(finish, CONFIRM_MS); // terminal: one final sample whatever the clocks say
+  });
+};
+
+/**
+ * An add that Volumio finished after its answer was due (slow streaming services): the failed job
+ * becomes the placed one it is, so that the sheet can say so. Nothing is cleared this late.
+ */
+AiRadio.prototype._watchLate = function (job, list, before, call, replace) {
+  var self = this;
+  Promise.resolve(call).then(function () {
+    return self._confirmPlacement(list, before, null);
+  }).then(function (r) {
+    if (!r.confirmed) return;
+    self.log('[LitGUI] ai-build late job=' + job.id + ' n=' + r.confirmed);
+    job.phase = 'placed';
+    job.added = r.confirmed;
+    job.error = replace ? 'not_cleared' : undefined;
+  }).catch(function () {}); // refused: nothing came
+};
+
+/**
+ * Clear and add, once the new songs are in the queue: removes the `old` items around the current one,
+ * in the same synchronous block as the read that allows it. That read also counts the new songs once
+ * more: a queue is given up only for a playlist (MIN_PICKS), not for the few songs of it Volumio could
+ * load or someone left in it meanwhile. Waits while the clear would leave Volumio pointing at a song
+ * that is gone:
+ *  - the song after the current one is already with the player: it plays whatever the queue says, so
+ *    the clear follows once it is the current one;
+ *  - nothing is current, but not for IDLE_MS yet: a skip may be on its way.
+ * The first look comes one poll after the add, so that Volumio's two writes of its queue file don't
+ * overlap. Resolves whether it cleared before `until` (monotonic); never rejects.
+ * Not covered: another client's "add and play" that is still loading its song when the clear runs.
+ * Volumio (addPlay) notes the song's position before it loads it and plays that position afterwards;
+ * in the shorter queue that is past the end, and the music stops. The queue stays right.
+ */
+AiRadio.prototype._clearOld = function (list, old, until) {
+  var self = this;
+  var idleSince = null;
+  return new Promise(function (resolve) {
+    var check = function () {
+      if (self.mono() >= until) return resolve(false); // (also when this timer ran late)
+      try {
+        if (newPicks(list, self.volumio.newItems(old)).n < Math.min(MIN_PICKS, list.length)) return resolve(false);
+        var s = self.volumio.readState();
+        if (s.current !== -1) idleSince = null;
+        else if (idleSince === null) idleSince = self.mono();
+        if (s.current !== -1 ? !s.prefetched : self.mono() - idleSince >= IDLE_MS) {
+          self.volumio.removeOld(old);
+          return resolve(true);
+        }
+      } catch (e) {
+        self.log('[LitGUI] ai-build clear failed: ' + (e && e.message ? e.message : e));
+        return resolve(false);
+      }
+      self.setTimer(check, CONFIRM_POLL_MS);
+    };
+    self.setTimer(check, CONFIRM_POLL_MS);
+  });
+};
+
+/**
+ * Clear and add's second half: clears, and ends the job with what the queue shows then (§5.4; the clear
+ * can have waited). `present`: the list was in the queue before, so a cleared one counts as 0 added.
+ */
+AiRadio.prototype._clearAndEnd = function (job, list, old, until, present) {
+  var self = this;
+  return this._clearOld(list, old, until).then(function (cleared) {
+    self.lastSnapshot = null;
+    var here = { n: 0, at: undefined };
+    try { here = newPicks(list, self.volumio.newItems(old)); } catch (e) {}
+    job.added = present && cleared ? 0 : here.n;
+    job.at = here.at;
+    self._endJob(job, 'placed', cleared ? undefined : 'not_cleared');
+    self.log('[LitGUI] ai-build placed job=' + job.id + ' n=' + here.n + ' choice=replace' + (present ? ' (already queued)' : '') + (cleared ? '' : ' (not cleared)'));
+    return { job: self._publicJob(job) };
   });
 };
 
@@ -1738,11 +2159,12 @@ function defaultPostStep(ai) {
   };
 }
 
-/** GET http://127.0.0.1:3000<path> (fixed destination), 8 s, 4 MiB cap, JSON. */
+/** GET http://127.0.0.1:3000<path> (fixed destination), 8 s of silence or 20 s in all, 4 MiB cap, JSON. */
 function localGet(pathAndQuery) {
+  var timer;
   return new Promise(function (resolve, reject) {
     var req = http.get({ host: '127.0.0.1', port: 3000, path: pathAndQuery, timeout: 8000, headers: { Accept: 'application/json' } }, function (res) {
-      if (res.statusCode !== 200) { res.resume(); return reject(new Error('HTTP ' + res.statusCode)); }
+      if (res.statusCode !== 200) { reject(new Error('HTTP ' + res.statusCode)); req.destroy(); return; }
       readBounded(res, 4 * 1024 * 1024, function (err, text) {
         if (err) return reject(err);
         try { resolve(JSON.parse(text)); } catch (e) { reject(e); }
@@ -1750,7 +2172,9 @@ function localGet(pathAndQuery) {
     });
     req.on('timeout', function () { req.destroy(new Error('timeout')); });
     req.on('error', reject);
-  });
+    // `timeout` only counts silence: an answer that keeps trickling ends here
+    timer = setTimeout(function () { reject(new Error('timeout')); req.destroy(); }, PLAYER_READ_MS);
+  }).finally(function () { clearTimeout(timer); });
 }
 
 module.exports = {

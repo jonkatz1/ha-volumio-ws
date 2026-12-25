@@ -20,11 +20,12 @@
 # the device beyond the plan's limit) stops the tunnel and KEEPS
 # identity; the wrapper polls at the server's Retry-After (clamped
 # 60-3600 s) and resumes on the next 200. It is never a revoke.
-# T73 P1 (§4.2): a token 200's AI fields are written, validated, to
-# /run/litgui-ai/token (0640 litgui-tunnel:volumio, for the LitGUI
-# plugin) and cleared on every path that ends their validity. Optional
-# to the tunnel: any failure disables AI for the run and never touches
-# TOKEN_RESULT, cloudflared or the status file.
+# T73 P1 (§4.2): a token 200's AI fields are published, validated, for
+# the LitGUI plugin as the TARGET TEXT of the symlink /run/litgui-ai/token
+# (never as file content, see ai_write) and cleared on every path that
+# ends their validity. Optional to the tunnel: any failure disables AI
+# for the run and never touches TOKEN_RESULT, cloudflared or the status
+# file.
 #
 # Structure (T72): every phase is a function and main() runs them.
 # main() only runs when this file is EXECUTED; sourcing it (the
@@ -67,9 +68,9 @@ LEGACY_API_BASE_FILE="$STATE_DIR/api-base"
 CLAIM_FILE="$STATE_DIR/claim"
 BOOT_ID_FILE="/proc/sys/kernel/random/boot_id"
 # T73 P1 (§4.2): the AI runtime dir (tmpfiles: 2750 litgui-tunnel:volumio,
-# setgid so the file inherits group volumio) and the token file the
-# plugin reads: "<exp> <aiToken> <aiRouteKey> <aiRouteKeyNext> <aiOwner>
-# <aiPairEpoch> <aiIat>".
+# setgid so the link inherits group volumio) and the symlink whose target
+# text the plugin reads: "<exp> <aiToken> <aiRouteKey> <aiRouteKeyNext>
+# <aiOwner> <aiPairEpoch> <aiIat>".
 AI_DIR="/run/litgui-ai"
 AI_TOKEN_FILE="$AI_DIR/token"
 # T72 R-a: recheck every 14 min so "remote sessions end within 15
@@ -472,8 +473,8 @@ durable_rm() {
   fsync_path "$(dirname "$1")"
 }
 
-# -- T73 P1: AI token file (§4.2) -----------------------------------------
-# Every command runs inside an if (set -e never fires here) and both
+# -- T73 P1: AI token link (§4.2) -----------------------------------------
+# Every command runs inside an if (set -e never fires here) and the
 # functions always return 0: the tunnel, TOKEN_RESULT and status.json are
 # never affected by the AI path.
 ai_disable() {
@@ -494,13 +495,39 @@ ai_clear() {
   return 0
 }
 
-# After json_parse of a token 200 (the AI keys requested): write the
+# Volumio's web server runs as volumio and hands any file volumio can
+# read to any LAN caller (GET /music/<path>; GET /albumartd for any name,
+# dot names and /proc/<pid>/fd included). So the keys must not be the
+# content of a file volumio can open. They are the target text of
+# a dangling symlink instead: open and stat give ENOENT, only readlink
+# returns the text, and only group volumio can reach the directory
+# (2750). perl (Debian Essential: perl-base) makes the link because it
+# takes the text on stdin; `ln -s` would show it in argv.
+AI_LINK_PERL='my ($tmp, $dst) = @ARGV; local $/; my $text = <STDIN>;
+symlink($text, $tmp) or exit 1;
+rename($tmp, $dst) or do { unlink $tmp; exit 1 };'
+
+# First thing at every start, paired or not: remove every AI token entry
+# an earlier run left, and every pairing drop that is not a link (an
+# older plugin wrote ordinary, web-readable files; a queued link is
+# kept). Anything that cannot be removed disables AI for this run.
+secrets_purge() {
+  local p left=""
+  for p in "$AI_TOKEN_FILE" "$AI_DIR"/.token.* "$PAIR_DIR/code" "$PAIR_DIR"/.code.*; do
+    if [[ "$p" == "$PAIR_DIR"/* ]] && [ -L "$p" ]; then continue; fi
+    rm -f -- "$p" 2>/dev/null || true
+    if [ -e "$p" ] || [ -L "$p" ]; then left=1; fi
+  done
+  if [ -n "$left" ]; then ai_disable secret-files-not-removed; fi
+  return 0
+}
+
+# After json_parse of a token 200 (the AI keys requested): publish the
 # validated fields, else clear. aiToken: three base64url segments <= 2048
 # bytes; aiTokenExp in (now, now+3600]; route keys 64 hex; aiOwner a
-# UUID; aiPairEpoch / aiIat integers. mktemp in the dir (exclusive, same
-# filesystem) -> chmod 0640 -> write -> mv -fT onto token.
+# UUID; aiPairEpoch / aiIat integers.
 ai_write() {
-  local tok exp key keyn owner pe iat tmp
+  local tok exp key keyn owner pe iat
   if [ -n "$AI_DISABLED" ]; then ai_clear; return 0; fi
   tok="$(json_str_raw aiToken)"
   key="$(json_str_raw aiRouteKey)"
@@ -529,17 +556,11 @@ ai_write() {
     ai_clear
     return 0
   fi
-  if tmp="$(mktemp "$AI_DIR/.token.XXXXXX" 2>/dev/null)"; then
-    if chmod 0640 -- "$tmp" 2>/dev/null &&
-       printf '%s %s %s %s %s %s %s\n' "$exp" "$tok" "$key" "$keyn" "$owner" "$pe" "$iat" 2>/dev/null > "$tmp" &&
-       mv -fT -- "$tmp" "$AI_TOKEN_FILE" 2>/dev/null; then
-      return 0
-    fi
-    rm -f -- "$tmp" 2>/dev/null || true
-    ai_disable ai-token-write-failed
-  else
-    ai_disable ai-dir-unusable
+  if printf '%s %s %s %s %s %s %s' "$exp" "$tok" "$key" "$keyn" "$owner" "$pe" "$iat" 2>/dev/null |
+     perl -e "$AI_LINK_PERL" -- "$AI_DIR/.token.$$" "$AI_TOKEN_FILE" 2>/dev/null; then
+    return 0
   fi
+  ai_disable ai-token-write-failed
   ai_clear
   return 0
 }
@@ -1214,8 +1235,12 @@ sleep_capped() {
   if [ "$s" -gt 0 ]; then sleep "$s"; fi
 }
 
-# Read and consume the pairing-code drop file (never through a symlink).
-# T72: the drop is "origin <api-base>\n<code>\n" (index.js tags it with
+# Read and consume the pairing-code drop. It is the target text of a
+# symlink, like the AI token (ai_write): a code readable through Volumio's
+# web server lets a LAN caller claim it for a device of their own. The
+# link is read with readlink, never followed. Anything else there (an
+# older plugin's file) is deleted unread and counts as untagged.
+# T72: the drop is "origin <api-base>\n<code>" (index.js tags it with
 # the API base it was entered for). A tag other than API_BASE byte for
 # byte (CODE_DROP=origin) or no tag at all (CODE_DROP=untagged: a
 # pre-round-7 plugin, whose origin can't be established -- including a
@@ -1224,20 +1249,18 @@ sleep_capped() {
 # Code normalisation (contract, shared with index.js and the server's
 # lookup, stored MAC and replay MAC): delete every character outside
 # ASCII [A-Za-z0-9], then ASCII-uppercase; valid iff 1-32 characters.
-# A drop file over 512 bytes is invalid (CODE_IN="", CODE_DROP=invalid).
+# A drop over 512 bytes is invalid (CODE_IN="", CODE_DROP=invalid).
 take_code() {
-  local size content first
+  local content="" first
   CODE_IN=""; CODE_DROP=""
   if [ -L "$PAIR_DIR/code" ]; then
-    rm -f "$PAIR_DIR/code"
+    # (readlink fails, and reads nothing, if the link was just replaced by a file)
+    content="$(readlink -- "$PAIR_DIR/code")" || content=""
+  elif [ ! -e "$PAIR_DIR/code" ]; then
     return 1
   fi
-  [ -f "$PAIR_DIR/code" ] || return 1
-  size="$(wc -c < "$PAIR_DIR/code")" || size=513
-  content=""
-  if [ "$size" -le 512 ]; then content="$(head -c 512 "$PAIR_DIR/code" 2>/dev/null)" || content=""; fi
-  rm -f "$PAIR_DIR/code"
-  if [ "$size" -gt 512 ]; then CODE_DROP=invalid; return 0; fi
+  rm -f -- "$PAIR_DIR/code" 2>/dev/null || return 1
+  if [ "${#content}" -gt 512 ]; then CODE_DROP=invalid; return 0; fi
   first="${content%%$'\n'*}"
   if [ "$first" = "$content" ] || [[ "$first" != "origin "* ]]; then CODE_DROP=untagged; return 0; fi
   if [ "${first#origin }" != "$API_BASE" ]; then CODE_DROP=origin; return 0; fi
@@ -1833,6 +1856,7 @@ supervise() {
 }
 
 main() {
+  secrets_purge
   # Non-pairable until this run has decided (status.json survives
   # restarts, so a stale idle/error must not let /api/pair accept a code
   # before a pending claim is resumed).

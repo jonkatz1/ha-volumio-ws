@@ -3,7 +3,8 @@
 // Run: npm test   (in frontend/)
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { appHistoryKey } from "../src/volumio-panel.js";
+import "../src/volumio-panel.js";
+import { appHistoryKey } from "../src/utils/storage-utils.js";
 import "../src/app-panel.js";
 import { bare, storage } from "./helpers/fake-hass.mjs";
 

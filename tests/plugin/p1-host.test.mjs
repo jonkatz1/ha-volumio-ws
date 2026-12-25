@@ -10,6 +10,7 @@
 //
 //   LITGUI_PLUGIN_DEPS=<dir> node --test tests/plugin/p1-host.test.mjs
 
+import "./posix-links.mjs";
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -68,8 +69,11 @@ async function tapsIdle() {
 }
 let tapSeq = 0;
 const tapId = () => `p1tap${String(++tapSeq).padStart(17, "0")}`;
-const tap = (host, body, contentType = "application/json") =>
-  request({ method: "POST", urlPath: "/api/tap", host, contentType, body: typeof body === "string" ? body : JSON.stringify(body) });
+const tap = (host, body, contentType = "application/json", extra = {}) =>
+  request({ method: "POST", urlPath: "/api/tap", host, contentType, body: typeof body === "string" ? body : JSON.stringify(body), extra });
+// P9: this player's Volumio id (sharedVars "system.uuid").
+const PLAYER = "0f9d2c64-1111-4222-8333-444455556666";
+const sharedVars = { "system.uuid": PLAYER, language_code: "en" };
 // The real drop file as this host resolves it (C:\var\lib\... on
 // Windows): must be no more present after the suite than before.
 const REAL_CODE_FILE = path.resolve("/var/lib/litgui-pair/code");
@@ -82,6 +86,7 @@ function setStatus(state, origin = "https://preview.example") {
   else fs.writeFileSync(statusFile, JSON.stringify({ state, detail: "", deviceId: "", name: "", ...(origin === null ? {} : { origin }) }));
 }
 const pairDirEntries = () => fs.readdirSync(pairDir).sort();
+const droppedText = () => fs.readlinkSync(path.join(pairDir, "code"));
 
 function freePort() {
   return new Promise((resolve, reject) => {
@@ -96,9 +101,9 @@ function freePort() {
 
 // Raw request so the Host header is exactly what the test says
 // (setHost:false + explicit header, or no Host at all).
-function request({ method = "GET", urlPath, host, contentType, body }) {
+function request({ method = "GET", urlPath, host, contentType, body, extra }) {
   return new Promise((resolve, reject) => {
-    const headers = {};
+    const headers = { ...extra };
     if (host !== undefined) headers.Host = host;
     if (contentType) headers["Content-Type"] = contentType;
     if (body !== undefined) headers["Content-Length"] = Buffer.byteLength(body);
@@ -130,7 +135,7 @@ before(async () => {
   const noop = () => {};
   Controller_ = Controller;
   controller = new Controller({
-    coreCommand: { registerThirdPartyUI: noop, sharedVars: { get: () => "en" }, ...fakeVolumio },
+    coreCommand: { registerThirdPartyUI: noop, sharedVars: { get: (k) => sharedVars[k] }, ...fakeVolumio },
     logger: { info: noop, warn: noop, error: noop },
     configManager: {},
   });
@@ -327,15 +332,12 @@ test("pair: idle service -> 200, code written ONLY to the fixture dir, atomicall
   try {
     const r = await pair("localhost", "application/json", '{"code":"ab-cd 1234"}');
     assert.equal(r.status, 200, r.body);
-    assert.deepEqual(pairDirEntries(), ["code"], "no temp file left behind");
-    assert.equal(fs.readFileSync(path.join(pairDir, "code"), "utf8"), "origin https://preview.example\nABCD1234\n");
-    if (process.platform !== "win32") {
-      assert.equal(fs.statSync(path.join(pairDir, "code")).mode & 0o777, 0o640);
-    }
+    assert.deepEqual(pairDirEntries(), ["code"], "no temp link left behind");
+    assert.equal(droppedText(), "origin https://preview.example\nABCD1234");
     // A second code replaces the first (rename over), never appends.
     const r2 = await pair("localhost", "application/json", '{"code":"ZZZZ9999"}');
     assert.equal(r2.status, 200);
-    assert.equal(fs.readFileSync(path.join(pairDir, "code"), "utf8"), "origin https://preview.example\nZZZZ9999\n");
+    assert.equal(droppedText(), "origin https://preview.example\nZZZZ9999");
   } finally {
     fs.rmSync(path.join(pairDir, "code"), { force: true });
     setStatus(null);
@@ -400,9 +402,25 @@ test("pair: client-sent origin must match the snapshot (stale -> 409; same -> 20
     assert.deepEqual(pairDirEntries(), []);
     const ok = await pair("localhost", "application/json", '{"code":"ABCD1234","origin":"https://preview.example"}');
     assert.equal(ok.status, 200, ok.body);
-    assert.equal(fs.readFileSync(path.join(pairDir, "code"), "utf8"), "origin https://preview.example\nABCD1234\n");
+    assert.equal(droppedText(), "origin https://preview.example\nABCD1234");
   } finally {
     fs.rmSync(path.join(pairDir, "code"), { force: true });
+    setStatus(null);
+  }
+});
+
+test("pair: a link that can't be created -> 500; the log names the error code, never the pairing code", async () => {
+  setStatus("idle");
+  const { pairDir: dir, logger } = controller;
+  const lines = [];
+  controller.pairDir = path.join(scratch, "no-such-dir");
+  controller.logger = { ...logger, warn: (m) => lines.push(m) };
+  try {
+    const r = await pair("localhost", "application/json", '{"code":"SECRET99"}');
+    assert.equal(r.status, 500, r.body);
+    assert.deepEqual(lines, ["[LitGUI] Could not write pairing code (ENOENT)"]);
+  } finally {
+    Object.assign(controller, { pairDir: dir, logger });
     setStatus(null);
   }
 });
@@ -546,6 +564,40 @@ test("tap: allowed Host + JSON -> 200 { id, outcome, state }; a repeated id runs
   volumioCalls.length = 0;
 });
 
+test("tap (P9): naming this player runs; the same tap naming another one is refused and leaves no trace", async () => {
+  const body = { id: tapId(), cmd: "pause" };
+  const named = (player) => tap("192.168.0.26:7777", body, undefined, { "X-LitGUI-Player": player });
+  const refused = async (player) => {
+    const r = await named(player);
+    assert.equal(r.status, 403, `${JSON.stringify(player)}: ${r.body}`);
+    assert.deepEqual(JSON.parse(r.body), { error: "wrong_player" });
+    assert.deepEqual(volumioCalls, []);
+  };
+  await refused("1a2b3c4d-1111-4222-8333-444455556666");
+  // malformed: empty, cut off, too long, the wrong case, not an id, sent twice
+  for (const p of ["", PLAYER.slice(0, -1), `${PLAYER}x`, PLAYER.replace("f", "F"), "undefined", "{}", [PLAYER, PLAYER]]) await refused(p);
+  // the refusals were not remembered as answers of this tap id
+  const r = await named(PLAYER);
+  assert.equal(r.status, 200, r.body);
+  assert.equal(JSON.parse(r.body).outcome, "ok");
+  assert.deepEqual(volumioCalls, ["pause"]);
+  volumioCalls.length = 0;
+});
+
+test("tap (P9): Volumio gives no id of its own: a named tap is refused, one without a name runs", async () => {
+  delete sharedVars["system.uuid"];
+  try {
+    const r = await tap("localhost", { id: tapId(), cmd: "pause" }, undefined, { "X-LitGUI-Player": PLAYER });
+    assert.equal(r.status, 403, r.body);
+    assert.deepEqual(volumioCalls, []);
+    assert.equal((await tap("localhost", { id: tapId(), cmd: "pause" })).status, 200);
+    assert.deepEqual(volumioCalls, ["pause"]);
+  } finally {
+    sharedVars["system.uuid"] = PLAYER;
+    volumioCalls.length = 0;
+  }
+});
+
 test("tap: pluginEndpoint method resolves the answer; a bad tap rejects bad_command", async () => {
   const id = tapId();
   const b = await controller.tapEndpoint({ id, cmd: "seek", args: { value: 10 }, at: { uri: "track-1", position: 0 } });
@@ -633,6 +685,17 @@ test("tap (r8): the latch is read inside the synchronous previous() call: anothe
     fakeVolumio.stateMachine.previousTrackonPrev = false;
     volumioCalls.length = 0;
     vm.uri = "track-1";
+  }
+});
+
+test("AI: a queued local track has its title in `name` (title null, as the mpd plugin queues it) -> the AI's queue read uses it", () => {
+  const sm = fakeVolumio.stateMachine;
+  const uri = "mnt/NAS/NAS/Music/Korn - Korn (Qobuz)/Korn - Clown (Album Version).flac";
+  sm.playQueue = { arrayQueue: [{ uri, service: "mpd", title: null, name: "Clown (Album Version)", artist: "Korn", album: "Korn" }] };
+  try {
+    assert.deepEqual(controller._aiVolumio().readState().queue, [{ uri, service: "mpd", title: "Clown (Album Version)", artist: "Korn", album: "Korn" }]);
+  } finally {
+    delete sm.playQueue;
   }
 });
 

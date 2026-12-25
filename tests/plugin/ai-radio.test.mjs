@@ -8,12 +8,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import { createRequire } from "node:module";
-import { withEnv, flush, stateFile, PLAN, songs, hexN, uuid, T0, UID, GID } from "./ai-harness.mjs";
+import { fileURLToPath } from "node:url";
+import { withEnv, flush, stateFile, PLAN, songs, queuedAs, hexN, uuid, T0, UID, GID } from "./ai-harness.mjs";
 
 const require = createRequire(import.meta.url);
-const { songKey } = require("../../plugin/ai-radio.js");
+const { songKey, AiRadio, localGet } = require("../../plugin/ai-radio.js");
 
 // ── §3.2 T-R1..T-R6, LAN re-check ─────────────────────────────────────────────
 
@@ -73,23 +75,38 @@ test("T-R5: valid MAC + unknown op key or unknown op -> bad_request; malformed o
   assert.equal((await env.send("status", {}, { owner: "not-a-uuid" })).err, "unauthorized");
 }));
 
-test("T-R6: token file missing -> ai_not_ready; bad owner / group / mode / size / expired -> ai_not_ready", withEnv(async (env) => {
+test("T-R6: token missing -> ai_not_ready; bad owner / group, not a link, malformed, expired -> ai_not_ready", withEnv(async (env) => {
   env.start();
   fs.rmSync(env.tokenFile);
   assert.equal((await env.send("status")).err, "ai_not_ready");
   env.writeToken();
   assert.ok((await env.send("status")).ok);
-  for (const bad of [{ uid: 0 }, { gid: 0 }, { mode: 0o644 }, { mode: 0o600 }, { isFile: false }]) {
-    env.tokenStat = { uid: UID, gid: GID, mode: 0o640, ...bad };
+  for (const bad of [{ uid: 0 }, { gid: 0 }, { isLink: false }]) {
+    env.tokenStat = { uid: UID, gid: GID, ...bad };
     assert.equal((await env.send("status")).err, "ai_not_ready", JSON.stringify(bad));
   }
-  env.tokenStat = { uid: UID, gid: GID, mode: 0o640 };
+  env.tokenStat = { uid: UID, gid: GID };
   fs.writeFileSync(env.tokenFile, "x".repeat(5000));
   assert.equal((await env.send("status")).err, "ai_not_ready");
   env.writeToken({ exp: Math.floor(env.t / 1000) - 1 });
   assert.equal((await env.send("status")).err, "ai_not_ready");
   env.writeToken({ key: "zz" });
   assert.equal((await env.send("status")).err, "ai_not_ready");
+}));
+
+test("the wrapper replaces the token between the plugin's two reads -> the text and the time are taken from one link", withEnv(async (env) => {
+  env.start();
+  await env.status();
+  env.t += 840_000;
+  const { lstat } = env.io;
+  env.io.lstat = (p) => {
+    env.io.lstat = lstat;
+    const old = lstat(p);
+    env.writeToken(); // the 840 s refresh lands right here
+    return old;
+  };
+  assert.ok((await env.send("status")).ok, "a new record with the old link's time would shift the clock skew by 840 s");
+  assert.equal(env.ai.skew, 0);
 }));
 
 test("a valid MAC + status -> the minimal status (gens, consent, current marker)", withEnv(async (env) => {
@@ -803,6 +820,11 @@ test("want: the plan's want goes back with the pick step, checked and clipped; a
     [{ artists: "Queen", versions: true }, { artists: [], versions: true }],
     [{ artists: ["1", "2", "3", "4", "5", "6"], versions: true, extra: 1 }, { artists: ["1", "2", "3", "4", "5"], versions: true }],
     [{}, { artists: [], versions: false }],
+    // like only when the server returned it: one from before it refuses it
+    [{ artists: [], versions: false, like: [] }, { artists: [], versions: false, like: [] }],
+    [{ artists: [], versions: false, like: ["Queen"] }, { artists: [], versions: false, like: ["Queen"] }],
+    [{ artists: ["ABBA"], versions: false, like: [" Björk ", "", 7, null, long, "\ud800", "1", "2", "3", "4"] }, { artists: ["ABBA"], versions: false, like: ["Björk", "x".repeat(60), "1", "2", "3"] }],
+    [{ artists: [], versions: false, like: "Queen" }, { artists: [], versions: false }],
   ];
   for (const [want, sent] of cases) {
     env.steps.length = 0;
@@ -816,10 +838,25 @@ test("want: the plan's want goes back with the pick step, checked and clipped; a
   }
 }));
 
+test("compatibility: a server from before want.like gets the two keys it accepts, a newer one gets like back", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  for (const [want, keys] of [
+    [{ artists: ["Queen"], versions: false }, ["artists", "versions"]], // litgui-site e4dd9de: any other key is a 400
+    [{ artists: [], versions: false, like: ["Queen"] }, ["artists", "like", "versions"]],
+  ]) {
+    env.stepScript.plan = { status: 200, body: { ...PLAN, want } };
+    env.stepScript.pick = (body) => (JSON.stringify(Object.keys(body.want).sort()) === JSON.stringify(keys)
+      ? { status: 200, body: { picks: body.candidates.slice(0, body.count).map((c) => c.id) } } : { status: 400, body: { error: "bad_request" } });
+    await env.ready();
+  }
+}));
+
 test("want.versions: versions of a song stay separate candidates and picks; one recording on two services is one; only the same recording in the queue is skipped", withEnv(async (env) => {
   env.start();
   await env.consent();
   const song = (service, n, title) => ({ type: "song", service, title, artist: "Queen", album: "A", uri: service === "mpd" ? `music-library/q/${n}.flac` : `${service}://song/${n}` });
+  env.v.results["jazz four"] = { navigation: { lists: [] } }; // the picks are the first ones offered
   env.v.results["jazz one"] = { navigation: { lists: [{ items: [
     song("tidal", 1, "Radio Ga Ga"), song("tidal", 2, "Radio Ga Ga (Live at Wembley)"), song("qobuz", 3, "Radio Ga Ga - Live At Wembley"), song("tidal", 4, "Radio Ga Ga (Remastered 2011)"),
     song("tidal", 5, "Innuendo"), song("tidal", 6, "Innuendo (Live)"),
@@ -912,6 +949,430 @@ test("want counts toward the pick byte cap", withEnv(async (env) => {
     sizes.push(body.candidates.length);
   }
   assert.ok(sizes[1] < sizes[0], sizes.join());
+}));
+
+// ── album years ───────────────────────────────────────────────────────────────
+
+const answer = (...items) => ({ navigation: { lists: [{ items }] } });
+let track = 0;
+const songOf = (service, artist, album, more = {}) => {
+  const n = ++track;
+  return { type: "song", service, title: `Track ${n}`, artist, album, uri: service === "mpd" ? `music-library/NAS/${n}.flac` : `${service}://song/${n}`, duration: 200, ...more };
+};
+const albumOf = (service, artist, title, year) => ({ type: "folder-with-favourites", service, title, artist, year, uri: service === "mpd" ? `albums://${artist}/${title}` : `${service}://album/${++track}` });
+/** The years the pick step got, for these songs: {title: y | undefined}. */
+async function yearsFor(env, results) {
+  env.steps.length = 0;
+  env.v.browses.length = 0;
+  env.v.searches.length = 0;
+  Object.assign(env.v.results, results);
+  await env.ready();
+  return Object.fromEntries(env.steps[1].body.candidates.map((c) => [c.t, c.y]));
+}
+
+test("years: a song gets its album's year from the search answer, matched on service, artist and album; its own year wins; no extra read", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const s = {
+    queen: songOf("qobuz", "Queen", "Greatest Hits"), abba: songOf("qobuz", "ABBA", "Greatest Hits"), other: songOf("qobuz", "Blur", "Greatest Hits"),
+    guest: songOf("qobuz", "The Queen feat. David Bowie", "GREATEST HITS"), own: songOf("qobuz", "Queen", "Greatest Hits", { year: 1975 }),
+    tidal: songOf("tidal", "Queen", "Greatest Hits"), local: songOf("mpd", "Queen", "Greatest Hits"),
+    live: songOf("qobuz", "Queen", "Greatest Hits (Live)"), untagged: songOf("qobuz", "Queen", ""),
+    divide: songOf("qobuz", "Ed Sheeran", "÷"), times: songOf("qobuz", "Ed Sheeran", "×"),
+    old: songOf("qobuz", "Muse", "Old"), bad: songOf("qobuz", "Muse", "Bad"),
+  };
+  const y = await yearsFor(env, { "jazz one": answer(...Object.values(s),
+    albumOf("qobuz", "Queen", "Greatest Hits", 1981), albumOf("qobuz", "ABBA", "Greatest Hits", "1975-11-17"), albumOf("qobuz", "Queen", "", 1999),
+    albumOf("qobuz", "Ed Sheeran", "÷", 2017), albumOf("qobuz", "Muse", "Old", 999), albumOf("qobuz", "Muse", "Bad", "soon"),
+    { ...albumOf("qobuz", "Blur", "Greatest Hits", 2000), uri: "qobuz://playlist/5" }) });
+  const got = Object.fromEntries(Object.entries(s).map(([k, it]) => [k, y[it.title]]));
+  assert.deepEqual(got, { queen: 1981, abba: 1975, other: undefined, guest: 1981, own: 1975, tidal: undefined, local: undefined, live: undefined,
+    untagged: undefined, divide: 2017, times: undefined, old: undefined, bad: undefined });
+  assert.equal(env.v.searches.length, PLAN.queries.length);
+  assert.equal(env.v.browses.length, 2, "the service list and the one album browsed anyway");
+}));
+
+test("years: from the info of the album browsed anyway; of two different years the earliest, in any order", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const inAlbum = songOf("tidal", "Portishead", "Dummy"), found = songOf("tidal", "Portishead", "Dummy"), twice = songOf("tidal", "Low", "Double"), again = songOf("tidal", "Low", "Other");
+  const album = albumOf("tidal", "Portishead", "Dummy"), info = { service: "tidal", uri: album.uri, album: "Dummy", artist: "Portishead", year: 1994 };
+  const y = await yearsFor(env, {
+    "jazz one": answer(found, twice, again, album, albumOf("tidal", "Low", "Double", 1996), albumOf("tidal", "Low", "Double", 2016), albumOf("tidal", "Low", "Other", 2011), albumOf("tidal", "Low", "Other", 1999)),
+    [`browse:${album.uri}`]: { navigation: { info, lists: answer(inAlbum).navigation.lists } },
+  });
+  assert.deepEqual([found, inAlbum, twice, again].map((it) => y[it.title]), [1994, 1994, 1996, 1999]);
+  // The info disagrees with the search answer: still the earliest.
+  env.v.results[`browse:${album.uri}`].navigation.info.year = "1993-08-22";
+  const z = await yearsFor(env, { "jazz one": answer(found, { ...album, year: 2008 }) });
+  assert.equal(z[found.title], 1993);
+  // Local album items have no year; the info of the one that is browsed does.
+  const local = songOf("mpd", "Miles Davis", "Kind Of Blue"), elsewhere = songOf("mpd", "Miles Davis", "Tutu"), mine = albumOf("mpd", "Miles Davis", "Kind Of Blue");
+  const w = await yearsFor(env, { "jazz one": answer(local, elsewhere, mine), [`browse:${mine.uri}`]: { navigation: { info: { service: "mpd", album: "Kind Of Blue", artist: "Miles Davis", year: "1959-08-17" }, lists: [] } } });
+  assert.deepEqual([w[local.title], w[elsewhere.title]], [1959, undefined]);
+}));
+
+test("years: the kept copy of a song gets the earliest year among its copies; its own year wins; a local song stays without one only when no copy has one", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const copies = (title, ...list) => list.map(([service, album, more]) => songOf(service, "Nirvana", album, { title, ...more }));
+  const y = await yearsFor(env, { "jazz one": answer(
+    ...copies("Local", ["mpd", "Mine"], ["qobuz", "Best Of"], ["tidal", "Nevermind"]),
+    ...copies("Reversed", ["tidal", "Nevermind"], ["qobuz", "Best Of"], ["mpd", "Mine"]),
+    ...copies("Streamed", ["qobuz", "Best Of"], ["tidal", "Nevermind"]), // the kept copy's album is a later collection
+    ...copies("Own", ["mpd", "Mine", { year: 1993 }], ["tidal", "Nevermind"]),
+    ...copies("Twin's own", ["mpd", "Mine"], ["qobuz", "Unknown", { year: 1989 }], ["tidal", "Nevermind"]),
+    ...copies("None", ["mpd", "Mine"], ["qobuz", "Unknown"]),
+    albumOf("qobuz", "Nirvana", "Best Of", 2002), albumOf("tidal", "Nirvana", "Nevermind", 1991)) });
+  const seen = Object.fromEntries(["Local", "Reversed", "Streamed", "Own", "Twin's own", "None"].map((k) => [k, y[k]]));
+  assert.deepEqual(seen, { Local: 1991, Reversed: 1991, Streamed: 1991, Own: 1993, "Twin's own": 1989, None: undefined });
+}));
+
+test("years: a track listed twice keeps the year only its later row leads to; a queued copy gives none", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const bare = songOf("tidal", "Nirvana", "", { title: "Breed" }), own = songOf("tidal", "Nirvana", "", { title: "Polly" }), queued = songOf("tidal", "Nirvana", "Nevermind", { title: "Lithium" });
+  env.v.queue.push(queuedAs(queued));
+  const y = await yearsFor(env, {
+    "jazz one": answer(bare, own, queued, songOf("mpd", "Nirvana", "Mine", { title: "Lithium" })),
+    "jazz two": answer({ ...bare, album: "Nevermind" }, { ...own, year: 1990 }, albumOf("tidal", "Nirvana", "Nevermind", 1991)),
+  });
+  assert.deepEqual([y.Breed, y.Polly, "Lithium" in y], [1991, 1990, false]);
+}));
+
+test("years: without want.versions too, live and other copies of a song don't share a year; other editions do", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const nirvana = (service, album, title) => songOf(service, "Nirvana", album, { title });
+  const y = await yearsFor(env, { "jazz one": answer(
+    nirvana("mpd", "Mine", "Lithium (Live at Reading)"), nirvana("tidal", "Nevermind", "Lithium"),
+    nirvana("mpd", "Mine", "Polly - Live"), nirvana("qobuz", "Live at Reading", "Polly [Live]"), nirvana("tidal", "Nevermind", "Polly"),
+    nirvana("mpd", "Mine", "Breed"), nirvana("qobuz", "Live at Reading", "Breed (Live)"),
+    nirvana("mpd", "Mine", "Drain You (Remastered 2011)"), nirvana("tidal", "Nevermind", "Drain You"),
+    nirvana("mpd", "Mine", "Live Forever"), nirvana("tidal", "Nevermind", "Live Forever"),
+    albumOf("tidal", "Nirvana", "Nevermind", 1991), albumOf("qobuz", "Nirvana", "Live at Reading", 2009)) });
+  assert.deepEqual(["Lithium (Live at Reading)", "Polly - Live", "Breed", "Drain You (Remastered 2011)", "Live Forever"].map((k) => y[k]), [undefined, 2009, undefined, 1991, 1991]);
+}));
+
+test("years: with want.versions a live version doesn't take the studio year, only that of its own recording's copies", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const items = [
+    songOf("mpd", "Nirvana", "Mine", { title: "Polly (Live)" }), songOf("tidal", "Nirvana", "Nevermind", { title: "Polly" }),
+    songOf("mpd", "Nirvana", "Mine", { title: "Lithium (Live)" }), songOf("qobuz", "Nirvana", "Live at Reading", { title: "Lithium - Live" }), songOf("tidal", "Nirvana", "Nevermind", { title: "Lithium" }),
+    albumOf("tidal", "Nirvana", "Nevermind", 1991), albumOf("qobuz", "Nirvana", "Live at Reading", 2009),
+  ];
+  env.stepScript.plan = { status: 200, body: { ...PLAN, want: { artists: ["Nirvana"], versions: true } } };
+  const y = await yearsFor(env, { "jazz one": answer(...items) });
+  assert.deepEqual([y["Polly (Live)"], y.Polly, y["Lithium (Live)"], y.Lithium], [undefined, 1991, 2009, 1991]);
+}));
+
+test("years: they never cost a candidate, and the request stays within its cap", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const results = (year) => Object.fromEntries(PLAN.queries.map((q, k) => [q.q, answer(...Array.from({ length: 25 }, (_, i) =>
+    ({ ...songOf("qobuz", `Artist ${k}`, "Album"), title: `${k} ${i} ${"漢".repeat(60)}`, uri: `qobuz://song/${k}${i}` })), albumOf("qobuz", `Artist ${k}`, "Album", year))]));
+  const bytes = () => Buffer.byteLength(JSON.stringify(env.steps[1].body));
+  const without = Object.keys(await yearsFor(env, results(undefined))), before = bytes();
+  const years = await yearsFor(env, results(1994));
+  assert.ok(without.length < 100, "the cap was reached");
+  assert.deepEqual(Object.keys(years), without);
+  const dated = Object.values(years).filter((y) => y === 1994).length;
+  assert.equal(dated, Math.min(without.length, Math.floor((20480 - 1024 - before) / 9)));
+  assert.ok(dated > 0 && bytes() <= 20480 - 1024, `${dated} ${bytes()}`);
+}));
+
+// ── artist queries ────────────────────────────────────────────────────────────
+
+/** What the Build of a plan with these queries found: the candidates' artists, the albums opened, the searches. */
+async function gathered(env, queries, results) {
+  env.stepScript.plan = { status: 200, body: { title: "x", queries } };
+  await yearsFor(env, results);
+  return { artists: env.steps[1].body.candidates.map((c) => c.a), albums: env.v.browses.slice(1), searches: env.v.searches.length };
+}
+const by = (artist, n) => Array.from({ length: n }, () => songOf("qobuz", artist, "Album"));
+
+test("artist queries: only that artist's songs, and only an album of theirs is opened; a genre query as before", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const wrong = albumOf("qobuz", "Lamb of God", "Ashes"), right = albumOf("qobuz", "Lamb", "Fear of Fours");
+  const results = {
+    Lamb: answer(wrong, right, ...by("Lamb of God", 28), ...by("Lamb", 5)), // theirs come after the 25 a query keeps
+    [`browse:${wrong.uri}`]: answer(...by("Lamb of God", 3)), [`browse:${right.uri}`]: answer(...by("Lamb", 2), ...by("Various", 1)),
+  };
+  const a = await gathered(env, [{ q: "Lamb", kind: "artist" }], results);
+  assert.deepEqual([a.artists, a.albums, a.searches], [Array(7).fill("Lamb"), [right.uri], 1]);
+  const g = await gathered(env, [{ q: "Lamb", kind: "genre" }], results);
+  assert.deepEqual([g.artists, g.albums], [Array(25).fill("Lamb of God"), [wrong.uri]]);
+}));
+
+test("artist queries: no album of someone else is opened when the search has 5 of the artist's songs", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const x = await gathered(env, [{ q: "Zed Bias", kind: "artist" }], { "Zed Bias": answer(albumOf("qobuz", "Various Artists", "UK Garage"), ...by("Zed", 5), ...by("Zed Bias", 5)) });
+  assert.deepEqual([x.artists, x.albums], [Array(5).fill("Zed Bias"), []]);
+}));
+
+test("artist queries: with fewer than 5 different songs of the artist, everything is kept as for any query", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const other = albumOf("qobuz", "Various Artists", "UK Garage"), copy = { title: "Neighbourhood" };
+  const songs = [...by("Zed Bias", 3), songOf("qobuz", "Zed Bias", "A", copy), songOf("tidal", "Zed Bias", "A", copy), ...by("Alice In Chains", 3)];
+  const results = { "Zed Bias": answer(other, ...songs), [`browse:${other.uri}`]: answer(...by("Wookie", 2)) };
+  const a = await gathered(env, [{ q: "Zed Bias", kind: "artist" }], results);
+  assert.deepEqual(a, await gathered(env, [{ q: "Zed Bias", kind: "genre" }], results));
+  assert.deepEqual([a.artists.length, a.albums], [9, [other.uri]]);
+}));
+
+test("artist queries: 25 different songs, whatever copies they have; the pick request keeps its own limits", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const twice = (artist, n) => Array.from({ length: n }, (_, i) => ["qobuz", "tidal"].map((s) => songOf(s, artist, "A", { title: `${artist} ${i}` }))).flat();
+  const x = await gathered(env, [{ q: "Queen", kind: "artist" }], { Queen: answer(...twice("Queen", 30)) });
+  assert.equal(x.artists.length, 25);
+  const names = Array.from({ length: 10 }, (_, i) => `Artist ${i}`);
+  const y = await gathered(env, names.map((q) => ({ q, kind: "artist" })), Object.fromEntries(names.map((q) => [q, answer(...twice(q, 30))])));
+  assert.ok(y.artists.length <= 200 && Buffer.byteLength(JSON.stringify(env.steps[1].body)) <= 20480 - 1024);
+  assert.deepEqual(names.map((a) => y.artists.filter((b) => b === a).length), Array(10).fill(20), "ten artists, in turn");
+  const mixed = await gathered(env, [...names.slice(0, 4).map((q) => ({ q, kind: "artist" })), { q: "rock", kind: "genre" }], { ...Object.fromEntries(names.map((q) => [q, answer(...twice(q, 30))])), rock: answer(...by("Other", 25)) });
+  assert.deepEqual([mixed.artists.length, mixed.artists.filter((a) => a === "Other").length], [125, 25]);
+  const crowded = await gathered(env, [...names.slice(0, 8).map((q) => ({ q, kind: "artist" })), ...["rock", "pop"].map((q) => ({ q, kind: "genre" }))],
+    { ...Object.fromEntries(names.map((q) => [q, answer(...twice(q, 30))])), rock: answer(...by("Rock", 25)), pop: answer(...by("Pop", 25)) });
+  assert.deepEqual(["Rock", "Pop"].map((g) => crowded.artists.filter((a) => a === g).length), [25, 25], "the artists leave the other queries their songs");
+  // with want.versions each recording is a song
+  env.stepScript.plan = { status: 200, body: { title: "x", queries: [{ q: "Queen", kind: "artist" }], want: { artists: ["Queen"], versions: true } } };
+  await yearsFor(env, { Queen: answer(...["Live", "Demo", "Remix", "Acoustic", "Live at Wembley"].map((v) => songOf("qobuz", "Queen", "A", { title: `Innuendo (${v})` })), ...by("ABBA", 3)) });
+  assert.deepEqual(env.steps[1].body.candidates.map((c) => c.a), Array(5).fill("Queen"));
+}));
+
+test("artist queries: eight artists with long Cyrillic titles all fit the pick request, with their years", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const names = ["Кино", "Аквариум", "Алиса", "Сплин", "Мумий Тролль", "Наутилус Помпилиус", "Земфира", "Машина Времени"], album = "Лучшие песни разных лет";
+  const results = Object.fromEntries(names.map((a, k) => [a, answer(...Array.from({ length: 30 }, (_, i) =>
+    songOf("qobuz", a, album, { title: `${i} Последний герой нашего времени и его песни` })), albumOf("qobuz", a, album, 1985 + k))]));
+  await gathered(env, names.map((q) => ({ q, kind: "artist" })), results);
+  const rows = env.steps[1].body.candidates;
+  assert.ok(names.every((a) => rows.filter((c) => c.a === a).length >= 12), rows.length);
+  assert.deepEqual(rows.filter((c) => c.y !== 1985 + names.indexOf(c.a)), []);
+}));
+
+test("artist queries: the same Build again, its songs still queued: what the search left out comes back when fewer than 5 are left", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const results = { Queen: answer(...by("Queen", 9), ...by("ABBA", 12)) }, plan = [{ q: "Queen", kind: "artist" }];
+  assert.deepEqual((await gathered(env, plan, results)).artists, Array(9).fill("Queen"));
+  env.v.queue.push(...results.Queen.navigation.lists[0].items.slice(0, 4).map(queuedAs));
+  assert.deepEqual((await gathered(env, plan, results)).artists, Array(5).fill("Queen"), "5 left: only theirs");
+  env.v.queue.push(...results.Queen.navigation.lists[0].items.slice(4, 7).map(queuedAs));
+  assert.deepEqual((await gathered(env, plan, results)).artists, [...Array(2).fill("Queen"), ...Array(12).fill("ABBA")], "2 left: theirs first");
+  // more than 25 of theirs: the ones over the limit come back before anyone else's
+  const many = { Queen: answer(...by("Queen", 31), ...by("ABBA", 3)) };
+  env.v.queue.push(...many.Queen.navigation.lists[0].items.slice(0, 25).map(queuedAs));
+  assert.deepEqual((await gathered(env, plan, many)).artists.slice(0, 6), Array(6).fill("Queen"));
+}));
+
+test("artist queries: with fewer than 5 of the artist's songs in the search, the first album is the one opened, as for any query", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const compilation = albumOf("qobuz", "Various Artists", "UK Garage"), theirs = albumOf("qobuz", "Zed Bias", "Gone");
+  const results = (n) => ({ "Zed Bias": answer(compilation, theirs, ...by("Zed Bias", n)), [`browse:${compilation.uri}`]: answer(...by("Wookie", 4)), [`browse:${theirs.uri}`]: answer() });
+  const x = await gathered(env, [{ q: "Zed Bias", kind: "artist" }], results(4));
+  assert.deepEqual([x.artists, x.albums], [[...Array(4).fill("Zed Bias"), ...Array(4).fill("Wookie")], [compilation.uri]]);
+  assert.deepEqual((await gathered(env, [{ q: "Zed Bias", kind: "artist" }], results(5))).albums, [theirs.uri]);
+}));
+
+test("artist queries: queued songs don't use up an artist's places", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const names = ["A one", "B two", "C three"], results = Object.fromEntries(names.map((a) => [a, answer(...by(a, 40))]));
+  env.v.queue.push(...results["A one"].navigation.lists[0].items.slice(0, 30).map(queuedAs));
+  const x = await gathered(env, names.map((q) => ({ q, kind: "artist" })), results);
+  assert.deepEqual(names.map((a) => x.artists.filter((b) => b === a).length), [10, 25, 25]);
+}));
+
+test("artist queries: a huge answer is held to the pool's bounds", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const item = (artist, i, service = "qobuz") => ({ type: "song", service, title: `${artist} ${i}`, artist, album: `Album ${i}`, uri: `${service}://song/${artist.length}${i}` });
+  const many = { navigation: { lists: Array.from({ length: 3000 }, (_, i) => ({ items: [item("Queen", i), item("Queen", i, "tidal"), item("Somebody", i)] })) } };
+  let pool;
+  const fill = env.ai.constructor.prototype._gatherQuery;
+  env.ai._gatherQuery = function (job, p, ...more) { pool = p; return fill.call(this, job, p, ...more); };
+  await gathered(env, ["Queen", "queen live", "queen best"].map((q) => ({ q, kind: "artist" })), { Queen: many, "queen live": many, "queen best": many });
+  assert.ok([...pool.lists, ...pool.others].every((l) => l.length <= 25) && pool.songs.size <= 2 * 3 * 25 && pool.tracks.size <= 2 * pool.songs.size, `${pool.songs.size} ${pool.tracks.size}`);
+}));
+
+test("artist queries: a search with fewer than 5 songs of its artist keeps the others' too, also in a plan with enough songs", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const x = await gathered(env, ["坂本龍一", "Queen"].map((q) => ({ q, kind: "artist" })), { 坂本龍一: answer(...by("坂本龍一", 4), ...by("Ryuichi Sakamoto", 9)), Queen: answer(...by("Queen", 5), ...by("ABBA", 9)) });
+  assert.deepEqual(["坂本龍一", "Ryuichi Sakamoto", "Queen", "ABBA"].map((a) => x.artists.filter((b) => b === a).length), [4, 9, 5, 0]);
+}));
+
+test("artist queries: one track listed under two titles is offered once, whatever copies the titles have", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const local = songOf("mpd", "Queen", "Mine", { title: "One" });
+  await gathered(env, [{ q: "Queen", kind: "artist" }], { Queen: answer(local, songOf("tidal", "Queen", "A", { title: "Two" }), { ...local, title: "Two" }, ...by("Queen", 5)) });
+  assert.deepEqual(env.steps[1].body.candidates.map((c) => c.t).slice(0, 2), ["One", "Two"]);
+  const r = env.ai.job.items.map((c) => `${c.service} ${c.uri}`);
+  assert.equal(new Set(r).size, r.length, r.join());
+}));
+
+test("artist queries: the copy kept for an artist credits them; the service counts among those that do", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const copy = (service, artist, i) => songOf(service, artist, "A", { title: `Song ${i}` }), five = (service, artist) => Array.from({ length: 5 }, (_, i) => copy(service, artist, i));
+  const by = async (queries, results) => { await gathered(env, queries.map((q) => ({ q, kind: "artist" })), results); return env.steps[1].body.candidates.map((c) => c.a); };
+  const guest = "Jay-Z feat. Beyoncé";
+  assert.deepEqual(await by(["Beyonce"], { Beyonce: answer(...five("tidal", guest), ...five("mpd", "Jay-Z"), ...five("qobuz", guest)) }), Array(5).fill(guest));
+  assert.deepEqual([...new Set(env.ai.job.items.map((c) => c.service))], ["qobuz"]);
+  // Her copy takes the place of the one his search found first.
+  assert.deepEqual(await by(["Jay-Z", "Beyonce"], { "Jay-Z": answer(...five("mpd", "Jay-Z")), Beyonce: answer(...five("tidal", guest)) }), Array(5).fill(guest));
+}));
+
+test("a title's search keeps its songs when eight artists' long ones fill the request", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const names = Array.from({ length: 8 }, (_, i) => `${i} ${"漢".repeat(50)}`), long = (a) => Array.from({ length: 25 }, (_, i) => songOf("qobuz", a, "漢".repeat(60), { title: `${i} ${"漢".repeat(70)}` }));
+  const x = await gathered(env, [...names.map((q) => ({ q, kind: "artist" })), { q: "Hallelujah", kind: "track" }], { ...Object.fromEntries(names.map((a) => [a, answer(...long(a))])), Hallelujah: answer(...by("Singer", 9)) });
+  assert.ok(x.artists.length < 9 * 9, "the byte cap was reached");
+  assert.ok(x.artists.filter((a) => a === "Singer").length >= 3 && names.every((a) => x.artists.includes(a)), x.artists.join());
+}));
+
+test("artist queries: an artist the player writes in another script has songs in the request, whatever fills it", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const utada = { q: "Hikaru Utada", kind: "artist" }, hers = answer(...by("宇多田ヒカル", 9));
+  const many = async (kind, n, artist, songs) => {
+    const names = Array.from({ length: n }, (_, i) => artist(i));
+    return gathered(env, [...names.map((q) => ({ q, kind })), utada], { ...Object.fromEntries(names.map((a) => [a, answer(...songs(a))])), "Hikaru Utada": hers });
+  };
+  const bytes = await many("artist", 8, (i) => `${i} ${"漢".repeat(50)}`, (a) => Array.from({ length: 25 }, (_, i) => songOf("qobuz", a, "漢".repeat(60), { title: `${i} ${"漢".repeat(70)}` })));
+  const rows = await many("track", 9, (i) => `Title ${i}`, (a) => by(a, 25));
+  assert.ok(bytes.artists.length < 88 && rows.artists.length === 200, `the caps were reached: ${bytes.artists.length} ${rows.artists.length}`);
+  for (const x of [bytes, rows]) assert.ok(x.artists.filter((a) => a === "宇多田ヒカル").length >= 3, x.artists.join());
+}));
+
+test("a player read ends at its deadline though the answer keeps coming; the timer goes with the read", async () => {
+  const http = require("node:http"), real = { get: http.get, set: globalThis.setTimeout, clear: globalThis.clearTimeout };
+  let dropped;
+  const timers = new Map(), server = http.createServer((req, res) => {
+    if (req.url === "/503") { res.statusCode = 503; dropped = new Promise((ok) => res.on("close", () => ok("dropped"))); }
+    res.write(" ");
+    if (req.url === "/ok") res.end("{}");
+  });
+  await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
+  try {
+    http.get = (o, fn) => real.get({ ...o, port: server.address().port }, fn);
+    globalThis.setTimeout = (fn, ms, ...a) => { const t = real.set(fn, ms, ...a); if (ms === 20000) timers.set(t, fn); return t; };
+    globalThis.clearTimeout = (t) => { timers.delete(t); real.clear(t); };
+    assert.deepEqual(await localGet("/ok"), {});
+    assert.equal(timers.size, 0);
+    await assert.rejects(localGet("/503"), /HTTP 503/);
+    assert.equal(await Promise.race([dropped, new Promise((ok) => real.set(ok, 2000, "still read"))]), "dropped");
+    const slow = localGet("/slow");
+    await new Promise((ok) => real.set(ok, 100));
+    [...timers.values()][0]();
+    await assert.rejects(slow, /timeout/);
+    assert.equal(timers.size, 0);
+  } finally {
+    http.get = real.get;
+    globalThis.setTimeout = real.set;
+    globalThis.clearTimeout = real.clear;
+    server.closeAllConnections();
+    server.close();
+  }
+});
+
+// What the live plugin (888058b) and this one send for the same plan, answers, queue and failing albums.
+// left out = the live candidates only a search with 5 or more songs of its artist found, by someone else: the filter's point.
+test("against the live plugin: 5 candidates there are 5 here; none missing up to 3 x count but the ones left out; every artist with a song left has one", async (t) => {
+  let live;
+  try {
+    live = execFileSync("git", ["-C", fileURLToPath(new URL("../..", import.meta.url)), "show", "888058b:plugin/ai-radio.js"], { encoding: "utf8", maxBuffer: 1 << 24, stdio: ["ignore", "pipe", "ignore"] });
+  } catch {
+    return t.skip("888058b is not in this clone");
+  }
+  const old = { exports: {} };
+  new Function("module", "exports", "require", live)(old, old.exports, createRequire(import.meta.url));
+  let seed = 7;
+  const rnd = (n) => { // mulberry32
+    let x = (seed = (seed + 0x6d2b79f5) | 0);
+    x = Math.imul(x ^ (x >>> 15), x | 1);
+    x ^= x + Math.imul(x ^ (x >>> 7), x | 61);
+    return Math.floor((((x ^ (x >>> 14)) >>> 0) / 4294967296) * n);
+  };
+  const ARTISTS = ["Lamb", "Lamb of God", "Queen", "Queen Latifah", "Zed Bias", "Кино", "Tyler, The Creator"];
+  const candidates = async (AiRadio, { queries, answers, albums, queue, want }) => {
+    let body = null, pool = null;
+    const opened = [];
+    const ai = new AiRadio({ tunnelUid: 0, volumioGid: 0, volumio: { readState: () => ({ queue, position: 0, status: "stop", service: "" }), search: async (q) => answers[q],
+      browse: async (uri) => { if (uri && !albums[uri]) throw new Error("down"); if (uri) opened.push(uri); return uri ? albums[uri] : {}; } },
+    postStep: async (b) => (b.stage === "plan" ? { status: 200, body: { title: "x", queries, want } } : ((body = structuredClone(b)), { status: 503, body: {} })) });
+    ai._gate = () => ({ token: "", iss: "" });
+    const job = (ai.job = { id: "x", phase: "planning", prompt: "x", count: 10, seed: null, error: null });
+    const gather = ai._gatherQuery;
+    ai._gatherQuery = function (j, p, ...more) { pool = p; return gather.call(this, j, p, ...more); };
+    await ai._runJob(job);
+    return { rows: body?.candidates ?? [], pool, opened };
+  };
+  let builds = 0, rescued = 0;
+  for (let round = 0; round < 1500; round++) {
+    let n = 0;
+    const songs = [], pick = (k) => Array.from({ length: rnd(k) }, () => {
+      if (songs.length && rnd(4) === 0) return songs[rnd(songs.length)];
+      const service = ["mpd", "qobuz", "tidal"][rnd(3)], id = ++n, it = { type: "song", service, title: `${"Песня ".repeat(rnd(12))}Song ${rnd(200)}`, artist: ARTISTS[rnd(ARTISTS.length)], album: `Album ${rnd(5)}`, uri: service === "mpd" ? `music-library/${id}.flac` : `${service}://song/${id}` };
+      songs.push(it);
+      return it;
+    });
+    const queries = ARTISTS.slice(0, rnd(2) ? 1 : ARTISTS.length).map((q) => ({ q, kind: rnd(5) ? "artist" : "genre" })), albums = {}, answers = {};
+    for (const { q } of queries) {
+      const found = Array.from({ length: rnd(3) }, () => { const a = albumOf("qobuz", rnd(2) ? q : "Various Artists", `Album ${rnd(5)}`, 1990 + rnd(9)); if (rnd(2)) albums[a.uri] = answer(...pick(12)); return a; });
+      answers[q] = answer(...found, ...pick([4, 12, 150][rnd(3)]));
+    }
+    const share = rnd(10), queue = songs.filter(() => rnd(10) < share).map(queuedAs), at = { queries, answers, albums, queue, want: { artists: [], versions: rnd(4) === 0, like: [] } };
+    const { rows: before } = await candidates(old.exports.AiRadio, at), { rows: now, pool, opened } = await candidates(AiRadio, at);
+    // What each search and the albums opened here gave; a title is only ever one song.
+    const id = (c) => `${c.a ?? c.artist}|${(c.t ?? c.title).trim()}`, kept = new Set();
+    queries.forEach(({ q, kind }, i) => {
+      const filtered = kind === "artist" && pool.lists[i].length >= 5;
+      for (const it of answers[q].navigation.lists[0].items) if (it.type === "song" && (!filtered || it.artist === q)) kept.add(id(it));
+    });
+    const due = Math.min(30, before.filter((c) => kept.has(id(c))).length);
+    assert.ok(now.length >= due, JSON.stringify({ round, due, before: before.length, now: now.length, opened }));
+    const shown = JSON.stringify({ round, before: before.length, now: now.length });
+    if (before.length >= 5) { builds++; assert.ok(now.length >= 5, shown); } else if (now.length >= 5) rescued++;
+    if (now.length >= 5) for (const { q, kind } of queries) {
+      const left = answers[q].navigation.lists[0].items.some((it) => it.type === "song" && it.artist === q && !queue.some((x) => x.artist === it.artist && x.title === it.title || x.uri === queuedAs(it).uri));
+      if (kind === "artist" && left) assert.ok(now.some((c) => c.a === q), `${q} ${shown}`);
+    }
+  }
+  assert.ok(builds > 700, `${builds} ${rescued}`);
+});
+
+test("artist queries: which credits are the artist's", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  for (const [q, yes, no] of [
+    ["DJ EZ", ["DJ EZ", "dj ez & MC Kie", "Wookie (feat. DJ EZ)", "DJ EZ x Wookie"], ["Rob Base & DJ EZ Rock", "EZ"]],
+    ["Lamb", ["Lamb", "Wookie feat. Lamb", "Wookie, Lamb"], ["Lamb of God", "Annabel Lamb"]],
+    ["Queen", ["Queen", "The Queen", "Queen + Adam Lambert", "Queen/David Bowie"], ["Queens of the Stone Age", "Queen Latifah"]],
+    ["Florence and the Machine", ["Florence + The Machine", "Calvin Harris vs. Florence & The Machine"], ["Florence Welch", "Machine Head"]],
+    ["AC/DC", ["AC/DC", "ACDC"], ["AC", "DC Talk"]],
+    ["Tyler, The Creator", ["Tyler The Creator", "Kali Uchis & Tyler, The Creator"], ["Tyler", "The Creator"]],
+    ["Tyler The Creator", ["Tyler, The Creator"], ["Bonnie Tyler"]],
+    ["!!!", ["!!!"], ["Bang!", "???"]],
+    ["Beyonce", ["Beyoncé", "JAY-Z & Beyoncé"], ["Beyond"]],
+    ["Bill Evans", ["Bill Evans Trio", "Tony Bennett and Bill Evans"], ["Bill Evans Smith", "Gil Evans"]],
+    ["The Jimi Hendrix Experience", ["Jimi Hendrix"], ["Jimi Goodwin"]],
+    ["Earth, Wind & Fire", ["Earth, Wind and Fire", "Earth, Wind & Fire, The Emotions"], ["Fire"]],
+    ["周杰倫", ["周杰倫", "周杰倫 (Jay Chou)"], ["Jay Chou"]],
+  ]) {
+    const x = await gathered(env, [{ q, kind: "artist" }], { [q]: answer(...[...no, ...yes].flatMap((a) => by(a, 5))) });
+    assert.deepEqual(x.artists, yes.flatMap((a) => Array(5).fill(a)), q);
+  }
 }));
 
 test("plan queries: Hindi and Thai (combining marks) are searched; one that starts with a mark, or is only marks, is not", withEnv(async (env) => {
@@ -1420,7 +1881,7 @@ test("R3-P13: the queue gets the full metadata — a second build doesn't re-add
   let { job, ready } = await readyJob(env);
   assert.ok(env.ai.job.items.some((c) => c.uri === item.uri), "picked in the first build");
   assert.ok((await env.send("place", { jobId: job.id, jobToken: job.token, choice: "append", stateToken: ready.stateToken })).ok);
-  const queued = env.v.queue.find((q) => q.uri === item.uri);
+  const queued = env.v.queue.find((q) => q.uri === queuedAs(item).uri);
   assert.equal(queued.title, long, "queued with the full title");
   env.steps.length = 0;
   ({ job, ready } = await readyJob(env));
@@ -1713,6 +2174,173 @@ test("X-15: a > 256-unit title is shown clipped in status and sent to the model 
   assert.notEqual(r.ok.job.error, "seed_changed", JSON.stringify(r.ok.job));
   await flush();
   assert.deepEqual(env.steps[0].body.seed, { title: seed.title, artist: seed.artist, album: seed.album });
+}));
+
+// ── first live session (2026-12-23): local files come back from the queue as mnt/…; spread order ──
+
+const korn = (n, o = {}) => ({ type: "song", service: "mpd", title: `Korn Song ${n}`, artist: "Korn", album: "Korn", uri: `music-library/NAS/NAS/Music/Korn - Korn (Qobuz)/Korn - ${n} (Album Version).flac`, ...o });
+const stream = (n, o = {}) => ({ type: "song", service: "qobuz", title: `Stream Song ${n}`, artist: `Stream Artist ${n}`, album: `Stream Album ${n}`, uri: `qobuz://song/${1000 + n}`, ...o });
+const range = (n, f) => Array.from({ length: n }, (_, i) => f(i + 1));
+
+/** The next builds find exactly these songs, and the model picks them in this order. */
+function onlyFinds(env, items) {
+  env.stepScript.plan = { status: 200, body: { title: "x", queries: [{ q: "only", kind: "genre" }] } };
+  env.v.results.only = { navigation: { lists: [{ items }] } };
+}
+
+const append = (env, job, ready) => env.send("place", { jobId: job.id, jobToken: job.token, choice: "append", stateToken: ready.stateToken });
+
+/** append, with the 5 s confirmation wait run out when the queue doesn't show every track. */
+async function appendAndWait(env, job, ready) {
+  const p = append(env, job, ready);
+  await flush();
+  await env.advance(5000);
+  return p;
+}
+
+for (const [name, items] of [["10 local", range(10, korn)], ["7 streaming + 3 local", [...range(7, stream), ...range(3, korn)]]]) {
+  test(`local URIs: ${name} picks -> added 10; a second Add adds nothing, and the next build finds none of them new`, withEnv(async (env) => {
+    env.start();
+    await env.consent();
+    onlyFinds(env, items);
+    const { job, ready } = await env.ready();
+    const r = await appendAndWait(env, job, ready);
+    assert.equal(r.ok?.job.added, 10, JSON.stringify(r));
+    assert.ok(!env.logs.some((l) => l.includes("unresolved")), env.logs.join("\n"));
+    assert.equal((await append(env, job, ready)).err, "already_placed");
+    await env.build();
+    await flush();
+    assert.equal((await env.status()).job.error, "not_enough_matches");
+    assert.equal(env.v.added.length, 1);
+  }));
+}
+
+test("local URIs: a track Volumio can't load (404) is still not counted -> 9 of 10", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  onlyFinds(env, [...range(7, stream), ...range(3, korn)]);
+  const { job, ready } = await env.ready();
+  env.volumio.addQueueItems = (items) => { env.v.queue.push(...items.filter((it) => it.uri !== stream(4).uri).map(queuedAs)); return Promise.resolve(); };
+  const r = await appendAndWait(env, job, ready);
+  assert.equal(r.ok?.job.added, 9, JSON.stringify(r));
+  assert.ok(env.logs.some((l) => /ai-build unresolved .* n=1$/.test(l)), env.logs.join("\n"));
+}));
+
+test("local URIs: the tracks land after 'Couldn't add the tracks' -> neither a second Add nor a new build adds them again, whatever title the queue shows", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  onlyFinds(env, range(10, korn));
+  const { job, ready } = await env.ready();
+  let late;
+  let calls = 0;
+  env.volumio.addQueueItems = (items) => { calls++; late = items; return Promise.resolve(); };
+  assert.equal((await appendAndWait(env, job, ready)).err, "queue_failed");
+  env.v.queue.push(...late.map((it, i) => ({ ...queuedAs(it), title: `${i + 1} - ${it.title}` })));
+  assert.equal((await append(env, job, ready)).err, "job_not_found");
+  await env.build();
+  await flush();
+  assert.equal((await env.status()).job.error, "not_enough_matches");
+  assert.equal(calls, 1);
+}));
+
+test("local URIs: a file queued as mnt/… is not offered, not picked and not added again; the same title in another folder is another file", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const inQueue = (n) => queuedAs(korn(n, { title: `Queue Title ${n}` }));
+  const uris = (list) => list.map((c) => c.uri);
+  const files = [
+    ...range(8, korn),
+    korn(9, { uri: "music-library/USB/stick/a.flac" }),
+    korn(10, { uri: "music-library/INTERNAL/a.flac" }),
+  ];
+  onlyFinds(env, files);
+  // queued before the search: one of the files, and files that only look like the last two
+  env.v.queue.push(inQueue(1), { ...inQueue(9), uri: "mnt/NAS/stick/a.flac" }, { ...inQueue(10), uri: "mnt/INTERNAL/mnt/a.flac" }, { ...inQueue(10), uri: "mnt/INTERNAL/a.flac", service: "other" });
+  // queued while the model answers
+  env.stepScript.pick = (body) => {
+    env.v.queue.push(inQueue(2));
+    return { status: 200, body: { picks: body.candidates.map((c) => c.id) } };
+  };
+  const { job } = await env.ready();
+  assert.deepEqual(env.steps[1].body.candidates.map((c) => c.t), files.slice(1).map((c) => c.title));
+  assert.deepEqual(uris(env.ai.job.items), uris(files.slice(2)));
+  // queued before Add
+  env.v.queue.push(inQueue(3));
+  const { ready } = (await env.status()).job;
+  assert.equal((await append(env, job, ready)).err, "state_changed");
+  assert.equal((await append(env, job, (await env.status()).job.ready)).ok?.job.added, 7);
+  assert.deepEqual(uris(env.v.added[0]), uris(files.slice(3)));
+}));
+
+test("local URIs: two files with one title in different folders are counted apart", withEnv(async (env) => {
+  env.start();
+  const a = korn(1, { uri: "music-library/NAS/A/song.flac" });
+  const b = korn(1, { uri: "music-library/NAS/B/song.flac" });
+  env.v.queue.push(queuedAs(a));
+  const before = env.v.queue.slice(0, -1);
+  const done = env.ai._confirmPlacement([a, b], before, Promise.resolve());
+  await env.advance(5000);
+  assert.equal((await done).confirmed, 1, "B is not in the queue");
+}));
+
+test("local URIs: with music-library/ or mnt/ again further down the path, the queue's mnt/ form is another file", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const nested = ["music-library/a.flac", "mnt/a.flac", "NAS/music-library/a.flac", "NAS/mnt/a.flac", "NAS/old-mnt/a.flac"];
+  const files = nested.map((rest, i) => korn(i + 1, { uri: `music-library/${rest}` }));
+  onlyFinds(env, [...files, ...range(5, stream)]);
+  // the same rest of the path under mnt/, and a file queued under exactly its own URI
+  env.v.queue.push(...files.map((f, i) => ({ ...queuedAs(f), title: `Queue Title ${i}` })), { ...files[4], title: "Queue Title" });
+  await env.ready();
+  assert.deepEqual(env.ai.job.items.filter((c) => c.service === "mpd").map((c) => c.uri), files.slice(0, 4).map((f) => f.uri));
+}));
+
+// a pick is its artist's letter and its album title's number (no number: no album tag)
+const lettered = (picks) => picks.split(" ").map((p, i) => stream(i + 1, { artist: `Artist ${p[0]}`, album: p[1] ? `Album ${p[1]}` : "" }));
+const label = (c) => c.artist.slice(-1) + c.album.slice(6);
+for (const [name, picks, placed] of [
+  ["an even mix", "A1 A1 A1 B1 B1 B1 C1 C1 C1 D1", "A1 B1 A1 B1 A1 C1 B1 C1 D1 C1"],
+  ["one dominant artist", "A1 A2 A3 A4 A5 A6 A7 B1 C1 D1", "A1 A2 B1 A3 A4 C1 A5 A6 D1 A7"],
+  ["one artist, several albums", "A1 A1 A1 A2 A2 A3", "A1 A2 A1 A2 A1 A3"],
+  ["one artist, one album", "A1 A1 A1 A1 A1 A1", "A1 A1 A1 A1 A1 A1"],
+  ["one artist, no album tags", "A A A A A A", "A A A A A A"],
+  ["already spread", "B1 A1 C1 A2 B2 D1", "B1 A1 C1 A2 B2 D1"],
+  ["already spread, starting with two artists' albums of one title", "A1 B1 C2 A3 D4 B5", "A1 B1 C2 A3 D4 B5"],
+  ["a compilation: one album title, different artists", "A1 B1 C1 D2 E3 F4", "A1 B1 C1 D2 E3 F4"],
+  ["album titles shared across artists", "A1 C3 B2 A2 B1", "A1 C3 B2 A2 B1"],
+]) {
+  test(`spread: ${name}: ${picks} -> ${placed}`, withEnv(async (env) => {
+    env.start();
+    await env.consent();
+    const items = lettered(picks);
+    onlyFinds(env, items);
+    const { job, ready } = await env.ready();
+    // a refused Add leaves the order alone
+    env.v.queue.push({ uri: "tidal://song/1", service: "tidal", title: "Other", artist: "Else" });
+    assert.equal((await append(env, job, ready)).err, "state_changed");
+    assert.equal((await append(env, job, (await env.status()).job.ready)).ok?.job.added, items.length);
+    const added = env.v.added[0];
+    const order = added.map((c) => c.uri);
+    assert.equal(added.map(label).join(" "), placed);
+    assert.equal(order[0], items[0].uri, "the first pick stays first");
+    assert.deepEqual([...order].sort(), items.map((c) => c.uri).sort(), "every pick once");
+    for (const l of new Set(picks.split(" "))) {
+      const of = (list) => list.filter((c) => label(c) === l).map((c) => c.uri);
+      assert.deepEqual(of(added), of(items), `${l} keeps its own order`);
+    }
+  }));
+}
+
+test("spread: a pick queued by someone else after Ready -> the picks left are spread: A B A C A D without B -> A C A D A", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const items = lettered("A B A C A D");
+  onlyFinds(env, items);
+  const { job, ready } = await env.ready();
+  env.v.queue.push(items[1]);
+  assert.equal((await append(env, job, ready)).err, "state_changed");
+  assert.equal((await append(env, job, (await env.status()).job.ready)).ok?.job.added, 5);
+  assert.equal(env.v.added[0].map(label).join(" "), "A C A D A");
 }));
 
 test("X-15: a title that clips to \"\" (controls and spaces only) -> no seed in status", withEnv(async (env) => {

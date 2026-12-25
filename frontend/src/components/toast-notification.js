@@ -113,7 +113,7 @@ class VolumioToastNotification extends LitElement {
   render() {
     return html`
       <div class="toast">
-        <span class="toast-message">${this.message}</span>
+        <span class="toast-message" role="status">${this.message}</span>
         ${this.undoAction
           ? html`<span class="toast-undo" @click=${this._onUndo}>Undo</span>`
           : ""}
