@@ -179,16 +179,38 @@ timed("a connection that dies before its first queue answer is still noticed", a
   assert.notEqual(FakeSocket.last, socket);
 });
 
-timed("no queue answer at all: asked for again when the page wakes", async ({ adapter, says, socket }) => {
+timed("a page that wakes before the first queue answer doesn't ask for the queue twice", async ({ adapter, socket }) => {
   socket.receive("pushState", { status: "stop" });
-  adapter._verifyPending = true; // hidden and back
-  adapter._resume("visibilitychange");
-  socket.listeners.message({ data: "3" });
-  assert.equal(socket.asked("getQueue"), 2);
-  socket.receive("pushQueue", songs(4));
-  assert.equal(says(), "4");
-  adapter._resume("visibilitychange");
-  assert.equal(socket.asked("getQueue"), 2, "known: not again");
+  adapter._resume("pageshow");
+  assert.equal(socket.asked("getQueue"), 1);
+});
+
+timed("a dead connection is noticed at the next ping, also when the player announces a minute (Volumio 4)", async ({ adapter, socket }) => {
+  socket.listeners.message({ data: '0{"sid":"s","pingInterval":25000,"pingTimeout":60000}' });
+  socket.receive("pushQueue", songs(3));
+  adapter._startPingLoop();
+  let pongs = 0;
+  for (let s = 0; s < 120; s++) {
+    mock.timers.tick(1000);
+    for (; pongs < socket.sent.filter((m) => m === "2").length; pongs++) socket.listeners.message({ data: "3" });
+  }
+  assert.equal(FakeSocket.last, socket, "answered: kept");
+  let s = 0;
+  for (; s < 120 && socket.readyState === 1; s++) mock.timers.tick(1000);
+  assert.ok(s <= 38, `after ${s} s`);
+});
+
+timed("a Volumio 4 whose pong is 14 s late keeps its connection; on Volumio 3 5 s stay the limit", async ({ adapter, socket }) => {
+  for (const [pingTimeout, kept] of [[60000, true], [5000, false]]) {
+    socket.listeners.message({ data: `0{"sid":"s","pingInterval":25000,"pingTimeout":${pingTimeout}}` });
+    socket.receive("pushQueue", songs(3));
+    adapter._startPingLoop();
+    const before = socket.sent.filter((m) => m === "2").length;
+    while (socket.sent.filter((m) => m === "2").length === before) mock.timers.tick(1000);
+    for (let s = 0; s < 14; s++) mock.timers.tick(1000);
+    assert.equal(socket.readyState === 1, kept, String(pingTimeout));
+    if (kept) socket.listeners.message({ data: "3" });
+  }
 });
 
 timed("the music service never starts: after 30 s an empty queue is believed", async ({ says, socket }) => {

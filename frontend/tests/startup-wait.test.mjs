@@ -283,6 +283,38 @@ for (const dir of dirs) {
     player.stop();
   });
 
+  test(`${name}: a line that goes silent is noticed`, async () => {
+    const port = await freePort();
+    const player = await volumio(dir, port, 0);
+    await player.says("mpd ready");
+    let cut = false;
+    const ends = [];
+    const line = net.createServer((page) => { // to the player and back, until it is cut without a word
+      const there = net.connect(port, "127.0.0.1");
+      ends.push(page, there);
+      for (const [from, to] of [[page, there], [there, page]]) from.on("data", (d) => { if (!cut) to.write(d); }).on("error", () => {});
+      page.on("close", () => there.destroy());
+    });
+    await new Promise((r) => line.listen(0, "127.0.0.1", r));
+    const adapter = new VolumioAdapter();
+    const arrived = new Promise((r) => adapter.onQueueChange(r));
+    await adapter.connect({ host: "127.0.0.1", port: line.address().port });
+    await arrived;
+    adapter._pingIntervalMs = 18000; // a ping every 16 s instead of every 23, still longer than the wait for a pong
+    adapter._startPingLoop();
+    await pause(17000);
+    assert.ok(adapter._handshakeComplete, "answered: kept");
+    cut = true;
+    const t0 = performance.now();
+    while (adapter._handshakeComplete && performance.now() - t0 < 35000) await pause(50);
+    const noticed = !adapter._handshakeComplete;
+    await adapter.disconnect();
+    for (const end of ends) end.destroy(); // an open one would keep the run from ending
+    line.close();
+    player.stop();
+    assert.ok(noticed, `still connected (the player announces ${adapter._pingTimeoutMs} ms)`);
+  });
+
   test(`${name}: the older client ends it`, { skip: !process.env.LITGUI_OLD_ADAPTER }, async () => {
     const { VolumioAdapter: Old } = await import(pathToFileURL(process.env.LITGUI_OLD_ADAPTER).href);
     const port = await freePort();
