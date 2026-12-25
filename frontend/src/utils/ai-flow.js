@@ -30,7 +30,8 @@ export const PROMPT_MAX = 200;
 export const LENGTHS = [10, 25]; // P1: 10 or 25 tracks (50 returns in P2 as two merged 25-track picks)
 export const DEFAULT_LENGTH = 25;
 export const POLL_MS = 1500;
-const MISSED_POLLS = 5; // status reads that may fail in a row while a playlist is being built
+const MISSED_POLLS = 5; // status reads that may fail in a row while a playlist is being built or looked for
+const LOST_POLLS = 8; // status reads that look for a Build whose answer was lost
 const LATE_POLLS = 20; // how long the open sheet looks for tracks that come after "aren't in the queue yet"
 
 /**
@@ -74,6 +75,8 @@ export const PHASE_COPY = {
 export const COPY = {
   checking: "Couldn't confirm this change was saved. Checking…",
   notApplied: "That change wasn't saved. Try again.",
+  buildLost: "Couldn't confirm the playlist started. Checking…",
+  buildUnknown: "Couldn't check whether the playlist started. Open AI playlists again to see.",
   buildUnconfirmed: "Couldn't confirm the playlist started. Try again.",
   queueChanged: "Your queue changed. Review and choose again.",
   gone: "This playlist is no longer available. Build it again.",
@@ -136,8 +139,14 @@ const APP_COPY = {
   no_internet: "This phone can't reach LitGUI. AI playlists need the internet, also at home.",
 };
 
+/** Said with a 5xx, and meant: asking again gives the same. */
+const DEFINITE = new Set(["ai_not_ready", "plugin_outdated"]);
+
 /** A failure that can pass by itself: the phone changes networks, the server or the player is busy. */
-const canPass = (r) => r.error === "network" || r.error === "no_internet" || r.status === 429 || r.status >= 500;
+const canPass = (r) => (r.status === 0 && r.error !== "not_linked") || r.status === 429 || (r.status >= 500 && !DEFINITE.has(r.error));
+
+/** Did the request get lost on the way, so that the player may have it? "unavailable": the server didn't pass it on. */
+const isLost = (r) => canPass(r) && r.status !== 429 && r.error !== "no_internet" && r.error !== "unavailable";
 
 const NETWORK_COPY = "Couldn't reach LitGUI. Try again in a moment.";
 
@@ -268,7 +277,7 @@ export class AiSession {
     this.message = "";
     this.added = 0;
     this.busy = false;
-    this.pending = null; // {op, expect} while checking an uncertain op
+    this.pending = null; // {op, expect} while checking an uncertain op; with `lost`, the reads left, for a Build without an answer
     this.seed = null;
     this.seedPending = null; // the track a confirmation in flight is for
     this.seedSeq = 0; // bumped by every confirm / uncheck / track change: stale confirmations are dropped
@@ -462,13 +471,12 @@ export class AiSession {
     if (this.closed || r.stale) return;
     if (!r.ok) {
       this._stopPoll();
-      if (this.view === "checking") return this._poll(); // keep checking through a blip
-      if (this.view === "progress" && canPass(r) && this.missedPolls < MISSED_POLLS) {
+      if ((this.view === "progress" || this.view === "checking") && canPass(r) && this.missedPolls < MISSED_POLLS) {
         this.missedPolls++;
         return this._poll(POLL_MS * (this.missedPolls + 1));
       }
       this.missedPolls = 0;
-      this._set({ view: "unavailable", message: r.error === "ai_not_ready" ? COPY.unavailableHere : this._copy(r.error) });
+      this._set({ view: "unavailable", message: this.pending?.lost !== undefined && canPass(r) ? COPY.buildUnknown : this._copy(r.error) });
       return;
     }
     this.missedPolls = 0;
@@ -477,7 +485,13 @@ export class AiSession {
       this._set({ view: "checking", message: COPY.checking });
       return this._poll();
     }
-    if (this.view === "checking" && this.pending) return this._settleUncertain(s);
+    if (this.pending?.lost > 0 && s.gens.epoch === this.pending.expect.epoch && s.gens.jobSeq === this.pending.expect.jobSeq) {
+      // not there, but it can still be on its way
+      this.pending.lost--;
+      this._set({ view: "checking", message: COPY.buildLost });
+      return this._poll();
+    }
+    if (this.pending) return this._settleUncertain(s);
     this._fromStatus(s, r.dropped ? this._copy("seed_changed") : undefined);
   }
 
@@ -533,8 +547,13 @@ export class AiSession {
   }
 
   _settleUncertain(s) {
-    const { op, expect } = this.pending;
+    const { op, expect, lost } = this.pending;
     this.pending = null;
+    if (lost !== undefined && s.gens.epoch === expect.epoch && s.gens.jobSeq > expect.jobSeq) {
+      // It arrived: its job has the next number. It is shown as it is now, or is over already.
+      this.job = { id: `${expect.epoch}:${expect.jobSeq + 1}` };
+      return this._fromStatus(s, COPY.gone);
+    }
     const applied = uncertainApplied(op, expect, s.gens);
     let msg;
     if (op === "build") msg = COPY.buildUnconfirmed;
@@ -617,6 +636,13 @@ export class AiSession {
         return this._poll();
       }
       if (await this._refused(r, "build", fields.expect)) return;
+      if (isLost(r)) {
+        // The player may be building it: look, and never send it again.
+        this.pending = { op: "build", expect: fields.expect, lost: LOST_POLLS };
+        this.missedPolls = 0;
+        this._set({ view: "checking", message: COPY.buildLost });
+        return this._poll();
+      }
       if (r.error === "stale_gen") {
         await this.refresh();
         return this._set({ message: COPY.stale });

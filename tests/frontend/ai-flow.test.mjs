@@ -1041,3 +1041,89 @@ test("Full details: from the phone app the page is asked for without its header"
   assert.equal(consentDetailsUrl("https://preview.litgui.com", true), "https://preview.litgui.com/ai#app");
   assert.equal(consentDetailsUrl("", true), null);
 });
+
+/** A sheet on the form whose next Build loses its answer: `arrives` says whether the player got it. Counts what is sent. */
+async function lostBuild(env, { arrives, reply = () => { throw new Error("lost"); } }) {
+  env.start();
+  const s = await consented(env);
+  const real = s.request;
+  s.sent = [];
+  s.real = async (body) => { s.sent.push(body.op); return real(body); };
+  s.request = async (body) => {
+    if (body.op !== "build") return s.real(body);
+    s.sent.push("build");
+    if (arrives) await real(body);
+    return reply();
+  };
+  await s.build({ prompt: "chill jazz", count: 10, useSeed: false });
+  return s;
+}
+const builds = (s) => s.sent.filter((op) => op === "build").length;
+
+test("a Build whose answer is lost is looked for, not sent again: running, then ready", withEnv(async (env) => {
+  let release;
+  env.stepScript.pick = (body) => new Promise((r) => { release = () => r({ status: 200, body: { picks: body.candidates.slice(0, body.count).map((c) => c.id) } }); });
+  const s = await lostBuild(env, { arrives: true });
+  assert.deepEqual([s.view, s.message, s.busy], ["checking", COPY.buildLost, false]);
+  await s.pump();
+  assert.equal(s.view, "progress");
+  release();
+  await flush();
+  await s.pump();
+  assert.equal(s.view, "ready");
+  assert.equal(builds(s), 1);
+}));
+
+test("a lost Build that is ready by the time the player answers again is shown", withEnv(async (env) => {
+  const s = await lostBuild(env, { arrives: true, reply: () => ({ status: 504, body: { error: "upstream_timeout" } }) });
+  s.request = async () => { throw new Error("no network"); };
+  await s.pump(3);
+  assert.equal(s.view, "checking");
+  s.request = s.real;
+  await s.pump();
+  assert.equal(s.view, "ready");
+  assert.equal(builds(s), 1);
+}));
+
+test("a lost Build the player never got: looked for a while, then the form; it isn't sent by itself", withEnv(async (env) => {
+  const s = await lostBuild(env, { arrives: false });
+  await s.pump(8);
+  assert.equal(s.view, "checking", "it can still be on its way");
+  await s.pump();
+  assert.deepEqual([s.view, s.message, s.timers.length], ["form", COPY.buildUnconfirmed, 0]);
+  assert.equal(builds(s), 1);
+}));
+
+test("a lost Build nobody can ask about: no form while that is unclear; the sheet opened again finds it", withEnv(async (env) => {
+  const s = await lostBuild(env, { arrives: true });
+  s.request = async () => ({ status: 0, body: { error: "no_internet" } });
+  await s.pump(6);
+  assert.deepEqual([s.view, s.message, s.timers.length], ["unavailable", COPY.buildUnknown, 0]);
+  s.close();
+  s.request = s.real;
+  await s.open();
+  assert.equal(s.view, "ready");
+  assert.equal(builds(s), 1);
+}));
+
+test("a Build that was refused, or never left the phone, isn't looked for", withEnv(async (env) => {
+  for (const [status, error] of [[0, "no_internet"], [429, "rate_limited"], [503, "unavailable"], [503, "ai_not_ready"], [502, "plugin_outdated"]]) {
+    const s = await lostBuild(env, { arrives: false, reply: () => ({ status, body: { error } }) });
+    assert.deepEqual([s.view, s.timers.length], ["form", 0], error);
+  }
+}));
+
+test("a definite refusal ends the wait at once with its own line, while building and while checking", async () => {
+  for (const [status, error, line] of [[426, "app_upgrade_required", /Update the LitGUI app/], [503, "ai_not_ready", /aren't available on this player/], [502, "plugin_outdated", /Update the LitGUI plugin/]]) {
+    for (const view of ["progress", "checking"]) {
+      let calls = 0;
+      const s = new AiSession({ inApp: true, request: async () => { calls++; return { status, body: { error } }; }, setTimer: () => 1, clearTimer: () => {} });
+      s.view = view;
+      if (view === "checking") s.pending = { op: "build", expect: {}, lost: 3 };
+      await s.refresh();
+      assert.equal(s.view, "unavailable", `${view} ${error}`);
+      assert.match(s.message, line);
+      assert.deepEqual([calls, s.timer], [1, null]);
+    }
+  }
+});

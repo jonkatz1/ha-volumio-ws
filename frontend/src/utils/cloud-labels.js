@@ -213,8 +213,8 @@ const DEVICE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a
  * AI playlists on the LAN page and in HA: { text, href?, label? } for the sheet. `status`: the player's cloud
  * status, undefined while it is read, null when it can't be.
  * LAN: the link opens this player in the cloud player with the AI sheet open; the account site asks who that is,
- * so it carries only the player's id. HA (`haName`: the player's name there): its status has no id, and comes
- * from the player's unauthenticated LAN reply, so the link is to the dashboard, on LitGUI's own sites only.
+ * so it carries only the player's id. HA (`haName`: the player's name there): its status has no id, so the link is
+ * to the dashboard. Both come from the player's unauthenticated LAN reply: they lead to LitGUI's own sites only.
  */
 export function aiCard(status, haName) {
   const ha = haName !== undefined;
@@ -223,6 +223,7 @@ export function aiCard(status, haName) {
   if (!status || !state || state === "unavailable" || state === "unsupported") {
     return { text: "AI playlists open in the LitGUI cloud player. This player's connection to it isn't running." };
   }
+  if (state === "server_mismatch") return { text: cloudStateLabel(status) }; // its id belongs to the other site
   const pairing = cloudPairingLabel(status);
   if (!isLinked(status) && pairing !== "Paired") {
     if (pairing !== "Not paired") return { text: "This player's connection to LitGUI isn't ready. Try again in a minute." };
@@ -234,7 +235,7 @@ export function aiCard(status, haName) {
   }
   const site = haAccountLink(status.apiBase);
   const pick = `On your LitGUI dashboard, open ${ha ? `“${haName}”` : "this player"}, then AI in its queue.`;
-  if (!site || (ha && !site.trusted)) return { text: pick };
+  if (!site?.trusted) return { text: pick };
   if (ha || !DEVICE_ID.test(status.deviceId || "")) return { text: pick, href: site.href, label: "Open LitGUI dashboard" };
   const query = new URLSearchParams({ device: status.deviceId, path: `/?${AI_PARAM}=1` });
   return {

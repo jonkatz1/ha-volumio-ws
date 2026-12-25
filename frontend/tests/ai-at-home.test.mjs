@@ -25,6 +25,13 @@ test("LAN page: a player that isn't linked, can't say or has odd values gets a l
   assert.match(aiCard(undefined).text, /Checking/);
   assert.match(aiCard(null).text, /isn't running/);
   for (const s of [undefined, null, { state: "idle", deviceId: ID, apiBase: linked.apiBase }, { ...linked, apiBase: "javascript:alert(1)" }, { ...linked, apiBase: "http://preview.litgui.com" }]) assert.equal(aiCard(s).href, undefined);
+  for (const apiBase of ["https://evil.example", "https://litgui.com.evil.example", "https://preview.litgui.dev"]) {
+    for (const deviceId of [ID, ""]) assert.equal(aiCard({ ...linked, apiBase, deviceId }).href, undefined, "only LitGUI's own sites");
+  }
+  for (const card of [aiCard({ ...linked, state: "server_mismatch" }), aiCard({ ...linked, state: "server_mismatch" }, "Den")]) {
+    assert.match(card.text, /set up for a different LitGUI server/);
+    assert.equal(card.href, undefined);
+  }
   assert.equal(aiCard({ ...linked, deviceId: "x&path=//evil.example" }).href, "https://preview.litgui.com/dashboard");
 });
 
