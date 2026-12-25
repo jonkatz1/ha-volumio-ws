@@ -247,6 +247,7 @@ for (const dir of dirs) {
     player.stop();
     await player.exited;
     player = await volumio(dir, port, 2500);
+    while (adapter._handshakeComplete) await pause(10); // the old connection's end can show late on a busy PC
     adapter.reconnectNow();
     while (!adapter._handshakeComplete) await pause(10);
     const [favourites, tidal, found] = await Promise.all([
@@ -256,7 +257,7 @@ for (const dir of dirs) {
     assert.equal(favourites.response.items.length, 3);
     assert.equal(tidal.response.navigation.lists[0].items.length, 3);
     assert.ok(found.response.navigation.isSearchResult);
-    assert.deepEqual(queues, [3, 3], "the queue of each start, never the empty one from before it was read");
+    assert.ok(queues.length >= 2 && queues.every((n) => n === 3), "the queue of each start, never the empty one from before it was read");
     await pause(700); // Volumio looks up the songs after its answer
     assert.ok(!player.out.includes("FATAL"), player.out);
     await adapter.disconnect();

@@ -67,6 +67,7 @@ const MUSIC_EVENTS = new Set([
 const PLAY_EVENTS = new Set(["replaceAndPlay", "playPlaylist"]); // of those held, only the newest is sent
 const START_ASK_MS = 1000;        // "not yet" -> asked again after this
 const START_SILENT_MS = 21000;    // no answer: this Volumio can't say; requests aren't held any longer
+const QUEUE_WAIT_MS = 120000;     // a huge queue on a slow line holds up the pongs behind it: so long at most
 const START_WAIT_MS = 30000;      // a request waits this long at most; it is then not sent
 
 // T70-W (stale state after idle): page resume. A phone that sleeps drops the socket while the page
@@ -1541,7 +1542,7 @@ export class VolumioAdapter {
 
   _onPushQueue(data) {
     const queue = Array.isArray(data) ? data : [];
-    if (!queue.length && !this._queueKnown && !this._started) {
+    if (!queue.length && !this._queueKnown && !this._started && Date.now() - this._openedAt < START_WAIT_MS) {
       // A Volumio that is starting has not read its queue yet: asked again when it has (_endStart).
       this._queueDoubted = true;
       this._resolvePending("getQueue", this._queue);
@@ -1599,6 +1600,10 @@ export class VolumioAdapter {
       return;
     }
     this._startSaidNo = true;
+    if (this._queueDoubted && Date.now() - this._openedAt >= START_WAIT_MS) {
+      this._queueDoubted = false; // MPD may never start: this answer is believed
+      this._send("getQueue");
+    }
     clearTimeout(this._startTimer);
     this._startTimer = setTimeout(() => this._askStarted(), START_ASK_MS);
   }
@@ -1780,12 +1785,18 @@ export class VolumioAdapter {
         // T70-W round 3: a socket already closing gets its native close event (with its code:
         // 4401 / 4503) — let that handler process it rather than detach the socket here.
         if (this._ws && this._ws.readyState >= WS_CLOSING) return;
+        if (this._awaitsQueue()) return; // the next ping looks again
         console.warn(
           `[volumio-adapter] PONG timeout (${this._pingTimeoutMs}ms) — connection lost`
         );
         this._handleConnectionLost();
       }, this._pingTimeoutMs);
     }, intervalMs);
+  }
+
+  /** The first queue answer of this connection can still be on its way. */
+  _awaitsQueue() {
+    return !this._queueKnown && !this._queueDoubted && Date.now() - this._openedAt < QUEUE_WAIT_MS;
   }
 
   /** Round 4: one EIO ping, numbered (see _pingSeq). */
@@ -2044,6 +2055,8 @@ export class VolumioAdapter {
       this.reconnectNow();
       return;
     }
+    // Only focused, never hidden: nothing was missed, and the probe's pong would wait for the queue.
+    if (reason === "focus" && !this._verifyPending && this._awaitsQueue()) return;
     // Verification starts here: from now on taps are held (round 3: also when deferring below).
     this._setStale(true);
     if (this._ws.readyState >= WS_CLOSING) {
@@ -2087,6 +2100,7 @@ export class VolumioAdapter {
       return;
     }
     this._probeSeq = this._pingSeq;
+    if (!this._queueKnown) this._send("getQueue");
     this._verifyArmedAt = Date.now();
     this._probeTimer = setTimeout(() => {
       this._probeTimer = null;
