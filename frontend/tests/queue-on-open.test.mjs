@@ -230,3 +230,11 @@ timed("Play next before the queue is known: waits for it, then puts the song aft
   assert.equal(socket.asked("addToQueue"), 1);
   assert.equal(panel._toastMessage, "Action failed");
 });
+
+timed("reconnected while hidden, then dead, and only a focus event arrives: checked at once", async ({ adapter, socket }) => {
+  socket.receive("pushState", { status: "stop" });
+  adapter._setStale(true); // "Updating…": no state yet since the reconnect
+  adapter._resume("focus");
+  mock.timers.tick(5000);
+  assert.notEqual(FakeSocket.last, socket);
+});

@@ -2256,8 +2256,8 @@ export class VolumioAdapter {
       this.reconnectNow();
       return;
     }
-    // Only focused, never hidden: nothing was missed, and the probe's pong would wait for the queue.
-    if (reason === "focus" && !this._verifyPending && this._awaitsQueue()) return;
+    // Only focused, never hidden, not "Updating…": nothing was missed, and the probe's pong would wait for the queue.
+    if (reason === "focus" && !this._stale && !this._verifyPending && this._awaitsQueue()) return;
     // Verification starts here: from now on taps are held (round 3: also when deferring below).
     this._setStale(true);
     if (this._ws.readyState >= WS_CLOSING) {
