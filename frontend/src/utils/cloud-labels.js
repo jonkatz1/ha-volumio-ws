@@ -179,7 +179,7 @@ const DEVICE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a
 // The account sites the page leads to for AI: the player's status comes over plain http.
 const ACCOUNT_ORIGINS = new Set(["https://litgui.com", "https://preview.litgui.com"]);
 
-/** The cloud player opens with the AI sheet when its address has this (=1). */
+/** The cloud player opens with the AI sheet when its address has this (=1), with Settings for the sources (=sources). */
 export const AI_PARAM = "ai";
 
 /**
@@ -189,14 +189,27 @@ export const AI_PARAM = "ai";
  */
 export function aiCard(status) {
   if (status?.ai !== true) return { text: COPY.unavailableHere };
-  const text = "On your LitGUI dashboard, open this player, then AI in its queue.";
-  const site = dashboardLink(status.apiBase);
-  if (!site || !ACCOUNT_ORIGINS.has(new URL(site.href).origin)) return { text };
-  if (!DEVICE_ID.test(status.deviceId || "")) return { text, href: site.href, label: "Open LitGUI dashboard" };
-  const query = new URLSearchParams({ device: status.deviceId, path: `/?${AI_PARAM}=1` });
-  return {
+  return aiLink(status, "1", {
     text: "AI playlists open in the LitGUI cloud player, in your browser. You sign in there if you haven't yet.",
-    href: `${new URL(site.href).origin}/open?${query}`,
     label: "Open AI playlists",
-  };
+    byHand: "On your LitGUI dashboard, open this player, then AI in its queue.",
+  });
+}
+
+/** The same for the sources in Settings: only a signed-in page may change them. null: AI isn't available. */
+export function aiSourcesLink(status) {
+  if (status?.ai !== true) return null;
+  return aiLink(status, "sources", {
+    text: "You choose the music AI playlists may use in the LitGUI cloud player, in your browser.",
+    label: "Choose sources",
+    byHand: "You choose the music AI playlists may use on your LitGUI dashboard: open this player, then Settings.",
+  });
+}
+
+function aiLink(status, open, { text, label, byHand }) {
+  const site = dashboardLink(status.apiBase);
+  if (!site || !ACCOUNT_ORIGINS.has(new URL(site.href).origin)) return { text: byHand };
+  if (!DEVICE_ID.test(status.deviceId || "")) return { text: byHand, href: site.href, label: "Open LitGUI dashboard" };
+  const query = new URLSearchParams({ device: status.deviceId, path: `/?${AI_PARAM}=${open}` });
+  return { text, href: `${new URL(site.href).origin}/open?${query}`, label };
 }

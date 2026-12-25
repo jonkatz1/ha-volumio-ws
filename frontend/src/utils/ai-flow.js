@@ -68,7 +68,7 @@ export function consentDetailsUrl(origin, inApp = false) {
 
 export const PHASE_COPY = {
   planning: "Planning…",
-  searching: "Searching your library, Qobuz and Tidal…",
+  searching: "Searching your music…",
   choosing: "Choosing tracks…",
 };
 
@@ -118,6 +118,8 @@ const ERROR_COPY = {
   too_large: "This request is too large for AI playlists. Try a shorter or more specific prompt.",
   service_off: "AI playlists can't use your music services right now. Try again later.",
   seed_service_off: "AI playlists can't use this track's music service right now. Build without the current track, or start from another one.",
+  source_off: "None of the sources switched on for AI playlists is on this player. Switch one on in Settings, under AI playlists.",
+  seed_source_off: "This track's source is switched off for AI playlists. Switch it on in Settings, build without the current track, or start from another one.",
   device_error: "Something went wrong on the player. Try again.",
   device_unreachable: "LitGUI can't reach this player over the internet right now. Try again in a minute.",
   consent_withdrawn: COPY.off,

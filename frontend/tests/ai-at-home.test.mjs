@@ -64,7 +64,7 @@ test("cloud player opened with ?ai=1: the address is cleaned, and the sheet open
     const p = bare(Panel, { _mode: "cloud", _isMobile: true, _showQueue: true, _aiOpen: false, _aiWanted: undefined, _adapter: { ready: false } });
     at("?ai=1&x=2");
     p._aiWanted = p._takeAiParam();
-    assert.deepEqual([p._aiWanted, ...seen], [true, "/?x=2"]);
+    assert.deepEqual([p._aiWanted, ...seen], ["1", "/?x=2"]);
     p._openWantedAi();
     assert.equal(p._aiOpen, false);
     p._adapter.ready = true;
@@ -74,7 +74,9 @@ test("cloud player opened with ?ai=1: the address is cleaned, and the sheet open
     p._openWantedAi();
     assert.equal(p._aiOpen, false);
     at("");
-    assert.equal(p._takeAiParam(), false);
+    assert.equal(p._takeAiParam(), null);
+    at("?ai=other");
+    assert.equal(p._takeAiParam(), null);
   } finally {
     Object.assign(globalThis, saved);
   }

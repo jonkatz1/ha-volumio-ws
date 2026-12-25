@@ -6,11 +6,14 @@
  *   queueThumbnails: boolean
  *   browseViewMode: string - "grid" | "list"
  *   aboutInfo: object - { volumioUrl, entityId }
+ *   aiSources: array - utils/ai-sources.js sourceRows; aiSourcesLink: { text, href?, label? } on the player's own page
  *
  * Events:
  *   volumio-setting-change: { key: string, value: any }
+ *   litgui-ai-source: { id: string, on: boolean }
  */
 import { LitElement, html, css } from "lit";
+import { live } from "lit/directives/live.js";
 import { unsafeHTML } from "lit/directives/unsafe-html.js";
 import { iconDark } from "../assets/branding/index.js";
 import { cloudState, cloudStateLabel, cloudDotClass, dashboardLink, isLinked, pairAllowed, pairBlockedMessage, STALE_PAIR_MESSAGE } from "../utils/cloud-labels.js";
@@ -32,6 +35,9 @@ class VolumioSettingsPanel extends LitElement {
       cloudStatus: { type: Object },
       cloudPairPending: { type: Boolean },
       cloudPairError: { type: String },
+      aiSources: { type: Array },
+      aiSourcesLink: { type: Object },
+      aiSourcesBusy: { type: Boolean },
     };
   }
 
@@ -139,6 +145,11 @@ class VolumioSettingsPanel extends LitElement {
         left: 3px;
         transition: transform 0.2s;
         box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+      }
+
+      .toggle input:disabled + .toggle-track {
+        opacity: 0.5;
+        cursor: default;
       }
 
       .toggle input:checked + .toggle-track::after {
@@ -399,6 +410,9 @@ class VolumioSettingsPanel extends LitElement {
     this._pairDraft = new PairDraft();
     this.cloudPairPending = false;
     this.cloudPairError = "";
+    this.aiSources = null;
+    this.aiSourcesLink = null;
+    this.aiSourcesBusy = false;
   }
 
   render() {
@@ -463,6 +477,8 @@ class VolumioSettingsPanel extends LitElement {
           </div>
         </div>
       </div>
+
+      ${this._renderAiSources()}
 
       ${this.standalone ? html`
         <div class="section">
@@ -576,6 +592,42 @@ class VolumioSettingsPanel extends LitElement {
         </div>
       </div>
     `;
+  }
+
+  // Shown only while AI playlists are available on this player.
+  _renderAiSources() {
+    const link = this.aiSourcesLink;
+    if (!this.aiSources && !link) return "";
+    return html`
+      <div class="section ai-sources">
+        <div class="section-title">AI playlists</div>
+        <div class="setting-label">Sources</div>
+        <div class="setting-desc">${link ? link.text : "The music AI playlists may use. A change applies to the next playlist."}</div>
+        ${link?.href ? html`<div class="setting-desc"><a class="cloud-link" href=${link.href} target="_blank" rel="noopener noreferrer">${link.label}</a></div>` : ""}
+        ${(this.aiSources || []).map((s) => html`
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label">${s.name}</div>
+              ${!s.available ? html`<div class="setting-desc">Not available right now</div>` : s.last ? html`<div class="setting-desc">One source stays on</div>` : ""}
+            </div>
+            ${s.available ? html`<label class="toggle">
+              <input
+                type="checkbox"
+                aria-label=${s.name}
+                .checked=${live(s.on)}
+                ?disabled=${this.aiSourcesBusy || s.last}
+                @change=${(e) => this._onAiSource(s.id, e.target.checked)}
+              />
+              <span class="toggle-track"></span>
+            </label>` : ""}
+          </div>
+        `)}
+      </div>
+    `;
+  }
+
+  _onAiSource(id, on) {
+    this.dispatchEvent(new CustomEvent("litgui-ai-source", { detail: { id, on }, bubbles: true, composed: true }));
   }
 
   _onChange(key, value) {

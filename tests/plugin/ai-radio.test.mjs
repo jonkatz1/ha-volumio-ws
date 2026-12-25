@@ -113,7 +113,7 @@ test("the wrapper replaces the token between the plugin's two reads -> the text 
 test("a valid MAC + status -> the minimal status (gens, consent, current marker)", withEnv(async (env) => {
   env.start();
   const s = await env.status();
-  assert.deepEqual(Object.keys(s).sort(), ["consent", "enabled", "gens", "radio", "reason", "uncertain"]);
+  assert.deepEqual(Object.keys(s).sort(), ["consent", "enabled", "gens", "radio", "reason", "sources", "uncertain"]);
   assert.equal(s.enabled, false);
   assert.equal(s.consent, false);
   assert.equal(s.reason, "consent_required");
@@ -527,12 +527,13 @@ test("67 (G2): rename ok, directory fsync fails -> ai_uncertain; effects skipped
   env.start();
   await env.consent();
   const g = (await env.status()).gens;
+  const asked = env.v.browses.length;
   env.faults.fsyncDir = { n: 1e9, match: "data" };
   const r = await env.send("build", env.buildFields(g));
   assert.equal(r.err, "ai_uncertain");
   await flush();
   assert.equal(env.steps.length, 0, "the op's external effects are skipped (no model call)");
-  assert.equal(env.v.searches.length + env.v.browses.length, 0, "no search or browse");
+  assert.equal(env.v.searches.length + env.v.browses.length, asked, "no search or browse");
   const s = await env.status();
   assert.equal(s.uncertain, true);
   assert.equal(s.gens.jobSeq, g.jobSeq + 1, "published generation shown");
@@ -623,6 +624,7 @@ test("66 (G1): a cancel signed before its job existed (guessed id, any token), i
   let release;
   env.stepScript.plan = () => new Promise((r) => { release = r; });
   const b = await env.build();
+  await flush();
   assert.equal(b.ok.job.id, guessed);
   fs.rmSync(env.journalPath);
   env.ai._loadJournal(); // the entry is lost
@@ -1318,7 +1320,7 @@ test("against the live plugin: 5 candidates there are 5 here; none missing up to
       browse: async (uri) => { if (uri && !albums[uri]) throw new Error("down"); if (uri) opened.push(uri); return uri ? albums[uri] : {}; } },
     postStep: async (b) => (b.stage === "plan" ? { status: 200, body: { title: "x", queries, want } } : ((body = structuredClone(b)), { status: 503, body: {} })) });
     ai._gate = () => ({ token: "", iss: "" });
-    const job = (ai.job = { id: "x", phase: "planning", prompt: "x", count: 10, seed: null, error: null });
+    const job = (ai.job = { id: "x", phase: "planning", prompt: "x", count: 10, seed: null, off: [], error: null });
     const gather = ai._gatherQuery;
     ai._gatherQuery = function (j, p, ...more) { pool = p; return gather.call(this, j, p, ...more); };
     await ai._runJob(job);
@@ -2473,3 +2475,165 @@ test("a request made for another player or another account is refused, whatever 
     assert.notEqual(now.gens.epoch, g.epoch);
   }));
 });
+
+// ── the customer's sources ────────────────────────────────────────────────────
+
+const ALL = ["mpd", "qobuz", "tidal"];
+/** Every search finds songs of all three sources. */
+const everywhere = (env) => { for (const { q } of PLAN.queries) env.v.results[q] = { navigation: { lists: ALL.map((service) => ({ items: songs(q, 6, service).navigation.lists[0].items.map((it) => ({ ...it, title: `${it.title} ${service}` })) })) } }; };
+const choose = async (env, sources, o = {}) => {
+  const s = await env.status();
+  return env.send("sources", { sources, was: o.was ?? s.sources.on, expect: { epoch: s.gens.epoch, consentGen: s.gens.consentGen } });
+};
+const has = (env, ...uris) => { const browse = env.volumio.browse; env.volumio.browse = (uri) => (uri === "" ? Promise.resolve({ navigation: { lists: [{ items: uris.map((u) => ({ uri: u })) }] } }) : browse(uri)); };
+
+for (const on of [["qobuz", "tidal"], ["mpd", "tidal"], ["mpd", "qobuz"], ["mpd"], ["qobuz"], ["tidal"]]) {
+  test(`sources: only ${on.join(" and ")} on -> nothing else is searched, sent or placed; it stays so after a restart`, withEnv(async (env) => {
+    everywhere(env);
+    const asked = [];
+    const search = env.volumio.search;
+    env.volumio.search = (q, services) => { asked.push(services); return search(q); };
+    env.start();
+    await env.consent();
+    assert.deepEqual((await env.status()).sources, { has: ALL, on: ALL }, "all on at first");
+    const r = await choose(env, on);
+    assert.deepEqual(r.ok.sources, { has: ALL, on });
+    env.start();
+    assert.deepEqual((await env.status()).sources, { has: ALL, on });
+    const { job, ready } = await env.ready();
+    assert.deepEqual(env.steps[0].body.services, on);
+    assert.ok(asked.length && asked.every((s) => JSON.stringify(s) === JSON.stringify(on)), JSON.stringify(asked));
+    const rows = env.steps[1].body.candidates;
+    assert.deepEqual([...new Set(rows.map((c) => c.v))].sort(), on);
+    for (const off of ALL.filter((x) => !on.includes(x))) assert.ok(!rows.some((c) => c.t.endsWith(off)), off);
+    assert.ok((await env.send("place", { jobId: job.id, jobToken: job.token, choice: "append", stateToken: ready.stateToken })).ok);
+    assert.ok(env.v.added.flat().every((it) => on.includes(it.service)));
+  }));
+}
+
+test("sources: the last one stays on, and what isn't a choice is refused; nothing changes", withEnv(async (env) => {
+  env.start();
+  const before = stateFile(env);
+  for (const sources of [[], ["mpd", "mpd"], ["spotify"], "mpd", null, ["__proto__"]]) assert.equal((await choose(env, sources)).err, "bad_request", JSON.stringify(sources));
+  assert.equal(stateFile(env), before);
+  has(env, "music-library"); // no streaming service: My music is all there is
+  env.start();
+  assert.deepEqual((await env.status()).sources, { has: ["mpd"], on: ["mpd"] });
+  assert.equal((await choose(env, ["qobuz"])).err, "bad_request");
+}));
+
+test("sources: a damaged or missing choice means all on; the rest of the state is kept", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  for (const bad of [undefined, null, "tidal", 5, {}, ALL, ["tidal", "tidal"], ["spotify"], [["tidal"]]]) {
+    fs.writeFileSync(env.statePath, JSON.stringify({ ...JSON.parse(stateFile(env)), sourcesOff: bad }));
+    env.start();
+    const s = await env.status();
+    assert.deepEqual([s.sources.on, s.consent], [ALL, true], JSON.stringify(bad));
+  }
+}));
+
+test("sources: a service that is gone isn't shown and keeps its choice; when only it was on, a build says so and sends nothing", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  await choose(env, ["mpd", "qobuz"]);
+  const browse = env.volumio.browse;
+  has(env, "music-library", "qobuz://");
+  env.start();
+  assert.deepEqual((await env.status()).sources, { has: ["mpd", "qobuz"], on: ["mpd", "qobuz"] });
+  assert.ok((await choose(env, ["qobuz"])).ok);
+  env.volumio.browse = browse;
+  env.start();
+  assert.deepEqual((await env.status()).sources, { has: ALL, on: ["qobuz"] }, "Tidal is back, and still off");
+  has(env, "music-library");
+  env.start();
+  await env.build();
+  await flush();
+  const s = await env.status();
+  assert.deepEqual([s.sources.on, s.job.error, env.steps.length], [[], "source_off", 0]);
+  assert.ok((await choose(env, ["mpd"])).ok, "and there is a way out");
+}));
+
+test("sources: LitGUI's own switch and the customer's both count; a server that answers more doesn't switch one on", withEnv(async (env) => {
+  everywhere(env);
+  const asked = [];
+  const search = env.volumio.search;
+  env.volumio.search = (q, services) => { asked.push(services); return search(q); };
+  env.start();
+  await env.consent();
+  await choose(env, ["mpd", "tidal"]);
+  for (const [services, want] of [[["mpd"], ["mpd"]], [ALL, ["mpd", "tidal"]]]) {
+    asked.length = env.steps.length = 0;
+    env.stepScript.plan = { status: 200, body: { ...PLAN, services } };
+    await env.ready();
+    assert.ok(asked.length && asked.every((s) => JSON.stringify(s) === JSON.stringify(want)));
+    assert.deepEqual([...new Set(env.steps[1].body.candidates.map((c) => c.v))].sort(), want);
+  }
+}));
+
+test("sources: a starting track from one that is off ends the build with its own code, and nothing is sent", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  await choose(env, ["qobuz"]);
+  const s = await env.status();
+  const r = await env.send("build", env.buildFields(s.gens, { seed: { marker: env.seedMarker(s) } }));
+  assert.deepEqual([r.ok.job.phase, r.ok.job.error, env.steps.length], ["failed", "seed_source_off", 0]);
+}));
+
+test("sources: a change during a build is for the next one", withEnv(async (env) => {
+  everywhere(env);
+  env.start();
+  await env.consent();
+  let release;
+  env.stepScript.plan = () => new Promise((r) => { release = r; });
+  await env.build();
+  await flush();
+  assert.ok((await choose(env, ["mpd"])).ok);
+  release({ status: 200, body: PLAN });
+  await flush();
+  assert.equal((await env.status()).job.phase, "ready");
+  assert.deepEqual([...new Set(env.steps[1].body.candidates.map((c) => c.v))].sort(), ALL);
+  delete env.stepScript.plan;
+  env.steps.length = 0;
+  await env.ready();
+  assert.deepEqual([...new Set(env.steps[1].body.candidates.map((c) => c.v))], ["mpd"]);
+}));
+
+test("sources: changed only by a signed request that knows what is set now; before the terms too; not by another player, a second page or a replay", withEnv(async (env) => {
+  env.start();
+  const s = await env.status();
+  assert.equal(s.consent, false);
+  const fields = { sources: ["mpd"], was: ALL, expect: { epoch: s.gens.epoch, consentGen: s.gens.consentGen } };
+  assert.equal((await env.call({ op: "sources", ...fields })).err, "unauthorized");
+  assert.equal((await env.send("sources", fields, { deviceId: uuid() })).err, "unauthorized");
+  assert.equal((await env.send("sources", fields, { owner: uuid() })).err, "unauthorized");
+  const once = env.req("sources", fields);
+  assert.ok((await env.call(once)).ok);
+  assert.ok((await choose(env, ["mpd", "qobuz"])).ok);
+  fs.rmSync(env.journalPath);
+  env.ai._loadJournal(); // the used requests are forgotten
+  assert.equal((await env.call(once)).err, "state_changed");
+  assert.equal((await env.send("sources", { ...fields, expect: { ...fields.expect, epoch: hexN(16) } })).err.code, "stale_gen");
+  assert.deepEqual((await env.status()).sources.on, ["mpd", "qobuz"]);
+}));
+
+test("sources: linked again by the same account the choice stays, by another it doesn't", withEnv(async (env) => {
+  env.start();
+  await choose(env, ["mpd"]);
+  env.pairEpoch += 1;
+  env.writeToken();
+  assert.deepEqual((await env.status()).sources.on, ["mpd"]);
+  env.owner = uuid();
+  env.writeToken();
+  assert.deepEqual((await env.status()).sources.on, ALL);
+}));
+
+test("sources: a Volumio that doesn't say what it has holds status up for 2 s at most, and it goes out without them", withEnv(async (env) => {
+  env.volumio.browse = () => new Promise(() => {});
+  env.start();
+  const asked = env.send("status");
+  await flush();
+  await env.advance(2000);
+  const r = await asked;
+  assert.ok(r.ok && r.ok.gens && !("sources" in r.ok));
+}));

@@ -15,7 +15,8 @@ import { detectQuality } from "./utils/quality-utils.js";
 import { resolveArt, resolvePlayerArt } from "./utils/format-utils.js";
 import { safeGet, safeSet, safeRemove } from "./utils/storage-utils.js";
 import { createAdapter } from "./adapters/index.js";
-import { AI_PARAM, aiCard, pairErrorMessage } from "./utils/cloud-labels.js";
+import { AI_PARAM, aiCard, aiSourcesLink, pairErrorMessage } from "./utils/cloud-labels.js";
+import { readSources, sourceRows, switchSource } from "./utils/ai-sources.js";
 import { COPY } from "./utils/ai-flow.js";
 import { APP_VERSION } from "./version.js";
 import "./components/litgui-icon.js";
@@ -139,6 +140,8 @@ class VolumioPanel extends LitElement {
       _cloudStatus: { type: Object, state: true },
       _cloudPairPending: { type: Boolean, state: true },
       _cloudPairError: { type: String, state: true },
+      _aiSources: { type: Object, state: true },
+      _aiSourcesBusy: { type: Boolean, state: true },
     };
   }
 
@@ -738,7 +741,12 @@ class VolumioPanel extends LitElement {
     this._ctxPlaylists = [];
     // Toast state
     this._aiOpen = false;
-    this._aiWanted = this._mode === "cloud" && this._takeAiParam(); // opened for its AI sheet (cloud-labels.js aiCard)
+    const wanted = this._mode === "cloud" && this._takeAiParam(); // what it was opened for (cloud-labels.js aiLink)
+    this._aiWanted = wanted === "1";
+    if (wanted === "sources") this._activeView = "settings";
+    this._aiSources = null; // the AI status Settings shows the sources of; null: AI isn't available
+    this._aiSourcesBusy = false;
+    this._aiSourcesRead = false;
     this._queueScroll = null; // {added, at, queue: the last _queue scrolled, focused} after an AI add
     this._toastMessage = "";
     this._toastOpen = false;
@@ -977,6 +985,7 @@ class VolumioPanel extends LitElement {
     // gate: the poll is a plain same-origin fetch and must not depend on
     // the WebSocket adapter being connected.
     this._syncCloudPolling();
+    this._syncAiSources();
     this._scrollToAdded();
     this._openWantedAi();
 
@@ -1474,13 +1483,14 @@ class VolumioPanel extends LitElement {
     if (this._mode === "volumio") this._fetchCloudStatus();
   }
 
-  /** Was this page opened for AI playlists? The address is cleaned: a reload doesn't open them again. */
+  /** Was this page opened for AI playlists ("1") or their sources ("sources")? The address is cleaned: a reload doesn't open them again. */
   _takeAiParam() {
     const url = new URL(window.location.href);
-    if (url.searchParams.get(AI_PARAM) !== "1") return false;
+    const wanted = url.searchParams.get(AI_PARAM);
+    if (wanted !== "1" && wanted !== "sources") return null;
     url.searchParams.delete(AI_PARAM);
     history.replaceState(history.state, "", url.pathname + url.search);
-    return true;
+    return wanted;
   }
 
   /** Once the song shown is known: the sheet offers it as a starting track. */
@@ -1810,6 +1820,10 @@ class VolumioPanel extends LitElement {
         .cloudStatus=${this._cloudStatus}
         .cloudPairPending=${this._cloudPairPending}
         .cloudPairError=${this._cloudPairError}
+        .aiSources=${sourceRows(this._aiSources)}
+        .aiSourcesBusy=${this._aiSourcesBusy}
+        .aiSourcesLink=${this._mode === "volumio" ? aiSourcesLink(this._cloudStatus) : null}
+        @litgui-ai-source=${this._onAiSource}
         ui-port="${typeof window !== "undefined" && window.location ? window.location.port : ""}"
         .aboutInfo=${{
           volumioUrl: this._adapter.getVolumioUrl(),
@@ -2791,6 +2805,25 @@ class VolumioPanel extends LitElement {
         window.location.href = `http://${window.location.hostname}/playback`;
       }
     }, 1500);
+  }
+
+  /** The cloud player's Settings: the sources of AI playlists, read each time they open. */
+  async _syncAiSources() {
+    const shown = this._mode === "cloud" && this._activeView === "settings";
+    if (shown === this._aiSourcesRead) return;
+    this._aiSourcesRead = shown;
+    if (!shown) return;
+    const status = await readSources((body) => this._adapter.aiRequest(body));
+    if (!this._aiSourcesBusy) this._aiSources = status;
+  }
+
+  async _onAiSource(e) {
+    if (this._aiSourcesBusy || !this._aiSources) return;
+    this._aiSourcesBusy = true;
+    const { status, message } = await switchSource((body) => this._adapter.aiRequest(body), this._aiSources, e.detail.id, e.detail.on);
+    this._aiSources = status;
+    this._aiSourcesBusy = false;
+    if (message) this._showToast(message);
   }
 
   // ── Cloud pairing (standalone settings) ────────────────────

@@ -115,6 +115,9 @@ var SONG_URI = {
   qobuz: /^qobuz:\/\/song\/[0-9]{1,20}$/,
   tidal: /^tidal:\/\/song\/[0-9]{1,20}$/
 };
+var SOURCES = ['mpd', 'qobuz', 'tidal'];
+var HAS_MS = 60000;             // Volumio is asked for its music services again after this
+var HAS_WAIT_MS = 2000;         // status goes out without the sources rather than later
 var SERVICE_RANK = { mpd: 0, qobuz: 1, tidal: 2 };
 var ALBUM_URI = {
   mpd: /^albums:\/\/[^\0]{1,512}$/,
@@ -431,6 +434,11 @@ function expectOk(e, required, optional) {
   });
 }
 
+/** Different sources, any number of them. */
+function sourceList(v) {
+  return Array.isArray(v) && new Set(v).size === v.length && v.every(function (s) { return SOURCES.indexOf(s) !== -1; });
+}
+
 /** The validated op, or null. */
 function parseOp(data) {
   var op = data.op;
@@ -482,6 +490,11 @@ function parseOp(data) {
       if (!k(['expect'])) return null;
       if (!expectOk(data.expect, ['epoch', 'historyGen'])) return null;
       return { op: op, expect: data.expect };
+    case 'sources':
+      if (!k(['sources', 'was', 'expect'])) return null;
+      if (!sourceList(data.sources) || !data.sources.length || !sourceList(data.was)) return null;
+      if (!expectOk(data.expect, ['epoch', 'consentGen'])) return null;
+      return { op: op, sources: data.sources, was: data.was, expect: data.expect };
     default:
       return null; // radio / thumb / notArtist / station are P2/P3: not served by this plugin
   }
@@ -530,6 +543,7 @@ function AiRadio(opts) {
   this.job = null;
   this.rev = 0;
   this.lastSnapshot = null;
+  this.has = null; // {list, until (monotonic ms)}: the sources this player has
   this.salts = []; // [{salt, at, position, uri, service}] issued in status (radio.current)
   this.reason = null; // sticky availability reason from the AI Worker (§10)
   this.commitChain = Promise.resolve();
@@ -658,7 +672,7 @@ AiRadio.prototype._ensureIdentity = function (tok) {
     if (this.job) this._endJob(this.job, 'cancelled', 'auth');
     this.salts = [];
     this._resetJournal();
-    this._replaceState(id);
+    this._replaceState(id, this.state.identity.owner === id.owner ? this._off() : []);
   } else {
     var next = this._clone();
     next.identity = id;
@@ -695,9 +709,10 @@ AiRadio.prototype._loadState = function () {
   this._replaceState(null);
 };
 
-/** A logical replacement: new epoch, generations from zero, no consent (§22.14). */
-AiRadio.prototype._replaceState = function (identity) {
+/** A logical replacement: new epoch, generations from zero, no consent (§22.14). `off`: the sources that stay off. */
+AiRadio.prototype._replaceState = function (identity, off) {
   var fresh = { v: 1, identity: identity, gens: freshGens(), consent: null };
+  if (off && off.length) fresh.sourcesOff = off;
   this.state = fresh; // in memory even if the write fails: the next mutation writes it whole
   this._commitBestEffort(fresh);
 };
@@ -980,7 +995,12 @@ AiRadio.prototype._rejection = function (e) {
 AiRadio.prototype._dispatch = function (op, tok) {
   if (op.op === 'status') {
     this._retryUncertain();
-    return this._status();
+    var out = this._status();
+    var self = this;
+    return new Promise(function (resolve) {
+      var t = self.setTimer(function () { resolve(null); }, HAS_WAIT_MS);
+      self._sources().catch(function () { return null; }).then(function (s) { self.clearTimer(t); resolve(s); });
+    }).then(function (s) { if (s) out.sources = s; return out; });
   }
   if (this.uncertain) {
     // P21: a placement refused here kills the confirmation id it carried (when it names the live
@@ -996,6 +1016,7 @@ AiRadio.prototype._dispatch = function (op, tok) {
     case 'consent': return this._consent(op);
     case 'withdraw': return this._withdraw(op);
     case 'clearHistory': return this._clearHistory(op);
+    case 'sources': return this._setSources(op);
   }
   fail('bad_request');
 };
@@ -1214,6 +1235,7 @@ AiRadio.prototype._build = function (op, tok) {
     historyGen: g.historyGen,
     identity: tokIdentity(tok),
     seed: null,
+    off: this._off(), // a change made during the build is for the next one
     items: null,
     ready: null,
     added: 0,
@@ -1224,6 +1246,7 @@ AiRadio.prototype._build = function (op, tok) {
     // §5.1: the marker must be the one this plugin issued for the track playing at job start.
     job.seed = this._seedFor(op.seedMarker);
     if (!job.seed) this._endJob(job, 'failed', 'seed_changed');
+    else if (job.off.indexOf(job.seed.service) !== -1) this._endJob(job, 'failed', 'seed_source_off');
   }
   // job.done settles when the pipeline stopped (Ready, failed or cancelled); it never rejects
   job.done = job.phase === 'planning' ? this._runJob(job) : Promise.resolve();
@@ -1304,13 +1327,19 @@ AiRadio.prototype._step = function (job, body) {
     });
 };
 
-AiRadio.prototype._services = function (job) {
+// ── sources: which music AI playlists may use, the customer's choice ──────────
+
+/** The sources switched off. Only those are stored: a service added later is on. Missing or damaged: none. */
+AiRadio.prototype._off = function () {
+  var off = this.state.sourcesOff;
+  return sourceList(off) && off.length < SOURCES.length ? off : [];
+};
+
+/** The sources this player has: the local music, and the streaming services among Volumio's sources. */
+AiRadio.prototype._playerHas = function () {
   var self = this;
   return Promise.resolve()
-    .then(function () {
-      self._gate(job);
-      return self.volumio.browse('');
-    })
+    .then(function () { return self.volumio.browse(''); })
     .then(function (res) {
       var out = ['mpd'];
       var lists = res && res.navigation && Array.isArray(res.navigation.lists) ? res.navigation.lists : [];
@@ -1324,8 +1353,54 @@ AiRadio.prototype._services = function (job) {
       });
       if (seen.qobuz) out.push('qobuz');
       if (seen.tidal) out.push('tidal');
+      self.has = { list: out, until: self.mono() + HAS_MS };
       return out;
-    }, function (e) { if (e instanceof JobStop) throw e; return ['mpd']; });
+    });
+};
+
+/** For status: {has, on}. */
+AiRadio.prototype._sources = function () {
+  var off = this._off();
+  var has = this.has && this.mono() < this.has.until ? Promise.resolve(this.has.list) : this._playerHas();
+  return has.then(function (list) {
+    return { has: list, on: list.filter(function (s) { return off.indexOf(s) === -1; }) };
+  });
+};
+
+/** `was` = what the page showed: a second page, or the same request again, doesn't undo a later choice. */
+AiRadio.prototype._setSources = function (op) {
+  var self = this;
+  this._cas(op.expect);
+  return this._playerHas().then(function (has) {
+    self._cas(op.expect);
+    if (self.uncertain) fail('ai_uncertain');
+    var off = self._off();
+    var on = has.filter(function (s) { return off.indexOf(s) === -1; });
+    if (op.was.length !== on.length || !on.every(function (s) { return op.was.indexOf(s) !== -1; })) fail('state_changed');
+    if (!has.some(function (s) { return op.sources.indexOf(s) !== -1; })) fail('bad_request'); // one stays on
+    var next = self._clone();
+    // a service the player doesn't have now keeps its choice
+    next.sourcesOff = SOURCES.filter(function (s) {
+      return has.indexOf(s) !== -1 ? op.sources.indexOf(s) === -1 : off.indexOf(s) !== -1;
+    });
+    self._mutate(next);
+    return self._sources().then(function (sources) {
+      return { enabled: self._consentCurrent(), gens: copyGens(self.state.gens), sources: sources };
+    });
+  }, function () { fail('busy'); });
+};
+
+/** What this Build may use. */
+AiRadio.prototype._services = function (job) {
+  var self = this;
+  return Promise.resolve()
+    .then(function () { self._gate(job); return self._playerHas(); })
+    .catch(function (e) { if (e instanceof JobStop) throw e; return ['mpd']; })
+    .then(function (has) {
+      var on = has.filter(function (s) { return job.off.indexOf(s) === -1; });
+      if (!on.length) throw new JobStop('source_off');
+      return on;
+    });
 };
 
 /** The full (control-stripped, length-bounded) metadata a song key is computed from (P6). */
@@ -1668,9 +1743,10 @@ function spread(items) {
   return out;
 }
 
-/** The services this Build may search: null = all the player has, else what LitGUI left on. */
-function planServices(b) {
-  return Array.isArray(b.services) ? b.services.filter(function (s) { return own(SONG_URI, s); }) : null;
+/** The services this Build may search: null = all the player has, else what LitGUI and the customer (`mine`) left on. */
+function planServices(b, mine, off) {
+  if (Array.isArray(b.services)) return mine.filter(function (s) { return b.services.indexOf(s) !== -1; });
+  return off.length ? mine : null;
 }
 
 function isOn(job, service) {
@@ -1716,9 +1792,11 @@ AiRadio.prototype._runJob = function (job) {
   var base = { prompt: job.prompt };
   if (job.seed) base.seed = job.seed;
   var want = null;
+  var mine = null;
   var years = new Map(); // albumKey -> the album's year: Volumio's song items have none
   return this._services(job)
     .then(function (services) {
+      mine = services;
       return self._step(job, Object.assign({ stage: 'plan' }, base, { services: services }));
     })
     .then(function (plan) {
@@ -1726,7 +1804,7 @@ AiRadio.prototype._runJob = function (job) {
       if (!qs) throw new JobStop('ai_unavailable');
       want = validWant(plan);
       job.versions = !!want && want.versions;
-      job.services = planServices(plan);
+      job.services = planServices(plan, mine, job.off);
       job.phase = 'searching';
       var songs = new SongPool(qs, queueKeys(self._readState(), job.versions));
       var i = 0;
