@@ -78,6 +78,12 @@ AI_TOKEN_FILE="$AI_DIR/token"
 # retries after RECHECK_RETRY instead of a full interval.
 RECHECK_INTERVAL=840
 RECHECK_RETRY=60
+# T73: the wall clock moved this far against the monotonic one since the
+# last token fetch: it was set (a player without a battery clock, after
+# its time sync). The AI token was placed by the old time, so a new one
+# is fetched at once, not up to 14 minutes later.
+CLOCK_JUMP=60
+CLOCK_OFFSET=0   # wall - monotonic, at the last fetch
 # Every API call is bounded: a hung request must never stall the loop
 # (two calls <= 40 s, well inside the 120 s challenge TTL).
 HTTP_CONNECT_TIMEOUT=10
@@ -1507,7 +1513,15 @@ lapsed_enter() {
 # round 8, or finalised after a restart) adopts the store of the
 # challenge behind its first token 200; a failed write is retried on
 # the next 200.
+clock_jumped() {
+  local moved
+  mono_now; wall_now
+  moved=$(( WALL - NOW - CLOCK_OFFSET ))
+  [ "${moved#-}" -gt "$CLOCK_JUMP" ]
+}
+
 fetch_token() {
+  mono_now; wall_now; CLOCK_OFFSET=$(( WALL - NOW ))
   if ! get_signed_challenge token; then
     if [ -n "$SERVER_MISMATCH" ]; then TOKEN_RESULT=mismatch; else TOKEN_RESULT=nochallenge; fi
     return 0
@@ -1818,9 +1832,12 @@ supervise() {
   log "Token acquired -- starting cloudflared (supervised)"
   status_write running "tunnel starting"
   start_tunnel
-  local poll_start next
+  # earliest: a set clock never makes fetches follow each other faster than
+  # a retry, nor ends a wait the server asked for
+  local poll_start next earliest
   mono_now
   next=$(( NOW + RECHECK_INTERVAL ))
+  earliest=$(( NOW + RECHECK_RETRY ))
   while :; do
     while mono_now; [ "$NOW" -lt "$next" ]; do
       sleep 5
@@ -1829,9 +1846,14 @@ supervise() {
         status_write error "tunnel process exited"
         exit 1
       fi
+      if [ "$next" -gt "$earliest" ] && clock_jumped; then
+        log "the system clock was set -- fetching the token now (tunnel stays up)"
+        next="$earliest"
+      fi
     done
     poll_start=$NOW
     next=$(( poll_start + RECHECK_INTERVAL ))
+    earliest=$(( poll_start + RECHECK_RETRY ))
     fetch_token
     case "$TOKEN_RESULT" in
       ok)
@@ -1876,6 +1898,7 @@ supervise() {
           log "recheck inconclusive ($TOKEN_RESULT, HTTP $HTTP_CODE) -- tunnel stays up, retry in ${RA_WAIT}s"
         fi
         next=$(( poll_start + RA_WAIT ))
+        earliest="$next"
         ;;
     esac
   done

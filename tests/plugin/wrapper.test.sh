@@ -2602,6 +2602,38 @@ case_t73_ai_mint_failure_and_invalid_fields_clear() {
   check "no AI failure logged for invalid fields (not a write failure)" eval '! log_has "AI playlists disabled"'
 }
 
+# The clock is set while the tunnel runs (time sync after a cold boot):
+# one new token soon, not at the next regular recheck; the tunnel stays.
+case_t73_clock_jump_fetches_once() {
+  WRAPPER_EXTRA="RECHECK_INTERVAL=840; $POLL_TRACE"
+  echo -7200 > "$T/woff"
+  pair_running || { bad "setup pair"; return; }
+  local pid; pid="$(cf_last_pid)"
+  check "two hours behind: no AI token" ai_file_absent
+  echo 0 > "$T/woff"
+  check "forward: a new fetch" wait_for 30 polls_at_least 2
+  check "after a minute at most (got $(poll_delta 2))" in_range "$(poll_delta 2)" 0 75
+  check "the AI token is there" wait_for 10 ai_file_valid
+  echo -7200 > "$T/woff"
+  check "backward: a new fetch" wait_for 30 polls_at_least 3
+  check "after a minute at most (got $(poll_delta 3))" in_range "$(poll_delta 3)" 0 75
+  check "said once per jump" eval '[ "$(grep -c "system clock was set" "$T/wrapper.log")" = 2 ]'
+  check "then the regular recheck again" wait_for 60 polls_at_least 4
+  check "one fetch per jump (got $(poll_delta 4))" in_range "$(poll_delta 4)" 840 855
+  check "the tunnel was never restarted" eval '[ "$(cf_starts)" = 1 ] && [ "$(cf_last_pid)" = "$pid" ] && tunnel_ok'
+}
+
+# A clock that is set again and again, and a server that asks to wait.
+case_t73_clock_jump_never_loops() {
+  WRAPPER_EXTRA="RECHECK_INTERVAL=840; $POLL_TRACE"'
+eval "origw_$(declare -f wall_now)"; FLIP=0; wall_now() { origw_wall_now; FLIP=$(( 1 - FLIP )); WALL=$(( WALL + FLIP * 500 )); }'
+  pair_running || { bad "setup pair"; return; }
+  check "fetches go on" wait_for 60 polls_at_least 4
+  check "never closer than a retry (got $(poll_delta 3))" in_range "$(poll_delta 3)" 60 855
+  check "(got $(poll_delta 4))" in_range "$(poll_delta 4)" 60 855
+  check "tunnel never restarted" eval '[ "$(cf_starts)" = 1 ] && tunnel_ok'
+}
+
 case_t73_ai_exp_clock_window_logged_once() {
   ctl ai '{"mode":"on","fields":{"aiTokenExp":9999999999}}' > /dev/null
   pair_running || { bad "setup pair"; return; }
@@ -2856,6 +2888,8 @@ ALL_CASES=(
   t73_ai_exit_trap_before_first_fetch
   t73_ai_clear_paths
   t73_ai_origin_change_clears
+  t73_clock_jump_fetches_once
+  t73_clock_jump_never_loops
   t73_ai_exp_clock_window_logged_once
 )
 
