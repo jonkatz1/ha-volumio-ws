@@ -23,10 +23,13 @@ export function sourceNames(status) {
   return (sourceRows(status) || []).filter((s) => s.on && s.available).map((s) => s.name).join(", ");
 }
 
-/** The AI status; null: AI isn't available on this player; undefined: no answer, so not known. */
+/**
+ * The AI status; null: AI isn't available on this player; undefined: no answer, so not known. `brief`: asked in the
+ * background, so without the track that is playing: that goes out only when the AI window is opened.
+ */
 export async function readStatus(request) {
   try {
-    const { status, body } = await request({ op: "status" });
+    const { status, body } = await request({ op: "status", brief: true });
     if (status === 200) return body?.gens ? body : null;
     return ["ai_not_ready", "plugin_outdated"].includes(body?.error) ? null : undefined;
   } catch {

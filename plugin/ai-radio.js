@@ -450,7 +450,8 @@ function parseOp(data) {
   var k = function (extra, optional) { return exactKeys(data, BASE_KEYS.concat(extra), optional); };
   switch (op) {
     case 'status':
-      return k([], ['consentMin']) && minOk(data) ? { op: op, consentMin: data.consentMin } : null;
+      if (!k([], ['consentMin', 'brief']) || !minOk(data) || (own(data, 'brief') && data.brief !== true)) return null;
+      return { op: op, consentMin: data.consentMin, brief: data.brief === true };
     case 'build': {
       if (!k(['prompt', 'count', 'expect'], ['seed', 'consentMin']) || !minOk(data)) return null;
       // ≤ 200 Unicode code points, the Worker's count (P8)
@@ -1007,7 +1008,7 @@ AiRadio.prototype._rejection = function (e) {
 AiRadio.prototype._dispatch = function (op, tok) {
   if (op.op === 'status') {
     this._retryUncertain();
-    var out = this._status(op.consentMin);
+    var out = this._status(op.consentMin, op.brief);
     var self = this;
     return new Promise(function (resolve) {
       var t = self.setTimer(function () { resolve(null); }, HAS_WAIT_MS);
@@ -1175,7 +1176,8 @@ AiRadio.prototype._publicJob = function (job) {
   return out;
 };
 
-AiRadio.prototype._status = function (consentMin) {
+/** `brief`: the page asks in the background, so the answer says nothing about what is playing. */
+AiRadio.prototype._status = function (consentMin, brief) {
   var consent = this._consentCurrent(consentMin);
   var out = {
     enabled: consent,
@@ -1191,7 +1193,7 @@ AiRadio.prototype._status = function (consentMin) {
   var job = this._publicJob(this.job);
   if (job) out.job = job;
   // Before a current consent (none, withdrawn, or an older version) status carries no track at all.
-  if (consent) this._statusCurrent(out);
+  if (consent && !brief) this._statusCurrent(out);
   return out;
 };
 
@@ -1201,12 +1203,13 @@ AiRadio.prototype._statusCurrent = function (out) {
     var s = this._readState();
     var cur = s.queue[s.position];
     // only a queue item can seed a build: no marker while another source plays (volatile)
-    if (cur && typeof cur.uri === 'string' && cur.uri && s.status !== undefined && !s.volatile) {
+    // and nothing of a source the customer switched off
+    if (cur && this._off().indexOf(cur.service) === -1 && typeof cur.uri === 'string' && cur.uri && s.status !== undefined && !s.volatile) {
       var salt = this._issueSalt(s.position, cur);
       out.radio.current = { position: s.position, marker: marker(salt, cur.uri), salt: salt };
       // P24: the seed fields Build will verify, from this same snapshot; the sheet displays and
       // hashes exactly these. Absent: "Use current track" isn't offered for this item.
-      var p = this._off().indexOf(cur.service) === -1 ? seedProjection(cur) : null;
+      var p = seedProjection(cur);
       if (p) out.radio.current.seed = p;
     }
   } catch (e) {}

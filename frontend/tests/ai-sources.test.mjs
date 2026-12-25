@@ -20,7 +20,7 @@ const shown = (props) => { const s = new Settings(); Object.assign(s, props); re
 /** The cloud player's Settings over a player that answers `answer(body)`. */
 async function page(answer, { mode = "cloud", view = "settings" } = {}) {
   const sent = [], said = [];
-  const p = bare(Panel, { _mode: mode, _activeView: view, _aiStatus: null, _aiAsking: false, _aiSourcesBusy: false, _aiSourcesShown: false, _queue: [], _showToast: (m) => said.push(m),
+  const p = bare(Panel, { _mode: mode, _activeView: view, _aiStatus: null, _aiAsking: false, _aiSourcesBusy: false, _aiChanges: 0, _aiSourcesShown: false, _queue: [], _showToast: (m) => said.push(m),
     _adapter: { aiRequest: async (body) => { sent.push(body); return answer(body, sent.length); } } });
   p._syncAiSources();
   await new Promise((r) => setTimeout(r));
@@ -126,4 +126,43 @@ test("the terms show the sources in use: a choice that was lost with them is see
   assert.match(terms(s), /Sources in use: My music\. You can change them in Settings/);
   assert.match(terms({ ...s, sources: { has: ALL, on: ALL }, serverOff: [] }), /Sources in use: My music, Qobuz, Tidal\./);
   assert.doesNotMatch(terms({ gens }), /Sources in use/, "a player that doesn't say");
+});
+
+test("in the background and in Settings the page never asks for the track that is playing; the AI window does", async () => {
+  const { p, sent, set } = await page((body) => (body.op === "status" ? ok(ALL) : { status: 409, body: { error: "state_changed" } }));
+  await p._askAi();
+  await set("tidal", false); // refused: what the player has is read again
+  const asked = sent.filter((b) => b.op === "status");
+  assert.equal(asked.length, 3);
+  for (const b of asked) assert.deepEqual(b, { op: "status", brief: true });
+  const opened = [];
+  const sheet = bare(customElements.get("litgui-ai-sheet"), { open: true, mode: "cloud", track: null, card: null, needsLink: null, _session: null, _tick: 0, _menu: false,
+    adapter: { aiRequest: async (b) => { opened.push(b); return ok(ALL); } } });
+  sheet.updated(new Map([["open", false]]));
+  await new Promise((r) => setTimeout(r));
+  sheet.disconnectedCallback();
+  assert.deepEqual(opened, [{ op: "status" }]);
+});
+
+test("a status asked for before a switch, whenever its answer comes, doesn't undo the switch on the page", async () => {
+  for (const late of ["during", "after"]) {
+    const held = [];
+    let hold = false;
+    const { p, set, rows } = await page((body) => {
+      if (body.op !== "status") {
+        if (late === "during") held.shift()(ok(ALL));
+        return { status: 200, body: { gens, sources: { has: ALL, on: body.sources } } };
+      }
+      return hold ? new Promise((r) => held.push(r)) : ok(ALL);
+    });
+    hold = true;
+    const asked = p._askAi();
+    await set("tidal", false);
+    if (late === "after") held.shift()(ok(ALL));
+    await asked;
+    assert.deepEqual(rows().map((r) => r.on), [true, true, false], late);
+    hold = false;
+    await p._askAi();
+    assert.deepEqual(rows().map((r) => r.on), [true, true, true], "the next one counts");
+  }
 });

@@ -2667,6 +2667,7 @@ test("sources: the playing track of one that is off isn't in status, so it isn't
   await choose(env, ["qobuz", "tidal"]);
   const text = JSON.stringify(await env.status());
   for (const x of [title, artist, album, uri]) assert.ok(!text.includes(x), x);
+  assert.deepEqual((await env.status()).radio, { on: false }, "no position, marker or salt either");
   await choose(env, ALL);
   assert.equal((await env.status()).radio.current.seed.title, title);
 }));
@@ -2726,3 +2727,16 @@ test("one service's search that fails, throws or never ends counts as empty afte
   await hung;
   assert.equal(done, null);
 });
+
+test("a brief status, asked in the background, says nothing about what is playing; the AI window's does", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const { title, artist, album, uri } = env.v.queue[0];
+  const brief = (await env.send("status", { brief: true })).ok;
+  assert.deepEqual([brief.consent, brief.radio, brief.sources.on], [true, { on: false }, ALL]);
+  for (const x of [title, artist, album, uri]) assert.ok(!JSON.stringify(brief).includes(x), x);
+  assert.equal((await env.status()).radio.current.seed.title, title);
+  assert.ok((await env.send("status", { brief: true, consentMin: 6 })).ok);
+  for (const bad of [false, 1, "true", null]) assert.equal((await env.send("status", { brief: bad })).err, "bad_request", String(bad));
+  assert.equal((await env.send("build", { ...env.buildFields(brief.gens), brief: true })).err, "bad_request");
+}));

@@ -27,7 +27,7 @@ const repoRoot = path.resolve(here, "..", "..");
 const SITE = process.env.LITGUI_SITE_DIR || path.join(path.dirname(repoRoot), path.basename(repoRoot).replace(/^ha-volumio-ws/, "litgui-site"));
 // Pinned: the launch line of litgui-site this plugin goes with.
 // Override with LITGUI_SITE_REF to run against a newer site commit.
-const PINNED_SITE_REF = "74e65e3770cfe45f8ef82efda3338466dc6b8e60";
+const PINNED_SITE_REF = "29da4391f877e8ead743aadbde2de177a7018e93";
 const REF = process.env.LITGUI_SITE_REF || PINNED_SITE_REF;
 const DEPS = process.env.LITGUI_SITE_DEPS || SITE;
 if (!fs.existsSync(path.join(SITE, "tunnel-auth-worker", "worker.js"))) throw new Error(`no litgui-site checkout at ${SITE} (set LITGUI_SITE_DIR)`);
@@ -218,6 +218,15 @@ test("route: the pinned site commit loads; status through the Worker reaches the
   assert.match(s.gens.epoch, /^[0-9a-f]{32}$/);
   assert.equal(env.forwarded.length, 1);
   assert.deepEqual(Object.keys(env.forwarded[0]).sort(), ["auth", "consentMin", "op", "owner"], "the Worker added auth, owner and the oldest terms it accepts");
+}));
+
+test("route: a page asking in the background gets no track; the AI window's question does", withRoute(async (env) => {
+  await env.rconsent();
+  const brief = await env.route({ op: "status", brief: true });
+  assert.deepEqual([brief.status, brief.body.consent, brief.body.radio.current], [200, true, undefined]);
+  assert.equal(env.forwarded.at(-1).brief, true, "the player itself leaves it out");
+  assert.ok(!JSON.stringify(brief.body).includes(env.v.queue[0].title));
+  assert.equal((await env.rstatus()).radio.current.seed.title, env.v.queue[0].title);
 }));
 
 // ── G1 ─────────────────────────────────────────────────────────────────────────

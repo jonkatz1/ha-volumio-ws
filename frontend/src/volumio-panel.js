@@ -748,6 +748,7 @@ class VolumioPanel extends LitElement {
     this._aiStatus = null; // the cloud player: the AI status, as last read; null: not available, or not known yet
     this._aiAsking = false;
     this._aiSourcesBusy = false;
+    this._aiChanges = 0; // sources switched so far: an answer asked for before the last one is out of date
     this._aiSourcesShown = false;
     this._aiTimer = null;
     this._onVisible = () => { if (document.visibilityState === "visible") this._askAi(); };
@@ -2823,9 +2824,10 @@ class VolumioPanel extends LitElement {
   async _askAi() {
     if (this._mode !== "cloud" || this._aiAsking) return;
     this._aiAsking = true;
+    const changes = this._aiChanges;
     const status = await readStatus((body) => this._adapter.aiRequest(body));
     this._aiAsking = false;
-    if (status !== undefined && !this._aiSourcesBusy) this._aiStatus = status;
+    if (status !== undefined && changes === this._aiChanges) this._aiStatus = status;
   }
 
   /** Settings shows the sources of AI playlists as they are now. */
@@ -2839,6 +2841,7 @@ class VolumioPanel extends LitElement {
   async _onAiSource(e) {
     if (this._aiSourcesBusy || !this._aiStatus) return;
     this._aiSourcesBusy = true;
+    this._aiChanges += 1;
     const { status, message } = await switchSource((body) => this._adapter.aiRequest(body), this._aiStatus, e.detail.id, e.detail.on);
     this._aiStatus = status;
     this._aiSourcesBusy = false;
