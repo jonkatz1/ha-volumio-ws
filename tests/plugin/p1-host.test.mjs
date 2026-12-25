@@ -1098,13 +1098,52 @@ test("AI: a queued local track has its title in `name` (title null, as the mpd p
   }
 });
 
+test("AI that can't be loaded or started, or breaks later, leaves the page, pairing and taps working; AI is off", async () => {
+  const file = path.join(scratch, "ai-radio.js"), whole = fs.readFileSync(file, "utf8"), index = path.join(scratch, "index.js");
+  const load = createRequire(index), noop = () => {};
+  for (const broken of [null, "throw new Error('x');", "syntax error (", "module.exports = {};", "module.exports = { AiRadio: function () { throw new Error('x'); } };",
+    "module.exports = { AiRadio: function () { this.start = this.stop = this.isReady = this.handle = function () { throw new Error('x'); }; } };"]) {
+    if (broken === null) fs.rmSync(file); else fs.writeFileSync(file, broken);
+    for (const f of [file, index]) delete load.cache[f];
+    const warned = [];
+    let c;
+    try {
+      const Fresh = load(index);
+      const logger = { info: noop, warn: (m) => warned.push(m), error: noop };
+      c = new Fresh({ coreCommand: { registerThirdPartyUI: noop, addPluginRestEndpoint: noop, sharedVars: { get: () => "en" }, ...fakeVolumio }, logger, configManager: {} });
+      Object.assign(c, { port: await freePort(), statusFile, pairDir, apiBaseFile, linkWindow: controller.linkWindow });
+      await c.onStart();
+      while (!c.pairKey || !c.expressServer.listening) await new Promise((r) => setTimeout(r, 20));
+      const at = (urlPath, method = "GET", body = "") => new Promise((resolve, reject) => {
+        const q = http.request({ host: "127.0.0.1", port: c.port, path: urlPath, method, headers: { "Content-Type": "application/json", Host: "localhost" } }, (r) => {
+          let b = "";
+          r.on("data", (d) => { b += d; }).on("end", () => resolve({ status: r.statusCode, body: b }));
+        });
+        q.on("error", reject).end(body);
+      });
+      fs.writeFileSync(statusFile, JSON.stringify({ state: "idle" }));
+      assert.equal((await at("/")).status, 200, String(broken));
+      const cloud = JSON.parse((await at("/api/cloud")).body);
+      assert.deepEqual([cloud.state, cloud.ai, cloud.pairKey], ["idle", false, c.pairKey.modulus]);
+      assert.equal(JSON.parse((await at("/api/tap", "POST", "{}")).body).error, "bad_command");
+      await assert.rejects(c.tapEndpoint({}), (e) => e === "bad_command");
+      await assert.rejects(c.aiEndpoint({ op: "status" }), (e) => ["ai_not_ready", "device_error"].includes(e));
+    } finally {
+      await c?.onStop();
+      fs.writeFileSync(file, whole);
+    }
+    assert.ok(warned.some((m) => m.includes("AI")), String(broken));
+  }
+  for (const f of [file, index]) delete load.cache[f];
+});
+
 test("AI: with a service switched off, only the others' own searches run; with none off, Volumio's search as before", async () => {
   const saved = controller.commandRouter;
   const asked = [];
-  controller.commandRouter = { ...saved, musicLibrary: { searchOnPlugin: async (type, name, query) => { asked.push([type, name, query.value]); return name === "qobuz" ? null : [{ items: [name] }]; } } };
+  controller.commandRouter = { ...saved, musicLibrary: { searchOnPlugin: async (type, name, query) => { asked.push([type, name, query.value]); if (name === "tidal") throw new Error("signed out"); return name === "qobuz" ? null : [{ items: [name] }]; } } };
   try {
-    const found = await controller._aiVolumio().search("a b", ["mpd", "qobuz"]);
-    assert.deepEqual(asked, [["music_service", "mpd", "a b"], ["music_service", "qobuz", "a b"]]);
+    const found = await controller._aiVolumio().search("a b", ["mpd", "qobuz", "tidal"]);
+    assert.deepEqual(asked, [["music_service", "mpd", "a b"], ["music_service", "qobuz", "a b"], ["music_service", "tidal", "a b"]]);
     assert.deepEqual(found, { navigation: { lists: [{ items: ["mpd"] }] } });
   } finally {
     controller.commandRouter = saved;

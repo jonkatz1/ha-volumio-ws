@@ -34,7 +34,20 @@ var net = require('net');
 var os = require('os');
 var TapHandler = require('./tap-command.js').TapHandler;
 var linking = require('./link-window.js');
-var aiRadio = require('./ai-radio.js');
+// AI playlists are an extra: without them the page, pairing, taps and remote access work as before.
+var aiRadio = null;
+var aiError = null;
+try {
+  aiRadio = require('./ai-radio.js');
+} catch (e) {
+  aiError = e;
+}
+var NO_AI = {
+  start: function () {},
+  stop: function () {},
+  isReady: function () { return false; },
+  handle: function () { return Promise.reject('ai_not_ready'); }
+};
 
 var DEFAULT_PORT = 7777;
 // T70-T round 5: Volumio's POST /api/v1/pluginEndpoint {endpoint: TAP_ENDPOINT, data} reaches
@@ -188,11 +201,17 @@ function ControllerLitGUI(context) {
     log: function (m) { if (logger) logger.warn(m); }
   });
   var self = this;
-  this.ai = new aiRadio.AiRadio({
-    volumio: this._aiVolumio(),
-    apiBase: function () { return readApiBase(self.apiBaseFile); },
-    log: function (m) { if (logger) logger.info(m); }
-  });
+  this.ai = NO_AI;
+  try {
+    if (aiError) throw aiError;
+    this.ai = new aiRadio.AiRadio({
+      volumio: this._aiVolumio(),
+      apiBase: function () { return readApiBase(self.apiBaseFile); },
+      log: function (m) { if (logger) logger.info(m); }
+    });
+  } catch (e) {
+    if (logger) logger.warn('[LitGUI] AI playlists are off: ' + (e && e.message ? e.message : e));
+  }
 }
 
 /**
@@ -285,7 +304,7 @@ ControllerLitGUI.prototype._aiVolumio = function () {
     search: function (q, services) {
       if (!services) return aiRadio.localGet('/api/v1/search?query=' + encodeURIComponent(q));
       return Promise.all(services.map(function (s) {
-        return r().musicLibrary.searchOnPlugin('music_service', s, { value: q, uri: '/' });
+        return aiRadio.within(function () { return r().musicLibrary.searchOnPlugin('music_service', s, { value: q, uri: '/' }); });
       })).then(function (found) {
         return { navigation: { lists: [].concat.apply([], found.filter(Boolean)) } };
       });
@@ -298,7 +317,11 @@ ControllerLitGUI.prototype._aiVolumio = function () {
 
 /** T73 P1: Volumio's pluginEndpoint answers {success:true, data} or {success:false, error}. */
 ControllerLitGUI.prototype.aiEndpoint = function (data) {
-  return this.ai.handle(data);
+  try {
+    return this.ai.handle(data);
+  } catch (e) {
+    return Promise.reject('device_error');
+  }
 };
 
 /** T70-T round 5: the Volumio calls a tap may make (CoreCommandRouter). */
@@ -824,7 +847,7 @@ ControllerLitGUI.prototype._startExpress = function () {
       status.linkOpen = self.linkWindow.secondsLeft(status) > 0 && linking.waitsForCode(status);
       status.pairKey = self.pairKey ? self.pairKey.modulus : null;
       // LitGUI's server gives this player its AI keys: without them the page doesn't lead to AI playlists.
-      status.ai = self.ai.isReady();
+      try { status.ai = self.ai.isReady(); } catch (e) { status.ai = false; }
       delete status.unlinked; // for linkOpen only
     }
     res.status(200).json(status);

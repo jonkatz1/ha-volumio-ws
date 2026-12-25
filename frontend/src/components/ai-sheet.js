@@ -20,6 +20,7 @@ import { LitElement, html, css } from "lit";
 import { live } from "lit/directives/live.js";
 import "./litgui-icon.js";
 import { renderConsentSummary } from "./ai-consent.js";
+import { sourceNames } from "../utils/ai-sources.js";
 import {
   AiSession,
   COPY,
@@ -177,6 +178,7 @@ class LitguiAiSheet extends LitElement {
       case "disclosure":
         return html`
           ${renderConsentSummary(this.mode === "app" ? consentDetailsUrl(this.adapter.aiSite, true) : consentDetailsUrl(siteOrigin()))}
+          ${sourceNames(s.status) ? html`<p class="hint">Sources in use: ${sourceNames(s.status)}. You can change them in Settings, under AI playlists.</p>` : ""}
           <div class="actions">
             <button class="primary" ?disabled=${s.busy} @click=${() => s.accept()}>Continue</button>
             <button ?disabled=${s.busy} @click=${this._close}>Not now</button>

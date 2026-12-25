@@ -434,6 +434,11 @@ function expectOk(e, required, optional) {
   });
 }
 
+/** consentMin, added by the server: the oldest version of AI's terms it accepts. */
+function minOk(data) {
+  return !own(data, 'consentMin') || nonNegInt(data.consentMin);
+}
+
 /** Different sources, any number of them. */
 function sourceList(v) {
   return Array.isArray(v) && new Set(v).size === v.length && v.every(function (s) { return SOURCES.indexOf(s) !== -1; });
@@ -445,9 +450,9 @@ function parseOp(data) {
   var k = function (extra, optional) { return exactKeys(data, BASE_KEYS.concat(extra), optional); };
   switch (op) {
     case 'status':
-      return k([]) ? { op: op } : null;
+      return k([], ['consentMin']) && minOk(data) ? { op: op, consentMin: data.consentMin } : null;
     case 'build': {
-      if (!k(['prompt', 'count', 'expect'], ['seed'])) return null;
+      if (!k(['prompt', 'count', 'expect'], ['seed', 'consentMin']) || !minOk(data)) return null;
       // ≤ 200 Unicode code points, the Worker's count (P8)
       if (typeof data.prompt !== 'string' || Array.from(data.prompt).length > 200) return null;
       var prompt = clip(data.prompt, 200);
@@ -456,7 +461,7 @@ function parseOp(data) {
       var seed = own(data, 'seed') ? data.seed : null;
       if (seed !== null && !(exactKeys(seed, ['marker']) && typeof seed.marker === 'string' && HEX12.test(seed.marker))) return null;
       if (!expectOk(data.expect, ['epoch', 'jobSeq', 'consentGen', 'historyGen'])) return null;
-      return { op: op, prompt: prompt, count: data.count, seedMarker: seed ? seed.marker : null, expect: data.expect };
+      return { op: op, prompt: prompt, count: data.count, seedMarker: seed ? seed.marker : null, consentMin: data.consentMin, expect: data.expect };
     }
     case 'place': {
       if (!k(['jobId', 'jobToken', 'choice', 'stateToken'], ['expect'])) return null;
@@ -483,7 +488,8 @@ function parseOp(data) {
         return { op: 'withdraw', clear: clear, expect: data.expect };
       }
       if (!k(['version', 'expect'])) return null;
-      if (data.version !== CONSENT_VERSION) return null;
+      // a newer text on the server needs no new plugin: it decides from status's consentVersion what is current
+      if (!nonNegInt(data.version) || data.version < CONSENT_VERSION) return null;
       if (!expectOk(data.expect, ['epoch', 'consentGen'])) return null;
       return { op: 'consent', version: data.version, expect: data.expect };
     case 'clearHistory':
@@ -520,7 +526,13 @@ function AiRadio(opts) {
   this.now = opts.now || Date.now;
   // monotonic ms: deadlines that a wall-clock step must not stretch (P8)
   this.mono = opts.mono || function () { return Number(process.hrtime.bigint() / 1000000n); };
-  this.setTimer = opts.setTimer || function (fn, ms) { var t = setTimeout(fn, ms); if (t.unref) t.unref(); return t; };
+  var setTimer = opts.setTimer || function (fn, ms) { var t = setTimeout(fn, ms); if (t.unref) t.unref(); return t; };
+  // An error in a timer would end Volumio, which runs the plugins in its own process.
+  this.setTimer = function (fn, ms) {
+    return setTimer(function () {
+      try { fn(); } catch (e) { this.log('[LitGUI] ai-timer-error: ' + (e && e.message ? e.message : e)); }
+    }.bind(this), ms);
+  }.bind(this);
   this.clearTimer = opts.clearTimer || clearTimeout;
   this.log = opts.log || function () {};
   this.tokenFile = opts.tokenFile || TOKEN_FILE;
@@ -891,7 +903,7 @@ AiRadio.prototype._maybeCompact = function (force) {
 };
 
 /** §22.1 step 4. Throws replay_horizon / unauthorized / busy. */
-AiRadio.prototype._journalFilter = function (ts, nonce) {
+AiRadio.prototype._journalFilter = function (ts, nonce, sync) {
   var j = this.journal;
   this._maybeCompact(false);
   if (!(ts > j.horizon)) fail('replay_horizon');
@@ -914,7 +926,7 @@ AiRadio.prototype._journalFilter = function (ts, nonce) {
     } else {
       fd = io.open(this.journalPath, C.O_WRONLY | C.O_APPEND | O_NOFOLLOW);
       io.write(fd, ts + ' ' + nonce + '\n');
-      io.fdatasync(fd);
+      if (sync) io.fdatasync(fd); // a status, asked every 1.5 s, changes nothing: not worth a write to the card
     }
   } catch (e) {
     // The filter is skipped for this request; the generation fences still hold (test 56).
@@ -961,7 +973,7 @@ AiRadio.prototype._admit = function (data) {
   }
   if (!okMac) fail('unauthorized');
   if (!constEq(data.owner, tok.owner)) fail('unauthorized');
-  this._journalFilter(a.ts, a.nonce);
+  this._journalFilter(a.ts, a.nonce, data.op !== 'status');
   if (!UUID_RE.test(data.owner)) fail('bad_request');
   var op = parseOp(data);
   if (!op) fail('bad_request');
@@ -995,7 +1007,7 @@ AiRadio.prototype._rejection = function (e) {
 AiRadio.prototype._dispatch = function (op, tok) {
   if (op.op === 'status') {
     this._retryUncertain();
-    var out = this._status();
+    var out = this._status(op.consentMin);
     var self = this;
     return new Promise(function (resolve) {
       var t = self.setTimer(function () { resolve(null); }, HAS_WAIT_MS);
@@ -1027,10 +1039,10 @@ AiRadio.prototype._cas = function (expect) {
   if (!ok) fail('stale_gen');
 };
 
-AiRadio.prototype._consentCurrent = function () {
+AiRadio.prototype._consentCurrent = function (min) {
   var c = this.state.consent;
   var id = this.state.identity;
-  return !!c && !!id && c.version === CONSENT_VERSION && c.owner === id.owner && c.deviceId === id.deviceId;
+  return !!c && !!id && c.version >= Math.max(CONSENT_VERSION, min || 0) && c.owner === id.owner && c.deviceId === id.deviceId;
 };
 
 /** Commit or answer: ok -> continue; uncertain -> ai_uncertain with the op's effects skipped. */
@@ -1163,11 +1175,12 @@ AiRadio.prototype._publicJob = function (job) {
   return out;
 };
 
-AiRadio.prototype._status = function () {
-  var consent = this._consentCurrent();
+AiRadio.prototype._status = function (consentMin) {
+  var consent = this._consentCurrent(consentMin);
   var out = {
     enabled: consent,
     consent: consent,
+    consentVersion: this._consentCurrent() ? this.state.consent.version : 0,
     uncertain: this.uncertain,
     gens: copyGens(this.state.gens),
     radio: { on: false }
@@ -1193,7 +1206,7 @@ AiRadio.prototype._statusCurrent = function (out) {
       out.radio.current = { position: s.position, marker: marker(salt, cur.uri), salt: salt };
       // P24: the seed fields Build will verify, from this same snapshot; the sheet displays and
       // hashes exactly these. Absent: "Use current track" isn't offered for this item.
-      var p = seedProjection(cur);
+      var p = this._off().indexOf(cur.service) === -1 ? seedProjection(cur) : null;
       if (p) out.radio.current.seed = p;
     }
   } catch (e) {}
@@ -1216,7 +1229,7 @@ AiRadio.prototype._expireReady = function () {
 
 AiRadio.prototype._build = function (op, tok) {
   this._cas(op.expect);
-  if (!this._consentCurrent()) fail('consent_required');
+  if (!this._consentCurrent(op.consentMin)) fail('consent_required');
   if (this.job && LIVE[this.job.phase]) fail('busy');
   var next = this._clone();
   next.gens.jobSeq += 1;
@@ -1387,7 +1400,7 @@ AiRadio.prototype._setSources = function (op) {
     return self._sources().then(function (sources) {
       return { enabled: self._consentCurrent(), gens: copyGens(self.state.gens), sources: sources };
     });
-  }, function () { fail('busy'); });
+  }, function () { fail('ai_not_ready'); });
 };
 
 /** What this Build may use. */
@@ -1395,7 +1408,7 @@ AiRadio.prototype._services = function (job) {
   var self = this;
   return Promise.resolve()
     .then(function () { self._gate(job); return self._playerHas(); })
-    .catch(function (e) { if (e instanceof JobStop) throw e; return ['mpd']; })
+    .catch(function (e) { throw e instanceof JobStop ? e : new JobStop('unreachable'); })
     .then(function (has) {
       var on = has.filter(function (s) { return job.off.indexOf(s) === -1; });
       if (!on.length) throw new JobStop('source_off');
@@ -2174,6 +2187,7 @@ AiRadio.prototype._cancel = function (op) {
 
 AiRadio.prototype._consent = function (op) {
   this._cas(op.expect);
+  if (this._consentCurrent() && op.version < this.state.consent.version) fail('bad_request');
   var next = this._clone();
   next.consent = { version: op.version, owner: next.identity ? next.identity.owner : '', deviceId: next.identity ? next.identity.deviceId : '' };
   next.gens.consentGen += 1;
@@ -2259,6 +2273,15 @@ function defaultPostStep(ai) {
 }
 
 /** GET http://127.0.0.1:3000<path> (fixed destination), 8 s of silence or 20 s in all, 4 MiB cap, JSON. */
+/** `search`'s answer, or null when it fails or takes longer than any other read of the player may. */
+function within(search) {
+  var timer;
+  return Promise.race([
+    Promise.resolve().then(search),
+    new Promise(function (resolve) { timer = setTimeout(resolve, PLAYER_READ_MS, null); })
+  ]).catch(function () { return null; }).finally(function () { clearTimeout(timer); });
+}
+
 function localGet(pathAndQuery) {
   var timer;
   return new Promise(function (resolve, reject) {
@@ -2282,5 +2305,6 @@ module.exports = {
   songKey: songKey,
   parseToken: parseToken,
   localGet: localGet,
+  within: within,
   CONSENT_VERSION: CONSENT_VERSION
 };

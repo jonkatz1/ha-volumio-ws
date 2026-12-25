@@ -16,7 +16,7 @@ import { resolveArt, resolvePlayerArt } from "./utils/format-utils.js";
 import { safeGet, safeSet, safeRemove } from "./utils/storage-utils.js";
 import { createAdapter } from "./adapters/index.js";
 import { AI_PARAM, aiCard, aiSourcesLink, pairErrorMessage } from "./utils/cloud-labels.js";
-import { readSources, sourceRows, switchSource } from "./utils/ai-sources.js";
+import { readStatus, sourceRows, switchSource } from "./utils/ai-sources.js";
 import { COPY } from "./utils/ai-flow.js";
 import { APP_VERSION } from "./version.js";
 import "./components/litgui-icon.js";
@@ -55,6 +55,7 @@ const SERVICE_DISPLAY = {
 
 // A list the player hasn't answered after this gets a note (_askList).
 const LIST_SLOW_MS = 10000;
+const AI_ASK_MS = 600000;
 
 /** Adapters and the HA services: no answer came, the content says nothing. */
 const isMissed = (result) => !result || !!(result.missed || result.response?.missed);
@@ -140,7 +141,7 @@ class VolumioPanel extends LitElement {
       _cloudStatus: { type: Object, state: true },
       _cloudPairPending: { type: Boolean, state: true },
       _cloudPairError: { type: String, state: true },
-      _aiSources: { type: Object, state: true },
+      _aiStatus: { type: Object, state: true },
       _aiSourcesBusy: { type: Boolean, state: true },
     };
   }
@@ -744,9 +745,12 @@ class VolumioPanel extends LitElement {
     const wanted = this._mode === "cloud" && this._takeAiParam(); // what it was opened for (cloud-labels.js aiLink)
     this._aiWanted = wanted === "1";
     if (wanted === "sources") this._activeView = "settings";
-    this._aiSources = null; // the AI status Settings shows the sources of; null: AI isn't available
+    this._aiStatus = null; // the cloud player: the AI status, as last read; null: not available, or not known yet
+    this._aiAsking = false;
     this._aiSourcesBusy = false;
-    this._aiSourcesRead = false;
+    this._aiSourcesShown = false;
+    this._aiTimer = null;
+    this._onVisible = () => { if (document.visibilityState === "visible") this._askAi(); };
     this._queueScroll = null; // {added, at, queue: the last _queue scrolled, focused} after an AI add
     this._toastMessage = "";
     this._toastOpen = false;
@@ -860,7 +864,13 @@ class VolumioPanel extends LitElement {
       // handshake, cloud-connection-trouble on each failure while in trouble, litgui-unauthorized on a REST 401.
       const emit = (type, detail) =>
         this.dispatchEvent(new CustomEvent(type, { bubbles: true, composed: true, detail }));
-      this._adapter.onConnected = () => emit("cloud-connected", {});
+      this._adapter.onConnected = () => {
+        emit("cloud-connected", {});
+        this._askAi();
+      };
+      // LitGUI can switch AI on and off while the page is open.
+      document.addEventListener("visibilitychange", this._onVisible);
+      this._aiTimer = setInterval(this._onVisible, AI_ASK_MS);
       this._adapter.onConnectionTrouble = (info) => emit("cloud-connection-trouble", info);
       this._adapter.onUnauthorized = () => emit("litgui-unauthorized", {});
       this._adapter
@@ -892,6 +902,8 @@ class VolumioPanel extends LitElement {
   disconnectedCallback() {
     super.disconnectedCallback();
     this._adapter.disconnect();
+    document.removeEventListener("visibilitychange", this._onVisible);
+    clearInterval(this._aiTimer);
     if (this._cloudPollTimer !== null) {
       clearInterval(this._cloudPollTimer);
       this._cloudPollTimer = null;
@@ -1500,9 +1512,9 @@ class VolumioPanel extends LitElement {
     this._onAiOpen();
   }
 
-  /** The cloud player's sheet says itself when AI is off; the player's own page then has no button. */
+  /** Only when the player and LitGUI say that AI is available. */
   get _aiOffered() {
-    return this._mode === "cloud" || (this._mode === "volumio" && this._cloudStatus?.ai === true);
+    return this._mode === "cloud" ? !!this._aiStatus : this._mode === "volumio" && this._cloudStatus?.ai === true;
   }
 
   _renderQueuePanel() {
@@ -1820,7 +1832,7 @@ class VolumioPanel extends LitElement {
         .cloudStatus=${this._cloudStatus}
         .cloudPairPending=${this._cloudPairPending}
         .cloudPairError=${this._cloudPairError}
-        .aiSources=${sourceRows(this._aiSources)}
+        .aiSources=${sourceRows(this._aiStatus)}
         .aiSourcesBusy=${this._aiSourcesBusy}
         .aiSourcesLink=${this._mode === "volumio" ? aiSourcesLink(this._cloudStatus) : null}
         @litgui-ai-source=${this._onAiSource}
@@ -2807,21 +2819,28 @@ class VolumioPanel extends LitElement {
     }, 1500);
   }
 
-  /** The cloud player's Settings: the sources of AI playlists, read each time they open. */
-  async _syncAiSources() {
-    const shown = this._mode === "cloud" && this._activeView === "settings";
-    if (shown === this._aiSourcesRead) return;
-    this._aiSourcesRead = shown;
-    if (!shown) return;
-    const status = await readSources((body) => this._adapter.aiRequest(body));
-    if (!this._aiSourcesBusy) this._aiSources = status;
+  /** The cloud player: is AI available on this player? Without an answer, what was known stays. */
+  async _askAi() {
+    if (this._mode !== "cloud" || this._aiAsking) return;
+    this._aiAsking = true;
+    const status = await readStatus((body) => this._adapter.aiRequest(body));
+    this._aiAsking = false;
+    if (status !== undefined && !this._aiSourcesBusy) this._aiStatus = status;
+  }
+
+  /** Settings shows the sources of AI playlists as they are now. */
+  _syncAiSources() {
+    const shown = this._activeView === "settings";
+    if (shown === this._aiSourcesShown) return;
+    this._aiSourcesShown = shown;
+    if (shown) this._askAi();
   }
 
   async _onAiSource(e) {
-    if (this._aiSourcesBusy || !this._aiSources) return;
+    if (this._aiSourcesBusy || !this._aiStatus) return;
     this._aiSourcesBusy = true;
-    const { status, message } = await switchSource((body) => this._adapter.aiRequest(body), this._aiSources, e.detail.id, e.detail.on);
-    this._aiSources = status;
+    const { status, message } = await switchSource((body) => this._adapter.aiRequest(body), this._aiStatus, e.detail.id, e.detail.on);
+    this._aiStatus = status;
     this._aiSourcesBusy = false;
     if (message) this._showToast(message);
   }

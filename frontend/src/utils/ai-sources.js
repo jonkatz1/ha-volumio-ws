@@ -18,13 +18,19 @@ export function sourceRows(status) {
   }));
 }
 
-/** The status, or null when AI isn't available on this player. */
-export async function readSources(request) {
+/** The sources in use, in words; "" when they aren't known. */
+export function sourceNames(status) {
+  return (sourceRows(status) || []).filter((s) => s.on && s.available).map((s) => s.name).join(", ");
+}
+
+/** The AI status; null: AI isn't available on this player; undefined: no answer, so not known. */
+export async function readStatus(request) {
   try {
-    const r = await request({ op: "status" });
-    return r.status === 200 && r.body && sourceRows(r.body) ? r.body : null;
+    const { status, body } = await request({ op: "status" });
+    if (status === 200) return body?.gens ? body : null;
+    return ["ai_not_ready", "plugin_outdated"].includes(body?.error) ? null : undefined;
   } catch {
-    return null;
+    return undefined;
   }
 }
 
@@ -41,8 +47,9 @@ export async function switchSource(request, status, id, on) {
   } catch {
     // no answer: what the player has now says whether it arrived
   }
-  const now = await readSources(request);
-  if (now && now.sources.on.includes(id) === on) return { status: now, message: "" };
+  const now = await readStatus(request);
+  if (now === undefined) return { status, message: errorCopy(code) };
+  if (now?.sources?.on.includes(id) === on) return { status: now, message: "" };
   const changed = code === "state_changed" || code === "stale_gen";
   return { status: now, message: changed ? "This was changed on another page. Check it and try again." : errorCopy(code) };
 }

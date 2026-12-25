@@ -25,10 +25,9 @@ import { AiSession, COPY } from "../../frontend/src/utils/ai-flow.js";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "..", "..");
 const SITE = process.env.LITGUI_SITE_DIR || path.join(path.dirname(repoRoot), path.basename(repoRoot).replace(/^ha-volumio-ws/, "litgui-site"));
-// Pinned: the litgui-site tip this plugin round was built against (T73 P1 consent v5: site 8742533, with the
-// radio.current.seed allowlist the P26 seeded-build test needs).
+// Pinned: the launch line of litgui-site this plugin goes with.
 // Override with LITGUI_SITE_REF to run against a newer site commit.
-const PINNED_SITE_REF = "87425339126fb3683d1a9dd1f85f44b82dba7626";
+const PINNED_SITE_REF = "74e65e3770cfe45f8ef82efda3338466dc6b8e60";
 const REF = process.env.LITGUI_SITE_REF || PINNED_SITE_REF;
 const DEPS = process.env.LITGUI_SITE_DEPS || SITE;
 if (!fs.existsSync(path.join(SITE, "tunnel-auth-worker", "worker.js"))) throw new Error(`no litgui-site checkout at ${SITE} (set LITGUI_SITE_DIR)`);
@@ -106,6 +105,7 @@ const limiter = () => ({ limit: async () => ({ success: true }) });
 function setup() {
   const raw = new DatabaseSync(":memory:");
   raw.exec(fs.readFileSync(path.join(mirror, "schema.sql"), "utf8"));
+  raw.exec("UPDATE ai_config SET enabled = 1, admit = 'all'"); // as LitGUI opens it
   const user = crypto.randomUUID();
   const dev = crypto.randomUUID();
   const jti = crypto.randomUUID();
@@ -217,7 +217,7 @@ test("route: the pinned site commit loads; status through the Worker reaches the
   assert.equal(s.consent, false);
   assert.match(s.gens.epoch, /^[0-9a-f]{32}$/);
   assert.equal(env.forwarded.length, 1);
-  assert.deepEqual(Object.keys(env.forwarded[0]).sort(), ["auth", "op", "owner"], "the Worker added auth + owner");
+  assert.deepEqual(Object.keys(env.forwarded[0]).sort(), ["auth", "consentMin", "op", "owner"], "the Worker added auth, owner and the oldest terms it accepts");
 }));
 
 // ── G1 ─────────────────────────────────────────────────────────────────────────

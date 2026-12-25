@@ -113,7 +113,7 @@ test("the wrapper replaces the token between the plugin's two reads -> the text 
 test("a valid MAC + status -> the minimal status (gens, consent, current marker)", withEnv(async (env) => {
   env.start();
   const s = await env.status();
-  assert.deepEqual(Object.keys(s).sort(), ["consent", "enabled", "gens", "radio", "reason", "sources", "uncertain"]);
+  assert.deepEqual(Object.keys(s).sort(), ["consent", "consentVersion", "enabled", "gens", "radio", "reason", "sources", "uncertain"]);
   assert.equal(s.enabled, false);
   assert.equal(s.consent, false);
   assert.equal(s.reason, "consent_required");
@@ -2574,8 +2574,8 @@ test("sources: LitGUI's own switch and the customer's both count; a server that 
 test("sources: a starting track from one that is off ends the build with its own code, and nothing is sent", withEnv(async (env) => {
   env.start();
   await env.consent();
-  await choose(env, ["qobuz"]);
   const s = await env.status();
+  await choose(env, ["qobuz"]); // on another page, after this one confirmed the track
   const r = await env.send("build", env.buildFields(s.gens, { seed: { marker: env.seedMarker(s) } }));
   assert.deepEqual([r.ok.job.phase, r.ok.job.error, env.steps.length], ["failed", "seed_source_off", 0]);
 }));
@@ -2637,3 +2637,92 @@ test("sources: a Volumio that doesn't say what it has holds status up for 2 s at
   const r = await asked;
   assert.ok(r.ok && r.ok.gens && !("sources" in r.ok));
 }));
+
+// ── reviews of the launch build ───────────────────────────────────────────────
+
+test("consent: a newer version than this plugin's is taken and reported; never an older one; the server says the oldest it accepts", withEnv(async (env) => {
+  env.start();
+  const agree = async (version) => { const g = (await env.status()).gens; return env.send("consent", { version, expect: { epoch: g.epoch, consentGen: g.consentGen } }); };
+  assert.equal((await env.status()).consentVersion, 0);
+  for (const v of [5, 0, -1, 6.5, "7", null, undefined]) assert.equal((await agree(v)).err, "bad_request", String(v));
+  assert.ok((await agree(6)).ok);
+  const min = async (consentMin) => (await env.send("status", consentMin === undefined ? {} : { consentMin })).ok;
+  assert.deepEqual([(await min()).consent, (await min(6)).consent, (await min()).consentVersion], [true, true, 6]);
+  const old = await min(7);
+  assert.deepEqual([old.consent, old.enabled, old.reason, old.radio], [false, false, "consent_required", { on: false }], "no track for terms not agreed to");
+  assert.equal((await env.send("build", { ...env.buildFields(old.gens), consentMin: 7 })).err, "consent_required");
+  assert.ok((await agree(7)).ok);
+  env.start();
+  assert.deepEqual([(await min(7)).consent, (await min(7)).consentVersion], [true, 7]);
+  assert.equal((await agree(6)).err, "bad_request", "an old tab doesn't take it back");
+  assert.ok((await env.send("build", { ...env.buildFields((await min()).gens), consentMin: 7 })).ok);
+  for (const bad of ["7", -1, 1.5, null]) assert.equal((await env.send("status", { consentMin: bad })).err, "bad_request");
+}));
+
+test("sources: the playing track of one that is off isn't in status, so it isn't offered as a start", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const { title, artist, album, uri } = env.v.queue[0];
+  assert.ok((await env.status()).radio.current.seed);
+  await choose(env, ["qobuz", "tidal"]);
+  const text = JSON.stringify(await env.status());
+  for (const x of [title, artist, album, uri]) assert.ok(!text.includes(x), x);
+  await choose(env, ALL);
+  assert.equal((await env.status()).radio.current.seed.title, title);
+}));
+
+test("sources: when Volumio can't say what it has, a build ends as unreachable and a switch is refused; neither guesses", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  const s = await env.status();
+  await env.advance(61000);
+  const browse = env.volumio.browse;
+  env.volumio.browse = () => Promise.reject(new Error("down"));
+  await env.send("build", env.buildFields(s.gens));
+  await flush();
+  const now = await env.status();
+  assert.deepEqual([now.job.phase, now.job.error, env.steps.length], ["failed", "unreachable", 0]);
+  assert.equal((await env.send("sources", { sources: ["mpd"], was: ALL, expect: { epoch: s.gens.epoch, consentGen: s.gens.consentGen } })).err, "ai_not_ready");
+  env.volumio.browse = browse;
+  assert.deepEqual((await env.status()).sources.on, ALL);
+}));
+
+test("a status isn't flushed to the card, what changes something is", withEnv(async (env) => {
+  env.start();
+  await env.consent();
+  let flushed = 0;
+  const { fdatasync } = env.io;
+  env.io.fdatasync = (fd) => { flushed++; return fdatasync(fd); };
+  for (let i = 0; i < 5; i++) await env.status();
+  assert.equal(flushed, 0);
+  assert.equal((await env.call(env.req("cancel", { jobId: `${hexN(16)}:1`, jobToken: hexN(16) }))).err, "job_not_found");
+  assert.equal(flushed, 1);
+  const once = env.req("status");
+  assert.ok((await env.call(once)).ok);
+  env.ai._loadJournal();
+  assert.equal((await env.call(once)).err, "unauthorized", "still only once");
+}));
+
+test("an error in one of its timers doesn't reach Volumio", withEnv(async (env) => {
+  const ai = env.start();
+  ai._token = () => { throw new Error("broken"); };
+  await env.advance(60000);
+  assert.ok(env.logs.some((l) => l.includes("ai-timer-error: broken")));
+}));
+
+test("one service's search that fails, throws or never ends counts as empty after 20 s", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { within } = require("../../plugin/ai-radio.js");
+  assert.equal(await within(() => Promise.resolve(5)), 5);
+  assert.equal(await within(() => Promise.reject(new Error("x"))), null);
+  assert.equal(await within(() => { throw new Error("x"); }), null);
+  let done = "waiting";
+  const hung = within(() => new Promise(() => {})).then((v) => { done = v; });
+  await flush();
+  t.mock.timers.tick(19999);
+  await flush();
+  assert.equal(done, "waiting");
+  t.mock.timers.tick(1);
+  await hung;
+  assert.equal(done, null);
+});

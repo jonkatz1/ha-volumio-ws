@@ -20,15 +20,16 @@ const shown = (props) => { const s = new Settings(); Object.assign(s, props); re
 /** The cloud player's Settings over a player that answers `answer(body)`. */
 async function page(answer, { mode = "cloud", view = "settings" } = {}) {
   const sent = [], said = [];
-  const p = bare(Panel, { _mode: mode, _activeView: view, _aiSources: null, _aiSourcesBusy: false, _aiSourcesRead: false, _showToast: (m) => said.push(m),
+  const p = bare(Panel, { _mode: mode, _activeView: view, _aiStatus: null, _aiAsking: false, _aiSourcesBusy: false, _aiSourcesShown: false, _queue: [], _showToast: (m) => said.push(m),
     _adapter: { aiRequest: async (body) => { sent.push(body); return answer(body, sent.length); } } });
-  await p._syncAiSources();
-  return { p, sent, said, set: (id, on) => p._onAiSource({ detail: { id, on } }), rows: () => sourceRows(p._aiSources) };
+  p._syncAiSources();
+  await new Promise((r) => setTimeout(r));
+  return { p, sent, said, set: (id, on) => p._onAiSource({ detail: { id, on } }), rows: () => sourceRows(p._aiStatus) };
 }
 const ok = (on, more) => ({ status: 200, body: { gens, sources: { has: ALL, on }, serverOff: [], ...more } });
 
 test("no group while AI is off, on Volumio 3, on an older player, or in Home Assistant", async () => {
-  for (const answer of [{ status: 503, body: { error: "ai_not_ready" } }, { status: 502, body: null }, { status: 200, body: { gens } }]) {
+  for (const answer of [{ status: 200, body: { enabled: false, reason: "ai_not_ready" } }, { status: 503, body: { error: "ai_not_ready" } }, { status: 502, body: null }, { status: 200, body: { gens } }]) {
     const { rows } = await page(() => answer);
     assert.equal(rows(), null);
   }
@@ -88,4 +89,41 @@ test("the player's own page only shows the way: this player's Settings in the cl
   } finally {
     Object.assign(globalThis, saved);
   }
+});
+
+test("the cloud player's AI button: only once the player and LitGUI say AI is available, and it follows a change by itself", async () => {
+  let answer = () => ({ status: 200, body: { enabled: false, reason: "ai_not_ready" } });
+  const { p } = await page(() => answer(), { view: "now-playing" });
+  Object.assign(p._adapter, { getState: () => ({}), getVolumioUrl: () => "" });
+  const button = () => spell(p._renderQueuePanel()).includes('title="AI playlists"');
+  assert.equal(button(), false, "not known yet");
+  await p._askAi();
+  assert.equal(button(), false, "off");
+  answer = () => { throw new Error("offline"); };
+  await p._askAi();
+  assert.equal(button(), false, "still not known");
+  answer = () => ok(ALL);
+  await p._askAi();
+  assert.equal(button(), true, "LitGUI opened it");
+  for (const passing of [() => { throw new Error("offline"); }, () => ({ status: 502, body: { error: "device_unreachable" } }), () => ({ status: 429, body: { error: "rate_limited" } })]) {
+    answer = passing;
+    await p._askAi();
+    assert.equal(button(), true, "a passing fault");
+  }
+  for (const off of [{ status: 503, body: { error: "ai_not_ready" } }, { status: 200, body: { enabled: false, reason: "ai_not_ready" } }]) {
+    answer = () => ok(ALL);
+    await p._askAi();
+    answer = () => off;
+    await p._askAi();
+    assert.equal(button(), false, "LitGUI closed it");
+  }
+});
+
+test("the terms show the sources in use: a choice that was lost with them is seen before agreeing", async () => {
+  const Sheet = customElements.get("litgui-ai-sheet");
+  const terms = (status) => spell(bare(Sheet, { open: true, mode: "cloud", _menu: false, _session: { view: "disclosure", status, message: "", busy: false } }).render());
+  const s = { gens, sources: { has: ALL, on: ["mpd", "qobuz"] }, serverOff: ["qobuz"] };
+  assert.match(terms(s), /Sources in use: My music\. You can change them in Settings/);
+  assert.match(terms({ ...s, sources: { has: ALL, on: ALL }, serverOff: [] }), /Sources in use: My music, Qobuz, Tidal\./);
+  assert.doesNotMatch(terms({ gens }), /Sources in use/, "a player that doesn't say");
 });

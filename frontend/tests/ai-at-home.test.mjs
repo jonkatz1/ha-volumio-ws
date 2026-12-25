@@ -27,7 +27,7 @@ test("AI off at LitGUI, or no account, or Volumio 3: the queue has no AI button;
     assert.equal(button(status), false, JSON.stringify(status));
   }
   assert.equal(button(on), true);
-  assert.equal(button(null, "cloud"), true, "there the sheet says it");
+  assert.equal(button(null, "cloud"), false);
   assert.equal(button(null, "ha"), false);
   assert.deepEqual(aiCard({ ...on, ai: false }), { text: "AI playlists aren't available on this player right now." });
 });

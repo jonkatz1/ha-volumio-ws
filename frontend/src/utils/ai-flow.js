@@ -116,7 +116,7 @@ const ERROR_COPY = {
   plan_invalid: NOT_BUILT_COPY,
   pick_invalid: NOT_BUILT_COPY,
   too_large: "This request is too large for AI playlists. Try a shorter or more specific prompt.",
-  service_off: "AI playlists can't use your music services right now. Try again later.",
+  service_off: "AI playlists can't use the sources you have switched on right now. Switch on another one in Settings, under AI playlists, or try again later.",
   seed_service_off: "AI playlists can't use this track's music service right now. Build without the current track, or start from another one.",
   source_off: "None of the sources switched on for AI playlists is on this player. Switch one on in Settings, under AI playlists.",
   seed_source_off: "This track's source is switched off for AI playlists. Switch it on in Settings, build without the current track, or start from another one.",
@@ -432,7 +432,7 @@ export class AiSession {
       return { error: "network", status: 0 };
     }
     const b = r && r.body && typeof r.body === "object" ? r.body : {};
-    if (r.status === 200) return { ok: true, data: b };
+    if (r.status === 200) return b.reason === "ai_not_ready" ? { error: b.reason, status: 503 } : { ok: true, data: b };
     return { error: typeof b.error === "string" ? b.error : "network", status: r.status, gens: b.gens };
   }
 
