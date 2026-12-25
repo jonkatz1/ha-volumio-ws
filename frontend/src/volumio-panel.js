@@ -15,7 +15,8 @@ import { detectQuality } from "./utils/quality-utils.js";
 import { resolveArt, resolvePlayerArt } from "./utils/format-utils.js";
 import { safeGet, safeSet, safeRemove } from "./utils/storage-utils.js";
 import { createAdapter } from "./adapters/index.js";
-import { pairErrorMessage } from "./utils/cloud-labels.js";
+import { AI_PARAM, aiCard, pairErrorMessage } from "./utils/cloud-labels.js";
+import { COPY } from "./utils/ai-flow.js";
 import { APP_VERSION } from "./version.js";
 import "./components/litgui-icon.js";
 import "./components/top-bar.js";
@@ -30,6 +31,7 @@ import "./components/search-results.js";
 import "./components/breadcrumb-bar.js";
 import "./components/context-menu.js";
 import "./components/toast-notification.js";
+import "./components/ai-sheet.js";
 import "./components/playlist-list.js";
 import "./components/playlist-detail.js";
 import "./components/favorites-view.js";
@@ -106,6 +108,7 @@ class VolumioPanel extends LitElement {
       _ctxTarget: { type: Object, state: true },
       _ctxPlaylists: { type: Array, state: true },
       // Toast state
+      _aiOpen: { type: Boolean, state: true },
       _toastMessage: { type: String, state: true },
       _toastOpen: { type: Boolean, state: true },
       _toastUndo: { type: String, state: true },
@@ -280,6 +283,18 @@ class VolumioPanel extends LitElement {
           align-items: center;
           justify-content: center;
           padding: 0;
+        }
+
+        .queue-clear-btn.queue-ai-btn {
+          width: auto;
+          border-radius: 16px;
+          padding: 0 10px 0 8px;
+          gap: 4px;
+        }
+
+        .queue-ai-btn span {
+          font-size: 12px;
+          font-weight: 600;
         }
 
         .queue-clear-btn:hover {
@@ -722,6 +737,9 @@ class VolumioPanel extends LitElement {
     this._ctxTarget = null;
     this._ctxPlaylists = [];
     // Toast state
+    this._aiOpen = false;
+    this._aiWanted = this._mode === "cloud" && this._takeAiParam(); // opened for its AI sheet (cloud-labels.js aiCard)
+    this._queueScroll = null; // {added, at, queue: the last _queue scrolled, focused} after an AI add
     this._toastMessage = "";
     this._toastOpen = false;
     this._toastUndo = null;
@@ -859,6 +877,7 @@ class VolumioPanel extends LitElement {
           console.error("[volumio-panel] Adapter connect failed:", err);
         });
       this._adapterConnected = true;
+      this._fetchCloudStatus(); // whether AI is on here
     }
   }
 
@@ -958,6 +977,8 @@ class VolumioPanel extends LitElement {
     // gate: the poll is a plain same-origin fetch and must not depend on
     // the WebSocket adapter being connected.
     this._syncCloudPolling();
+    this._scrollToAdded();
+    this._openWantedAi();
 
     // Side effects gate on adapter readiness rather than hass/panel
     // changes. Works for both modes:
@@ -1186,6 +1207,8 @@ class VolumioPanel extends LitElement {
         @volumio-context-close=${() => { this._ctxOpen = false; }}
       ></volumio-context-menu>
 
+      ${this._renderAiSheet()}
+
       <volumio-toast-notification
         ?open=${this._toastOpen}
         message="${this._toastMessage}"
@@ -1353,6 +1376,8 @@ class VolumioPanel extends LitElement {
           @volumio-context-close=${() => { this._ctxOpen = false; }}
         ></volumio-context-menu>
 
+        ${this._renderAiSheet()}
+
         <volumio-toast-notification
           ?open=${this._toastOpen}
           message="${this._toastMessage}"
@@ -1387,6 +1412,89 @@ class VolumioPanel extends LitElement {
     return html`<div class="right-zone pinned">${this._renderQueuePanel()}</div>`;
   }
 
+  /**
+   * T73 P1: the AI sheet. Cloud: the full sheet over /__litgui/ai. The player's own page: the way to it.
+   */
+  _renderAiSheet() {
+    const s = this._adapter.getState();
+    return html`
+      <litgui-ai-sheet
+        ?open=${this._aiOpen}
+        mode=${this._mode}
+        .adapter=${this._adapter}
+        .track=${{ title: s.title, artist: s.artist, uri: s.uri, position: s.queuePosition }}
+        .card=${aiCard(this._cloudStatus)}
+        @litgui-ai-close=${() => { this._aiOpen = false; }}
+        @litgui-ai-placed=${this._onAiPlaced}
+        @litgui-ai-missed=${(e) => this._showToast(e.detail.message)}
+      ></litgui-ai-sheet>
+    `;
+  }
+
+  /**
+   * An Add pressed in this page's AI sheet put its songs in the queue: show them. A sheet the user
+   * closed while the add ran doesn't open the queue over what they went on to; the toast says it.
+   */
+  _onAiPlaced(e) {
+    const { added, count, at } = e.detail;
+    this._showToast(!added
+      ? COPY.alreadyQueued
+      : added < count
+      ? `Added ${added} of ${count} songs to the queue`
+      : `Added ${added} song${added === 1 ? "" : "s"} to the queue`);
+    if (!this._aiOpen) return;
+    this._aiOpen = false;
+    this._showQueue = true;
+    // The plugin says where the first new song is (an older one doesn't: then they are the last ones).
+    // The pushed queue can arrive after the answer, and Clear and add pushes twice: until this expires every queue that comes in is scrolled once.
+    const scroll = { added, at, queue: null, focused: false };
+    this._queueScroll = scroll;
+    setTimeout(() => { if (this._queueScroll === scroll) this._queueScroll = null; }, 3000);
+  }
+
+  _scrollToAdded() {
+    const scroll = this._queueScroll;
+    if (!scroll || scroll.queue === this._queue || !this._showQueue) return;
+    const list = this.renderRoot.querySelector(".queue-list");
+    if (list && !scroll.focused) {
+      // the button that had the focus went with the sheet
+      list.focus({ preventScroll: true });
+      scroll.focused = true;
+    }
+    const row = list?.querySelectorAll(".queue-item")[scroll.at ?? Math.max(0, this._queue.length - scroll.added)];
+    if (!row) return;
+    scroll.queue = this._queue;
+    list.scrollTop += row.getBoundingClientRect().top - list.getBoundingClientRect().top;
+  }
+
+  _onAiOpen() {
+    // a phone shows one of them at a time; beside the player the queue stays
+    if (this._isMobile) this._showQueue = false;
+    this._aiOpen = true;
+    if (this._mode === "volumio") this._fetchCloudStatus();
+  }
+
+  /** Was this page opened for AI playlists? The address is cleaned: a reload doesn't open them again. */
+  _takeAiParam() {
+    const url = new URL(window.location.href);
+    if (url.searchParams.get(AI_PARAM) !== "1") return false;
+    url.searchParams.delete(AI_PARAM);
+    history.replaceState(history.state, "", url.pathname + url.search);
+    return true;
+  }
+
+  /** Once the song shown is known: the sheet offers it as a starting track. */
+  _openWantedAi() {
+    if (!this._aiWanted || !this._adapter.ready) return;
+    this._aiWanted = false;
+    this._onAiOpen();
+  }
+
+  /** The cloud player's sheet says itself when AI is off; the player's own page then has no button. */
+  get _aiOffered() {
+    return this._mode === "cloud" || (this._mode === "volumio" && this._cloudStatus?.ai === true);
+  }
+
   _renderQueuePanel() {
     const loading = this._queue.length === 0 && this._adapter.queueKnown === false;
     const s = this._adapter.getState();
@@ -1399,6 +1507,9 @@ class VolumioPanel extends LitElement {
           <span class="queue-title">Queue</span>
           <span class="queue-count">${loading ? "" : `${this._queue.length} track${this._queue.length !== 1 ? "s" : ""}`}</span>
           <div class="queue-actions">
+            ${this._aiOffered ? html`<button class="queue-clear-btn queue-ai-btn" @click=${this._onAiOpen} title="AI playlists">
+              <litgui-icon icon="mdi:creation"></litgui-icon><span>AI</span>
+            </button>` : ""}
             <button class="queue-clear-btn" @click=${this._onQueueSaveStart} title="Save as playlist">
               <litgui-icon icon="mdi:content-save-outline"></litgui-icon>
             </button>
@@ -1428,7 +1539,7 @@ class VolumioPanel extends LitElement {
             <button @click=${this._onQueueSaveConfirm}>Save</button>
           </div>
         ` : ""}
-        <div class="queue-list">
+        <div class="queue-list" tabindex="-1" role="region" aria-label="Queue">
           ${loading
             ? html`<div class="queue-empty-state" role="status">Loading queue…</div>`
             : this._queue.length === 0

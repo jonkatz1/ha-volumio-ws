@@ -861,9 +861,9 @@ test("cloud: only the documented status fields, each of its own type", async () 
   const good = { state: "error", detail: "claim failed HTTP 400", deviceId: "d", name: "Den", origin: "https://preview.example", claimed: false };
   try {
     fs.writeFileSync(statusFile, JSON.stringify({ ...good, unlinked: "b 1", token: "SECRET", linkOpen: "yes", pairKey: "x", __proto__x: 1, extra: { a: 1 } }));
-    assert.deepEqual(await getCloud(), { ...good, apiBase: "https://preview.example", linkOpen: true, pairKey: controller.pairKey.modulus });
+    assert.deepEqual(await getCloud(), { ...good, apiBase: "https://preview.example", linkOpen: true, pairKey: controller.pairKey.modulus, ai: false });
     fs.writeFileSync(statusFile, JSON.stringify({ state: "idle", detail: { a: 1 }, deviceId: 5, name: ["x"], origin: null, claimed: "true" }));
-    assert.deepEqual(await getCloud(), { state: "idle", apiBase: "https://preview.example", linkOpen: true, pairKey: controller.pairKey.modulus });
+    assert.deepEqual(await getCloud(), { state: "idle", apiBase: "https://preview.example", linkOpen: true, pairKey: controller.pairKey.modulus, ai: false });
     fs.writeFileSync(statusFile, JSON.stringify({ ...good, name: "x".repeat(5000) }));
     assert.equal((await getCloud()).name, undefined);
     for (const state of [undefined, 5, {}, "x".repeat(5000)]) {
@@ -1006,7 +1006,7 @@ test("tap: pluginEndpoint method resolves the answer; a bad tap rejects bad_comm
   volumioCalls.length = 0;
 });
 
-test("tap: onStart registers the litgui-tap pluginEndpoint; onStop removes it", async () => {
+test("tap + T73: onStart registers the litgui-tap and litgui-ai pluginEndpoints; onStop removes both", async () => {
   const added = [];
   const removed = [];
   const noop = () => {};
@@ -1016,10 +1016,20 @@ test("tap: onStart registers the litgui-tap pluginEndpoint; onStop removes it", 
     configManager: {},
   });
   c.port = await freePort();
+  // T73: the AI state and token paths point at fixtures (never the real /data or /run paths)
+  c.ai.dataDir = path.join(scratch, "fixture-ai-data");
+  c.ai.tokenFile = path.join(scratch, "fixture-ai-token");
   await c.onStart();
   await c.onStop();
-  assert.deepEqual(added, [{ endpoint: "litgui-tap", type: "user_interface", name: "litgui", method: "tapEndpoint" }]);
-  assert.deepEqual(removed, [{ endpoint: "litgui-tap" }]);
+  assert.deepEqual(added, [
+    { endpoint: "litgui-tap", type: "user_interface", name: "litgui", method: "tapEndpoint" },
+    { endpoint: "litgui-ai", type: "user_interface", name: "litgui", method: "aiEndpoint" },
+  ]);
+  assert.deepEqual(removed, [{ endpoint: "litgui-tap" }, { endpoint: "litgui-ai" }]);
+  assert.ok(fs.existsSync(path.join(scratch, "fixture-ai-data", "ai-history.json")), "AI state created in the fixture dir");
+  // T73: a LAN caller without a MAC is refused, and nothing answers but "not ready" without a token file
+  await assert.rejects(c.aiEndpoint({ op: "status" }), (e) => e === "ai_not_ready");
+  await assert.rejects(c.aiEndpoint("op=status"), (e) => e === "unauthorized");
 });
 
 test("tap (r6): a body over 4 KiB -> 413, nothing runs", async () => {
@@ -1074,6 +1084,30 @@ test("tap (r8): the latch is read inside the synchronous previous() call: anothe
     fakeVolumio.stateMachine.previousTrackonPrev = false;
     volumioCalls.length = 0;
     vm.uri = "track-1";
+  }
+});
+
+test("AI: a queued local track has its title in `name` (title null, as the mpd plugin queues it) -> the AI's queue read uses it", () => {
+  const sm = fakeVolumio.stateMachine;
+  const uri = "mnt/NAS/NAS/Music/Korn - Korn (Qobuz)/Korn - Clown (Album Version).flac";
+  sm.playQueue = { arrayQueue: [{ uri, service: "mpd", title: null, name: "Clown (Album Version)", artist: "Korn", album: "Korn" }] };
+  try {
+    assert.deepEqual(controller._aiVolumio().readState().queue, [{ uri, service: "mpd", title: "Clown (Album Version)", artist: "Korn", album: "Korn" }]);
+  } finally {
+    delete sm.playQueue;
+  }
+});
+
+test("AI: with a service switched off, only the others' own searches run; with none off, Volumio's search as before", async () => {
+  const saved = controller.commandRouter;
+  const asked = [];
+  controller.commandRouter = { ...saved, musicLibrary: { searchOnPlugin: async (type, name, query) => { asked.push([type, name, query.value]); return name === "qobuz" ? null : [{ items: [name] }]; } } };
+  try {
+    const found = await controller._aiVolumio().search("a b", ["mpd", "qobuz"]);
+    assert.deepEqual(asked, [["music_service", "mpd", "a b"], ["music_service", "qobuz", "a b"]]);
+    assert.deepEqual(found, { navigation: { lists: [{ items: ["mpd"] }] } });
+  } finally {
+    controller.commandRouter = saved;
   }
 });
 

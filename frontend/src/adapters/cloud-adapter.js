@@ -85,6 +85,29 @@ export class CloudAdapter extends VolumioAdapter {
   }
 
   /**
+   * T73 P1: one AI request to the Worker's POST /__litgui/ai (same origin, cookie + exact Origin;
+   * the Worker rebuilds the body, MACs it and forwards it to the plugin's litgui-ai endpoint).
+   * Resolves {status, body} (body null when not JSON); rejects only on a network failure.
+   * @param {object} body {op, ...fields}
+   */
+  async aiRequest(body) {
+    const res = await fetch(`${window.location.origin}/__litgui/ai`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      credentials: "same-origin",
+      redirect: "error",
+    });
+    let json = null;
+    try {
+      json = await res.json();
+    } catch (e) {
+      json = null;
+    }
+    return { status: res.status, body: json };
+  }
+
+  /**
    * Cloud pairing surface is LAN-only (the plugin's :7777 is not tunnel-mapped, by design — T56
    * ratification 3). Null stub, same contract as ha-adapter.js: callers read null as "no cloud
    * surface in this mode".

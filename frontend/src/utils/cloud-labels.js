@@ -9,6 +9,8 @@
  * renders a blank row.
  */
 
+import { COPY } from "./ai-flow.js";
+
 const STATE_LABELS = {
   unavailable: "Cloud service not running",
   idle: "Not paired",
@@ -169,4 +171,32 @@ export function pairErrorMessage(result) {
   if (status === 400 || status === 415) return "That code isn't valid. Check it and try again.";
   if (status >= 500) return "The device couldn't save the code. Try again.";
   return "Couldn't reach the device's pairing service. Try again.";
+}
+
+// Device ids are server-minted (the site's return-url.js checks the same shape).
+const DEVICE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+// The account sites the page leads to for AI: the player's status comes over plain http.
+const ACCOUNT_ORIGINS = new Set(["https://litgui.com", "https://preview.litgui.com"]);
+
+/** The cloud player opens with the AI sheet when its address has this (=1). */
+export const AI_PARAM = "ai";
+
+/**
+ * AI playlists on the player's own page: { text, href?, label? } for the sheet, by the player's cloud status.
+ * `ai`: LitGUI has AI on for this player (plugin/index.js). The link opens this player in the cloud player with the
+ * AI sheet open; the account site asks who that is, so it carries only the player's id.
+ */
+export function aiCard(status) {
+  if (status?.ai !== true) return { text: COPY.unavailableHere };
+  const text = "On your LitGUI dashboard, open this player, then AI in its queue.";
+  const site = dashboardLink(status.apiBase);
+  if (!site || !ACCOUNT_ORIGINS.has(new URL(site.href).origin)) return { text };
+  if (!DEVICE_ID.test(status.deviceId || "")) return { text, href: site.href, label: "Open LitGUI dashboard" };
+  const query = new URLSearchParams({ device: status.deviceId, path: `/?${AI_PARAM}=1` });
+  return {
+    text: "AI playlists open in the LitGUI cloud player, in your browser. You sign in there if you haven't yet.",
+    href: `${new URL(site.href).origin}/open?${query}`,
+    label: "Open AI playlists",
+  };
 }

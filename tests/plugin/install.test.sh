@@ -59,10 +59,13 @@ run_install() {  # run_install <function>...
     API_BASE_FILE="$CONF_DIR/api-base"
     PAIR_DIR="$R/var/lib/litgui-pair"
     PLUGIN_DIR="$R/plugin"
+    UNIT_FILE="$R/etc/systemd/system/litgui-tunnel.service"
+    AI_TMPFILES="$R/etc/tmpfiles.d/litgui-ai.conf"
     chown() { echo "chown $*" >> "$R/ops.log"; }
     chmod() { echo "chmod $*" >> "$R/ops.log"; command chmod "$@"; }
     useradd() { echo "useradd $*" >> "$R/ops.log"; }
-    systemctl() { echo "systemctl $*" >> "$R/ops.log"; }
+    systemctl() { echo "systemctl $*" >> "$R/ops.log"; [ "$1" != is-active ]; }
+    systemd-tmpfiles() { echo "systemd-tmpfiles $*" >> "$R/ops.log"; [ ! -e "$R/tmpfiles.fail" ]; }
     for f in "$@"; do "$f"; done
   ) > "$R/out.log" 2>&1
 }
@@ -75,6 +78,7 @@ run_install() {  # run_install <function>...
 WRAPPER_SRC="$(dirname "$INSTALL")/litgui-tunnel-wrapper.sh"
 run_main() {  # run_main <script> <cwd> [hook]
   mkdir -p "$R/usr/local/sbin" "$R/etc/systemd/system"
+  [ -e "$R/no-tmpfiles-dir" ] || mkdir -p "$R/etc/tmpfiles.d"
   (
     cd "$2" &&
       R="$R" INSTALL="$INSTALL" HOOK="${3:-:}" bash -c '
@@ -89,10 +93,14 @@ run_main() {  # run_main <script> <cwd> [hook]
         WRAPPER_DST="$R/usr/local/sbin/litgui-tunnel-wrapper"
         UNIT_FILE="$R/etc/systemd/system/litgui-tunnel.service"
         LINK_OPEN_FILE="$CONF_DIR/link-open"; BOOT_ID_FILE="$R/boot_id"
+        AI_TMPFILES="$R/etc/tmpfiles.d/litgui-ai.conf"
         PLUGIN_DIR="$R/plugin"
         chown() { echo "chown $*" >> "$R/ops.log"; }
         chmod() { echo "chmod $*" >> "$R/ops.log"; command chmod "$@"; }
-        systemctl() { echo "systemctl $*" >> "$R/ops.log"; }
+        AI_DIR="$R/run/litgui-ai"
+        STATUS_FILE="$R/run/litgui-tunnel/status.json"
+        systemctl() { echo "systemctl $*" >> "$R/ops.log"; if [ "$1" = is-active ]; then [ -e "$R/wont-stop" ]; fi; }
+        systemd-tmpfiles() { echo "systemd-tmpfiles $*" >> "$R/ops.log"; [ ! -e "$R/tmpfiles.fail" ]; }
         setup_user() { echo "setup_user" >> "$R/ops.log"; eval "$HOOK"; }
         main
       ' "$1"
@@ -358,6 +366,7 @@ seed_paired_install() {
   make_stage
   run_main "$R/stage/install.sh" "$R/stage"
   echo 00000000-0000-4000-8000-0000000000aa | tee "$R/var/lib/litgui-tunnel/device-id" > "$R/var/lib/litgui-tunnel/claimed"
+  mkdir -p "$R/run/litgui-ai"; ln -s "1 KEYS" "$R/run/litgui-ai/token" # as systemd-tmpfiles and the service made them
   mkdir -p "$R/run/litgui-tunnel"; echo '{"state":"running"}' > "$R/run/litgui-tunnel/status.json"
   cp "$R/var/lib/litgui-tunnel/device.key" "$R/victims/old.key"
   : > "$R/ops.log"
@@ -370,7 +379,7 @@ case_t59_uninstall_ends_remote_access() {
   run_uninstall inactive
   check "exit 0" test $? = 0
   check "service stopped and disabled first" test "$(head -n1 "$R/ops.log")" = "systemctl disable --now litgui-tunnel.service"
-  check "unit, wrapper, config, key, pairing and status gone" test -z "$(installed_left)"
+  check "unit, wrapper, config, key, pairing, status and what AI uses gone" test -z "$(installed_left)"
   check "service user removed" grep -qxF "userdel litgui-tunnel" "$R/ops.log"
   check "a planted symlink is not followed" victims_intact
   run_main "$R/stage/install.sh" "$R/stage"
@@ -394,6 +403,79 @@ case_posix_sh_syntax() {
 }
 
 # ======================================================================
+# ---- T73 P1: the AI runtime dir (design §4.2) ----
+unit_file() { cat "$R/etc/systemd/system/litgui-tunnel.service" 2>/dev/null; }
+
+case_t73_ai_tmpfiles_and_unit() {
+  make_stage
+  run_main "$R/stage/install.sh" "$R/stage"
+  check "exit 0" test $? = 0
+  check "completed" completed
+  check "tmpfiles rule: d /run/litgui-ai 2750 litgui-tunnel volumio -" test "$(cat "$R/etc/tmpfiles.d/litgui-ai.conf")" = "d /run/litgui-ai 2750 litgui-tunnel volumio -"
+  check "systemd-tmpfiles --create run on that rule" grep -qxF "systemd-tmpfiles --create $R/etc/tmpfiles.d/litgui-ai.conf" "$R/ops.log"
+  check "no temp rule file left" test -z "$(ls -A "$R/etc/tmpfiles.d" | grep -v '^litgui-ai.conf$')"
+  check "ReadWritePaths gains an optional -/run/litgui-ai" eval 'unit_file | grep -qxF "ReadWritePaths=/var/lib/litgui-tunnel /var/lib/litgui-pair -/run/litgui-ai"'
+  check "ExecStopPost removes the AI token and temp links, failure reported" eval 'unit_file | grep -qxF "ExecStopPost=/bin/sh -c '"'rm -f /run/litgui-ai/token /run/litgui-ai/.token.*'"'"'
+  check "AI dir set up before the unit is started" eval '[ "$(grep -n "systemd-tmpfiles" "$R/ops.log" | head -n1 | cut -d: -f1)" -lt "$(grep -n "systemctl start" "$R/ops.log" | head -n1 | cut -d: -f1)" ]'
+}
+
+installed_nothing_new() { [ ! -e "$(wrapper_dst)" ] && [ ! -s "$R/etc/systemd/system/litgui-tunnel.service" ] && ! completed; }
+seed_old_secrets() {
+  mkdir -p "$R/run/litgui-ai" "$R/run/litgui-tunnel" "$R/var/lib/litgui-pair" "$R/etc/systemd/system"
+  touch "$R/etc/systemd/system/litgui-tunnel.service"
+  for f in run/litgui-ai/token run/litgui-ai/.token.Ab12Cd run/litgui-tunnel/status.json var/lib/litgui-pair/code var/lib/litgui-pair/.code.1.ab; do echo old > "$R/$f"; done
+}
+
+case_t73_purge_with_the_old_service_stopped() {
+  make_stage
+  seed_old_secrets
+  run_main "$R/stage/install.sh" "$R/stage"
+  check "completed" completed
+  check "stopped and disabled before anything else" test "$(head -n1 "$R/ops.log")" = "systemctl disable --now litgui-tunnel.service"
+  check "old keys, codes and status gone" test -z "$(find "$R/run" "$R/var/lib/litgui-pair" -type f)"
+  check "enabled and started last" test "$(tail -n2 "$R/ops.log" | paste -sd,)" = "systemctl enable litgui-tunnel.service,systemctl start litgui-tunnel.service"
+}
+
+case_t73_purge_failures_are_loud() {
+  make_stage
+  seed_old_secrets
+  rm -f "$R/var/lib/litgui-pair/code"; mkdir -p "$R/var/lib/litgui-pair/code/x"
+  run_main "$R/stage/install.sh" "$R/stage"
+  check "unremovable entry -> non-zero" test $? != 0
+  check "  names it, no completion marker, nothing started" eval 'grep -q "ERROR: could not remove .*/litgui-pair/code" "$R/out.log" && ! completed && ! grep -Eq "systemctl (enable|start)" "$R/ops.log"'
+  rm -rf "$R/var/lib/litgui-pair/code"; touch "$R/wont-stop"; : > "$R/ops.log"
+  run_main "$R/stage/install.sh" "$R/stage"
+  check "service won't stop -> non-zero" test $? != 0
+  check "  nothing installed" installed_nothing_new
+}
+
+case_t73_no_start() {
+  make_stage
+  LITGUI_NO_START=1 run_main "$R/stage/install.sh" "$R/stage"
+  check "completed, not enabled, not started" eval 'completed && ! grep -Eq "systemctl (enable|start)" "$R/ops.log"'
+}
+
+case_t73_ai_tmpfiles_failure_never_aborts() {
+  make_stage
+  touch "$R/tmpfiles.fail"
+  run_main "$R/stage/install.sh" "$R/stage"
+  check "systemd-tmpfiles fails -> exit 0" test $? = 0
+  check "  completed (plugininstallend)" completed
+  check "  message printed" grep -qxF "AI runtime dir setup failed; AI disabled" "$R/out.log"
+  check "  unit still installed and started" eval 'unit_file | grep -q "^ExecStart=" && grep -q "systemctl start litgui-tunnel.service" "$R/ops.log"'
+}
+
+case_t73_ai_tmpfiles_dir_missing_never_aborts() {
+  make_stage
+  touch "$R/no-tmpfiles-dir"
+  run_main "$R/stage/install.sh" "$R/stage"
+  check "rule cannot be written -> exit 0" test $? = 0
+  check "  completed (plugininstallend)" completed
+  check "  message printed" grep -qxF "AI runtime dir setup failed; AI disabled" "$R/out.log"
+  check "  systemd-tmpfiles not run" eval '! grep -q "systemd-tmpfiles" "$R/ops.log"'
+  check "  unit still installed" eval 'unit_file | grep -q "^ExecStart="'
+}
+
 ALL_CASES=(
   fresh_install
   key_symlink_attack
@@ -415,6 +497,12 @@ ALL_CASES=(
   t59_uninstall_ends_remote_access
   t59_uninstall_fails_if_service_keeps_running
   posix_sh_syntax
+  t73_ai_tmpfiles_and_unit
+  t73_purge_with_the_old_service_stopped
+  t73_purge_failures_are_loud
+  t73_no_start
+  t73_ai_tmpfiles_failure_never_aborts
+  t73_ai_tmpfiles_dir_missing_never_aborts
 )
 
 CASES=("$@")

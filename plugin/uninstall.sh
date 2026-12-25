@@ -30,10 +30,12 @@ remove_all() {
   esac
   # Every parent is root-owned, and rm -r follows no symlink.
   rm -rf -- "$ROOT/etc/systemd/system/litgui-tunnel.service" \
+    "$ROOT/etc/tmpfiles.d/litgui-ai.conf" \
     "$ROOT/usr/local/sbin/litgui-tunnel-wrapper" \
     "$ROOT/etc/litgui-tunnel" \
     "$ROOT/var/lib/litgui-tunnel" \
     "$ROOT/var/lib/litgui-pair" \
+    "$ROOT/run/litgui-ai" \
     "$ROOT/run/litgui-tunnel" || return 1
   systemctl daemon-reload
   if id litgui-tunnel >/dev/null 2>&1; then userdel litgui-tunnel; fi
