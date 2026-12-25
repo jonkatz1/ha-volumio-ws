@@ -1383,3 +1383,8 @@ test("a starting player's empty queue neither replaces the last known one nor is
   await flush();
   assert.deepEqual([a.queueKnown, a._queue.length], [true, 0]);
 });
+
+test("the queue is asked for once per connection", async () => {
+  const { net } = await connected();
+  assert.equal(net.pipe.asked("getQueue"), 1);
+});

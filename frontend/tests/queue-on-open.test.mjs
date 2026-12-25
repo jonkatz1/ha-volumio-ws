@@ -143,3 +143,90 @@ timed("changed while the page slept: a dead socket is replaced and the queue ask
   next.receive("pushQueue", songs(4));
   assert.equal(says(), "4");
 });
+
+/** `seconds` go by. Every socket answers in order: nothing after getQueue comes before the queue, `slow` s after it was asked for. */
+function live(seconds, slow, seen) {
+  for (let s = 0; s < seconds; s++) {
+    const socket = FakeSocket.last;
+    if (!seen.has(socket)) {
+      seen.set(socket, { age: 0, pongs: 0 });
+      if (seen.size > 1) socket.accept();
+      socket.receive("pushState", { status: "stop" });
+    }
+    const at = seen.get(socket);
+    at.age += 1;
+    mock.timers.tick(1000);
+    if (FakeSocket.last !== socket || at.age < slow) continue;
+    if (at.age === slow) socket.receive("pushQueue", songs(9000));
+    for (; at.pongs < socket.sent.filter((m) => m === "2").length; at.pongs++) socket.listeners.message({ data: "3" });
+  }
+}
+
+timed("a huge queue on a slow line: the connection waits for it, and is watched as before afterwards", async ({ adapter, says }) => {
+  const seen = new Map();
+  live(30, 40, seen);
+  adapter._resume("focus"); // a click into the page doesn't start it again
+  live(270, 40, seen);
+  assert.equal(seen.size, 1, "one connection");
+  assert.equal(says(), "9000");
+  for (let s = 0; s < 30; s++) mock.timers.tick(1000); // now no pong
+  assert.equal([...seen.keys()][0].readyState, 3);
+});
+
+timed("a connection that dies before its first queue answer is still noticed", async ({ socket }) => {
+  socket.receive("pushState", { status: "stop" });
+  for (let s = 0; s < 150 && FakeSocket.last === socket; s++) mock.timers.tick(1000);
+  assert.notEqual(FakeSocket.last, socket);
+});
+
+timed("no queue answer at all: asked for again when the page wakes", async ({ adapter, says, socket }) => {
+  socket.receive("pushState", { status: "stop" });
+  adapter._verifyPending = true; // hidden and back
+  adapter._resume("visibilitychange");
+  socket.listeners.message({ data: "3" });
+  assert.equal(socket.asked("getQueue"), 2);
+  socket.receive("pushQueue", songs(4));
+  assert.equal(says(), "4");
+  adapter._resume("visibilitychange");
+  assert.equal(socket.asked("getQueue"), 2, "known: not again");
+});
+
+timed("the music service never starts: after 30 s an empty queue is believed", async ({ says, socket }) => {
+  const answer = () => { for (let n = socket.answered ?? 0; n < socket.asked("getQueue"); n++) { socket.answered = n + 1; socket.receive("pushQueue", []); } };
+  for (let s = 0; s < 29; s++) {
+    answer();
+    socket.receive("pushMyCollectionStats", "");
+    mock.timers.tick(1000);
+    socket.listeners.message({ data: "3" });
+  }
+  assert.equal(says(), "loading");
+  for (let s = 0; s < 4; s++) {
+    socket.receive("pushMyCollectionStats", "");
+    answer();
+    mock.timers.tick(1000);
+    socket.listeners.message({ data: "3" });
+  }
+  assert.equal(says(), "empty");
+  assert.equal(socket.asked("getQueue"), 2);
+  socket.receive("pushQueue", songs(2));
+  assert.equal(says(), "2");
+});
+
+timed("Play next before the queue is known: waits for it, then puts the song after the current one; no queue, no change", async ({ adapter, panel, socket }) => {
+  socket.receive("pushMyCollectionStats", { songs: 1 });
+  socket.receive("pushState", { status: "play", position: 2, uri: "u2" });
+  panel._ctxTarget = { uri: "new", title: "New" };
+  let done = panel._onContextAction({ detail: { action: "play_next" } });
+  await tick();
+  assert.equal(socket.asked("addToQueue"), 0);
+  socket.receive("pushQueue", songs(17));
+  await done;
+  assert.deepEqual(JSON.parse(socket.sent.find((m) => m.startsWith('42["moveQueue"')).slice(2))[1], { from: 17, to: 3 });
+  assert.equal(panel._toastMessage, "Playing next");
+  adapter._queueKnown = false;
+  done = panel._onContextAction({ detail: { action: "play_next" } });
+  for (let s = 0; s < 30; s++) { mock.timers.tick(1000); socket.listeners.message({ data: "3" }); await tick(); }
+  await done;
+  assert.equal(socket.asked("addToQueue"), 1);
+  assert.equal(panel._toastMessage, "Action failed");
+});

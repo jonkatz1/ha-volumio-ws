@@ -1010,7 +1010,6 @@ class VolumioPanel extends LitElement {
       this._reloadPage({ service: "get_browse_sources", data: {} });
       const shown = this._shownPage();
       if (shown && !this._adapter.wentUnanswered(shown)) this._reloadPage(shown);
-      this._adapter.call("queue_get");
     };
     this._detachPull = attachPullToRefresh(this, {
       scroller: () => this.shadowRoot?.querySelector(".mobile-main, .center-zone"),
@@ -3712,6 +3711,9 @@ class VolumioPanel extends LitElement {
             : [item];
           if (tracks.length === 0) break;
 
+          // Where the new tracks land is known only with the queue.
+          if (this._adapter.queueKnown === false) await call("queue_get");
+          if (this._adapter.queueKnown === false) throw new Error("the queue isn't known yet");
           const currentPos = this._adapter.getState().queuePosition ?? -1;
           const startIdx = this._queue.length; // first new track lands here
           for (const t of tracks) {
