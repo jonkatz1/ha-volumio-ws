@@ -979,13 +979,12 @@ test("a queue over the limit is asked for once on each new connection", async ()
   await flush();
   net.pipe.accept();
   assert.equal(a.queueTooLarge, true, "until the player says otherwise");
-  const before = net.pipe.asked("getQueue");
-  const asked = a.call("queue_get");
-  a.call("queue_get");
+  await a.call("queue_get");
   await flush();
-  assert.equal(net.pipe.asked("getQueue"), before + 1);
+  assert.equal(net.pipe.asked("getQueue"), 1);
   net.pipe.event("pushQueue", [{ title: "shorter now" }]);
-  assert.equal((await asked).response.queue.length, 1);
+  await flush();
+  assert.equal(a._queue.length, 1);
   assert.equal(a.queueTooLarge, false);
 });
 
@@ -1362,4 +1361,25 @@ test("AI: needs a link that works, at home too; the queue it fills arrives over 
   net.pipe.event("pushQueue", [{ name: "new", uri: "u" }]);
   await flush();
   assert.equal(a._queue.length, 1);
+});
+
+test("a starting player's empty queue neither replaces the last known one nor is kept", async () => {
+  const cache = new AppCache(new MemoryStore());
+  const first = await connected({ cache });
+  first.net.pipe.event("pushQueue", [{ title: "q1" }]);
+  await flush();
+  const { a, net } = await start({ cache });
+  net.pipe.open();
+  net.pipe.frame(OPEN);
+  net.pipe.frame("40");
+  net.pipe.event("pushQueue", []);
+  net.pipe.event("pushMyCollectionStats", "");
+  await flush();
+  assert.deepEqual([a.queueKnown, a._queue.length], [false, 1]);
+  assert.equal((await cache.last(ME.id, "queue")).value.length, 1);
+  net.pipe.event("pushMyCollectionStats", { songs: 1 });
+  assert.equal(net.pipe.asked("getQueue"), 2);
+  net.pipe.event("pushQueue", []);
+  await flush();
+  assert.deepEqual([a.queueKnown, a._queue.length], [true, 0]);
 });

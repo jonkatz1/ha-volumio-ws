@@ -1767,6 +1767,7 @@ class VolumioPanel extends LitElement {
   }
 
   _renderQueuePanel() {
+    const loading = this._queue.length === 0 && this._adapter.queueKnown === false;
     const s = this._adapter.getState();
     const currentPosition = s.queuePosition;
     const volumioUrl = this._adapter.getVolumioUrl();
@@ -1775,7 +1776,7 @@ class VolumioPanel extends LitElement {
       <div class="queue-panel">
         <div class="queue-header">
           <span class="queue-title">Queue</span>
-          <span class="queue-count">${this._adapter.queueTooLarge ? "" : `${this._queue.length} track${this._queue.length !== 1 ? "s" : ""}`}</span>
+          <span class="queue-count">${loading || this._adapter.queueTooLarge ? "" : `${this._queue.length} track${this._queue.length !== 1 ? "s" : ""}`}</span>
           <div class="queue-actions">
             <button class="queue-clear-btn queue-ai-btn" @click=${this._onAiOpen} title="AI playlists">
               <litgui-icon icon="mdi:creation"></litgui-icon><span>AI</span>
@@ -1812,6 +1813,8 @@ class VolumioPanel extends LitElement {
         <div class="queue-list" tabindex="-1" role="region" aria-label="Queue">
           ${this._adapter.queueTooLarge
             ? html`<div class="queue-empty-state" role="status">Queue too large to show</div>`
+            : loading
+            ? html`<div class="queue-empty-state" role="status">Loading queue…</div>`
             : this._queue.length === 0
             ? html`
               <div class="queue-empty-state">

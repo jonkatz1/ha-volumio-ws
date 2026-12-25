@@ -380,6 +380,8 @@ export class VolumioAdapter {
     // Cached server data
     this._state = null;     // raw pushState (with _receivedAt sentinel)
     this._queue = [];
+    this._queueKnown = false;         // this connection has said what is in the queue
+    this._queueDoubted = false;       // it said "empty", but may still have been starting
     this._browseSources = [];
 
     // Last normalized snapshot for stateChanged diffs
@@ -493,6 +495,11 @@ export class VolumioAdapter {
     return state[key] || null;
   }
 
+  /** False until the player has said what is in its queue: an empty list then means nothing. */
+  get queueKnown() {
+    return this._queueKnown;
+  }
+
   get ready() {
     return this._handshakeComplete && this._firstPushStateReceived;
   }
@@ -586,7 +593,7 @@ export class VolumioAdapter {
       // ── Queue ──
       case "queue_get": {
         const queue = await this._emitAndWait("getQueue", null, "getQueue");
-        return { response: { queue: queue || [] } };
+        return { response: { queue: queue || this._queue } }; // no answer: as last known
       }
       case "queue_add":
         return this._fireAndAck("addToQueue", data);
@@ -1610,10 +1617,14 @@ export class VolumioAdapter {
 
     this._startPingLoop();
 
-    // Mirror coordinator._on_connect — request initial state + sources.
+    // Mirror coordinator._on_connect — request initial state + sources. The queue too: Volumio sends
+    // it unasked only when it changes. All three only read what Volumio has in memory: safe at any time.
     this._wt("getState sent");
     this._emit("getState");
     this._emit("getBrowseSources");
+    this._queueKnown = false;
+    this._queueDoubted = false;
+    this._emit("getQueue");
     this._refProven = false;
     this._listsChanged = false;
     this._version = "";
@@ -1714,6 +1725,13 @@ export class VolumioAdapter {
 
   _onPushQueue(data) {
     const queue = Array.isArray(data) ? data : [];
+    if (!queue.length && !this._queueKnown && !this._started) {
+      // A Volumio that is starting has not read its queue yet: asked again when it has (_endStart).
+      this._queueDoubted = true;
+      this._resolvePending("getQueue", this._queue);
+      return;
+    }
+    this._queueKnown = true;
     this._queue = queue;
     // Resolve any pending getQueue waiters first (FIFO).
     this._resolvePending("getQueue", queue);
@@ -1786,6 +1804,7 @@ export class VolumioAdapter {
     clearTimeout(this._startTimer);
     this._startTimer = null;
     this._started = started;
+    if (started && (this._queueDoubted || this._startSaidNo)) this._send("getQueue");
     if (started) this._send("getSystemVersion");
     const waiters = [...this._startWaiters];
     this._startWaiters.clear();

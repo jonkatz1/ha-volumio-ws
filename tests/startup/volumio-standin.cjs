@@ -92,6 +92,7 @@ mpd.listen(0, "127.0.0.1", () =>
   server.listen(Number(port), "127.0.0.1", () => {
     console.log("listening");
     setTimeout(() => {
+      sm.playQueue.arrayQueue = songs; // read from its file by now
       plugins.mpd.mpdEstablish();
       plugins.mpd.mpdReady.then(() => console.log("mpd ready"));
     }, Number(mpdAfterMs));

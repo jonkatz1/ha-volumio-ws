@@ -123,7 +123,6 @@ export class AppAdapter extends VolumioAdapter {
     this._connection = 0;           // handshakes so far
     this._missing = new Set();      // lanes whose latest request got no answer
     this._queueTooLarge = false;    // the player's queue is over the app's limit, as last heard
-    this._largeAsked = 0;           // connection on which such a queue was last asked for or sent
     this._unanswered = "";          // key of the page the socket was last replaced for
     this._changes = 0;              // OUTDATES commands and cache clears so far
     this._stateReceived = false;    // the player's own state / queue arrived: the cached one is late
@@ -355,6 +354,7 @@ export class AppAdapter extends VolumioAdapter {
     if (queue && !this._queueReceived) {
       if (queue.value.length > QUEUE_MAX_ENTRIES) this._queueTooLarge = true;
       else this._queue = queue.value;
+      if (!this._handshakeComplete) this._queueKnown = true; // as last known, until the player is there
       this._notifyQueue(this._queue);
     }
     if (!state || this._stateReceived) return;
@@ -443,9 +443,9 @@ export class AppAdapter extends VolumioAdapter {
    */
   _onTooLarge(event, whose) {
     if (event === "pushQueue") {
+      this._queueKnown = true;
       this._onPushQueue([]);
       this._queueTooLarge = true;
-      this._largeAsked = this._connection;
       this._notifyQueue(this._queue);
     } else if (event === "pushBrowseLibrary") {
       if (whose?.search) this._resolvePending("browseLibrary:search", null);
@@ -458,9 +458,10 @@ export class AppAdapter extends VolumioAdapter {
       this._onTooLarge("pushQueue");
       return;
     }
+    super._onPushQueue(data);
+    if (!this._queueKnown) return;
     this._queueReceived = true;
     this._queueTooLarge = false;
-    super._onPushQueue(data);
     this._cache.putLast(this._playerId, "queue", this._queue);
   }
 
@@ -477,11 +478,8 @@ export class AppAdapter extends VolumioAdapter {
     if (name === "plugin_endpoint") return super.call(name, data);
     if (name === "queue_get") {
       if (!this._handshakeComplete) return { response: { queue: this._queue } };
-      if (this._queueTooLarge) {
-        // Asked for once per connection: the player sends it by itself when it changes.
-        if (this._largeAsked === this._connection) return { response: { queue: this._queue } };
-        this._largeAsked = this._connection;
-      }
+      // Asked for once per connection (_onHandshakeAck): the player sends it by itself when it changes.
+      if (this._queueTooLarge) return { response: { queue: this._queue } };
       return super.call(name, data);
     }
     if (!this._handshakeComplete) {
