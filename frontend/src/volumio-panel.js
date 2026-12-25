@@ -1388,6 +1388,7 @@ class VolumioPanel extends LitElement {
   }
 
   _renderQueuePanel() {
+    const loading = this._queue.length === 0 && this._adapter.queueKnown === false;
     const s = this._adapter.getState();
     const currentPosition = s.queuePosition;
     const volumioUrl = this._adapter.getVolumioUrl();
@@ -1396,7 +1397,7 @@ class VolumioPanel extends LitElement {
       <div class="queue-panel">
         <div class="queue-header">
           <span class="queue-title">Queue</span>
-          <span class="queue-count">${this._queue.length} track${this._queue.length !== 1 ? "s" : ""}</span>
+          <span class="queue-count">${loading ? "" : `${this._queue.length} track${this._queue.length !== 1 ? "s" : ""}`}</span>
           <div class="queue-actions">
             <button class="queue-clear-btn" @click=${this._onQueueSaveStart} title="Save as playlist">
               <litgui-icon icon="mdi:content-save-outline"></litgui-icon>
@@ -1428,7 +1429,9 @@ class VolumioPanel extends LitElement {
           </div>
         ` : ""}
         <div class="queue-list">
-          ${this._queue.length === 0
+          ${loading
+            ? html`<div class="queue-empty-state" role="status">Loading queue…</div>`
+            : this._queue.length === 0
             ? html`
               <div class="queue-empty-state">
                 <litgui-icon icon="mdi:playlist-music-outline"></litgui-icon>

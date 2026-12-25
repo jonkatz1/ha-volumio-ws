@@ -59,7 +59,7 @@ function timed(name, fn) {
 
 timed("running player: MPD is asked about with the first requests, and lists go out at once", async () => {
   const { adapter, socket } = await connected();
-  assert.deepEqual(socket.events, ["getState", "getBrowseSources", "getMyCollectionStats"]);
+  assert.deepEqual(socket.events, ["getState", "getBrowseSources", "getQueue", "getMyCollectionStats"]);
   socket.receive("pushMyCollectionStats", { songs: 1 });
   const answer = adapter.call("favorites_list");
   await tick();
@@ -82,15 +82,15 @@ timed("starting player: song requests wait, in order, everything else goes out",
   ];
   const free = adapter.call("queue_get");
   await tick();
-  assert.deepEqual(socket.events.slice(3), ["getQueue"]);
+  assert.deepEqual(socket.events.slice(4), ["getQueue"]);
   socket.receive("pushQueue", []);
   await free;
   mock.timers.tick(1000);
   assert.equal(socket.events.at(-1), "getMyCollectionStats");
   socket.receive("pushMyCollectionStats", { songs: 1 });
   await tick();
-  assert.deepEqual(socket.events.slice(5), [
-    "browseLibrary", "search", "addToQueue", /* replaceAndPlay: a newer one came */ "playPlaylist", "enqueue", "addToFavourites", "addToPlaylist",
+  assert.deepEqual(socket.events.slice(6), [
+    "getQueue", "browseLibrary", "search", "addToQueue", /* replaceAndPlay: a newer one came */ "playPlaylist", "enqueue", "addToFavourites", "addToPlaylist",
   ]);
   await adapter.disconnect();
   await Promise.all(calls);
@@ -240,6 +240,8 @@ for (const dir of dirs) {
     let player = await volumio(dir, port, 0);
     await player.says("mpd ready");
     const adapter = new VolumioAdapter();
+    const queues = [];
+    adapter.onQueueChange((q) => queues.push(q.length));
     await adapter.connect({ host: "127.0.0.1", port });
     assert.equal((await adapter.call("favorites_list")).response.items.length, 3);
     player.stop();
@@ -254,6 +256,7 @@ for (const dir of dirs) {
     assert.equal(favourites.response.items.length, 3);
     assert.equal(tidal.response.navigation.lists[0].items.length, 3);
     assert.ok(found.response.navigation.isSearchResult);
+    assert.deepEqual(queues, [3, 3], "the queue of each start, never the empty one from before it was read");
     await pause(700); // Volumio looks up the songs after its answer
     assert.ok(!player.out.includes("FATAL"), player.out);
     await adapter.disconnect();
