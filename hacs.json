@@ -1,0 +1,7 @@
+{
+  "name": "LitGUI for Volumio",
+  "homeassistant": "2024.12.0",
+  "zip_release": true,
+  "filename": "litgui-home-assistant.zip",
+  "hide_default_branch": true
+}

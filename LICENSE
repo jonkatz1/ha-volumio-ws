@@ -1,0 +1,29 @@
+LitGUI License
+Version 1
+
+Copyright (c) 2026-2027 Jon Katz
+
+This license is for the LitGUI integration for Home Assistant, version 0.3.0 and newer.
+
+1. You may use it free of charge, on as many of your own devices as you like, and keep copies for yourself as a backup.
+   You may read it, and change it for your own use.
+
+2. Without written permission you may not:
+   - pass on copies to others, changed or not, or publish them,
+   - sell it, rent it out, or make it part of a product or service for others,
+   - remove this text or the notices of others.
+   Show others the way to it instead: https://litgui.com
+
+3. Parts by others are inside. They have their own licenses, listed in the package, in THIRD-PARTY-NOTICES.txt.
+   Nothing here limits what those licenses allow you.
+
+4. LitGUI's online services, such as remote access, have their own terms: https://litgui.com/terms
+
+5. Earlier versions that were published under the GNU General Public License keep that license.
+
+6. It comes as it is, without any warranty. As far as the law allows, Jon Katz isn't liable for damage from its use.
+   Rights that the law gives you, and that can't be taken away by a license, stay as they are.
+
+7. If you break these rules, your right to use it ends.
+
+Questions, or permission for something else: support@litgui.com
